@@ -1742,10 +1742,22 @@ def cmd_nup(args):
         results.append(r)
         before += weight.get(v, 0)
     r = results[-1]  # the newest
-    cmd_set_local([folder, "exefs=" + r["exefs"]])
+    local = [folder, "exefs=" + r["exefs"]]
+    # The NUP's icon, when the profile has none: the title then carries the
+    # game's own home-screen logo (the GBATemp builds without one).
+    icon = r.get("icon") or ""
+    if icon:
+        try:
+            have = (game_info(folder)["local"].get("icon") or "").strip()
+        except (OSError, KeyError, ValueError):
+            have = ""
+        if not have:
+            local.append("icon=" + icon)
+    cmd_set_local(local)
     return {"exefs": r["exefs"], "root": dump_root(r["exefs"]), "folder": r["folder"],
             "bytes": sum(x["bytes"] for x in results),
             "written": sum(x["written"] for x in results),
+            "icon": icon,
             "versions": [x["version"] for x in results]}
 
 

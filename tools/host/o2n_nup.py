@@ -525,6 +525,16 @@ def free_room(path):
     return shutil.disk_usage(p).free
 
 
+def pick_icon(nup):
+    """The game's icon among the packages' meta blocks (the base package
+    carries it; updates usually none), or None."""
+    for k in sorted(nup.packages, key=lambda p: 0 if p.kind == BASE else 1):
+        v = k.meta().get(T_ICON)
+        if is_image(v):
+            return v
+    return None
+
+
 def extract(nup, out, version=None, title_id=None, only=None):
     k, base = pick(nup, version, title_id)
     files, dirs = plan(nup, k, base, only)
@@ -604,8 +614,22 @@ def extract(nup, out, version=None, title_id=None, only=None):
     save_marker(out, marker)
     say("progress %d %d" % (total, total))
     say("wrote %d of %d files, %s in all" % (written, len(files), gib(total)))
+    # The NUP's meta block carries the game's home-screen icon (a 256x256
+    # JPEG, in the base package; an update package has none): keep it
+    # beside the dump, where a title build finds it.
+    icon = None
+    v = pick_icon(nup)
+    if v:
+        if v[:2] == b"\xff\xd8":
+            icon = os.path.join(out, "icon.jpg")
+        else:  # a PNG: keep its bytes; pack-game converts or refuses it
+            icon = os.path.join(out, "icon.png")
+        with open(icon, "wb") as f:
+            f.write(v)
+        say("wrote the icon from the NUP meta block: %s" % icon)
     return {"folder": folder, "exefs": os.path.join(folder, "exefs"), "kind": KINDS[k.kind],
-            "version": k.version, "files": len(files), "written": written, "bytes": total}
+            "version": k.version, "files": len(files), "written": written, "bytes": total,
+            "icon": icon}
 
 
 def info(nup):

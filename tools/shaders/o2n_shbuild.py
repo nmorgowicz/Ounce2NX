@@ -1061,6 +1061,12 @@ def parse_batch_output(text):
     return results
 
 
+def batch_line(st, cap, src, dst):
+    """One uam --batch list line. The stage is uam's name ("vert"), not the
+    internal one ("vs") — the reason entries once failed in 0.03 s."""
+    return "%s\t%d\t%s\t%s" % (UAM_STAGE[st], cap, src, dst)
+
+
 class Compiler:
     def __init__(self, opts):
         self.opts = opts
@@ -1198,12 +1204,14 @@ class Compiler:
             entries.append({"key": key, "st": st, "src": src, "dst": dst, "memo":
                             os.path.join(w, "comp", key + ".json"), "h": h, "cap": cap,
                             "data": data, "dst_existed": os.path.exists(dst)})
-            lines.append("%s\t%d\t%s\t%s" % (st, cap, src, dst))
+            lines.append(batch_line(st, cap, src, dst))
         list_path = os.path.join(self.opts.work, "tmp", "batch.%d.lst" % threading.get_ident())
         with open(list_path, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
 
-        need = sum(compile_memory(len(e["data"])) for e in entries)
+        # The batch compiles its shaders one at a time, so its memory peak
+        # is the largest one: charging the sum throttled the whole pool.
+        need = max(compile_memory(len(e["data"])) for e in entries)
         self.budget.take(need)
         try:
             r = subprocess.run([self.opts.uam, "--batch=" + list_path],

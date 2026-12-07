@@ -139,12 +139,17 @@ jobs:
         shell: bash
         run: |
           python scripts/build-windows.py --uam --hacbrewpack --mtp --xlate \
-            --toolkit --skip-switch-runtime
+            --gui --toolkit --bundle --skip-switch-runtime
           external/xlate/o2n_xlate.exe selftest
       - uses: actions/upload-artifact@v4
         with:
           name: toolkit-windows-x86_64
-          path: dist/
+          path: dist/ounce2nx-toolkit-windows-x86_64.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-windows-x86_64
+          path: dist/Ounce2NX-windows-x86_64.zip
           if-no-files-found: error
 
   appimage:
@@ -202,6 +207,10 @@ jobs:
           path: parts
       - uses: actions/download-artifact@v4
         with:
+          name: bundle-windows-x86_64
+          path: bundle
+      - uses: actions/download-artifact@v4
+        with:
           name: appimage-linux-x86_64
           path: appimage
       - name: Draft release
@@ -210,10 +219,11 @@ jobs:
         run: |
           mkdir dist
           for d in parts/*/; do cp "$d"*.zip dist/; done
+          cp bundle/*.zip dist/
           cp appimage/*.AppImage dist/
           # The sums of exactly these files (each system's job wrote its own).
           (cd dist && sha256sum *.zip *.AppImage > SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
             --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes "Ounce2NX $GITHUB_REF_NAME: the desktop app for Linux (AppImage) and the prebuilt tools. hacBrewPack (GPL-2.0) is built from the source in hacbrewpack-source-*.zip." \
+            --notes "Ounce2NX $GITHUB_REF_NAME: the desktop app for Linux (AppImage) and for Windows (portable Ounce2NX-windows-x86_64.zip), plus the prebuilt tools. hacBrewPack (GPL-2.0) is built from the source in hacbrewpack-source-*.zip." \
             dist/*

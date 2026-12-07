@@ -65,6 +65,26 @@ def die(msg):
 ICON_MAX = 0x20000
 
 
+def dump_icon(exefs):
+    """The icon the dump carries: a NUP extraction writes icon.jpg (or .png)
+    beside base/ or updates/, so a title built from a dump gets the game's
+    own home-screen logo without anyone choosing an icon."""
+    if not exefs:
+        return ""
+    d = os.path.dirname(os.path.abspath(os.path.expanduser(exefs)).rstrip("/\\"))
+    if os.path.basename(d) == "base":
+        root = os.path.dirname(d)
+    elif os.path.basename(os.path.dirname(d)) == "updates":
+        root = os.path.dirname(os.path.dirname(d))
+    else:
+        root = d
+    for name in ("icon.jpg", "icon.png"):
+        p = os.path.join(root, name)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
 def icon_problem(data):
     """None if data is a JPEG the home screen is known to show: baseline,
     256x256 and at most 128 KiB, as Nintendo's own titles carry and as
@@ -355,7 +375,7 @@ def cmd_pack(args):
     run([nacptool, "--create", prof["name"], author, dver, nacp, "--titleid=%016x" % tid])
     save, journal = fix_nacp(nacp, tid, prof)
     print("pack-game: account save data 0x%x bytes, journal 0x%x" % (save, journal))
-    icon = prof.get("icon")
+    icon = prof.get("icon") or dump_icon(prof.get("exefs"))
     if icon:
         if not os.path.isfile(icon):
             die("icon %s not found" % icon)

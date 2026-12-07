@@ -178,6 +178,11 @@ def target(src):
 def main(argv):
     check = "--check" in argv
     srcs = [a for a in argv if a != "--check"]
+    if not srcs and check:
+        # A shell without glob expansion (cmd.exe): check the checkout's own
+        # cave sources, the same set the Makefile passes on Linux.
+        import glob as _glob
+        srcs = sorted(_glob.glob("games/*/asm/*.s") + _glob.glob("games/*/versions/*/asm/*.s"))
     if not srcs:
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
         return 2
