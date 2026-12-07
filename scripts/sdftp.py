@@ -71,8 +71,11 @@ Commands:
                                     update's
   set <profile> <key>=<value> ...   change the game's settings.ini on the card
                                     (settings keys, or option.<name>=on|off)
-  draw-dump <after> <frames>        start a draw dump at the game's next start:
-                                    writes drawdump.txt ("after M frames N")
+  draw-dump <profile> <after> <frames>
+                                    start a draw dump at the game's next start:
+                                    writes drawdump.txt in the game's folder
+                                    ("after M frames N"); the forms below also
+                                    start with the profile
   draw-dump kept <frames>           ... at the game's first draw into a texture
                                     it finalized before ("on kept frames N")
   draw-dump shader <key> <frames>   ... at the first draw with that shader key
@@ -107,10 +110,26 @@ Commands:
   stage-romfs <profile> <card folder | usb | URI> [--full] [--tmp DIR]
                                     the same as --via <...> push-romfs
   rm <remote>                       delete one file under /switch/ounce2nx
-  pull-logs [dir]                   download logs/ (default private/logs/<time>)
-                                    plus Atmosphère crash/fatal reports of the
+                                    (not Ounce2NX.nro or card-id)
+  rm-game <profile> <part> [<part> ...] [--dry-run] [--yes]
+                                    delete parts of the game on the card:
+                                    romfs code pack fix movies logs settings
+                                    title, or all (uninstall: the game's
+                                    folder and its title file; the installed
+                                    title stays). Lists only without --yes.
+                                    docs/usage.md, Removing a game
+  pull-logs [dir] [--game <profile>]
+                                    download the logs (default
+                                    private/logs/<time>): every game's
+                                    games/<folder>/logs into <dir>/<folder>
+                                    and the shared logs/ (titles built before
+                                    each game had its own) into <dir>; with
+                                    --game, that game's into <dir> and the
+                                    shared ones into <dir>/shared. Plus
+                                    Atmosphère crash/fatal reports of the
                                     titles of the profiles in games/ (and
-                                    private/games/*.ini) only
+                                    private/games/*.ini; with --game, of that
+                                    game) only
 
 A profile of several updates (docs/profile.md): before its code or data goes,
 the game's other update folders on the card get the ending .off, so the
@@ -132,6 +151,7 @@ import o2n_card  # noqa: E402 (scripts/o2n_card.py)
 import o2n_profile  # noqa: E402 (scripts/o2n_profile.py)
 
 ROOT = "/switch/ounce2nx"
+DRAWDUMP_NAME = "drawdump.txt"  # in a game's folder (include/o2n/config.h O2N_DRAWDUMP_NAME)
 REPORT_DIRS = ["/atmosphere/crash_reports", "/atmosphere/fatal_reports"]
 MODULES = ["main.npdm", "rtld", "main"] + ["subsdk%d" % i for i in range(10)] + ["sdk"]
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -565,6 +585,24 @@ def read_max_aniso(path, opts):
         else:
             plain = v
     return ([plain] if plain else []) + ["@%s %s" % kv for kv in by_opt.items()]
+
+
+def read_scene_fxaa(path, opts):
+    """The profile's one 'scene_fxaa = [@<option>] on' line for game.ini (an
+    option must be declared above), or None."""
+    names = [o.split()[0] for o in opts]
+    found = read_key_lines(path, "scene_fxaa")
+    if not found:
+        return None
+    at, v = found[0]
+    words = v.split()
+    if len(found) > 1 or words[-1:] != ["on"] or len(words) > 2 or \
+            (len(words) == 2 and not words[0].startswith("@")):
+        die("%s: scene_fxaa must be one '[@<option>] on' line" % (found[-1][0]))
+    if len(words) == 2 and words[0][1:] not in names:
+        die("%s: scene_fxaa names option %s, which no option line above declares"
+            % (at, words[0][1:]))
+    return v
 
 
 def read_size_default(path, key):
@@ -1228,6 +1266,12 @@ def ini_text(profile):
                  "# their option is on (docs/profile.md).\n")
         info += "".join("gpu_max_anisotropy = %s\n" % v for v in aniso)
         print("game.ini: gpu_max_anisotropy = %s" % ", ".join(aniso))
+    fxaa = read_scene_fxaa(profile, options)
+    if fxaa:
+        info += ("# FXAA on the DLSS stand-in's input, with an option only while it is on\n"
+                 "# (docs/profile.md).\n")
+        info += "scene_fxaa = %s\n" % fxaa
+        print("game.ini: scene_fxaa = %s" % fxaa)
     bkeys, bms = read_bisect(profile)
     if bkeys:
         info += ("# A diagnostic: shaders whose work is left out in phases "
@@ -1466,11 +1510,150 @@ def cmd_rm(card, args):
     path = owned(args[0])
     if path == ROOT:
         die("refusing to remove %s itself" % ROOT)
+    if path in (ROOT + "/Ounce2NX.nro", ROOT + "/card-id"):
+        die("refusing to remove %s: the settings app and the card's ID stay" % path)
     if card.size(path) is None:
         print("  absent   %s" % path)
         return
     card.remove(path)
     print("  removed  %s" % path)
+
+
+# Remove: a game's parts on the card, or all of it. The same parts, order and
+# guard as the settings app (include/o2n/remove.h, src/common/remove.c).
+RM_PARTS = ("romfs", "code", "pack", "fix", "movies", "logs", "settings", "title")
+RM_TITLES = {"romfs": "Game data", "code": "Game code", "pack": "Shader pack",
+             "fix": "Shader fix pack", "movies": "Movie pack", "logs": "Logs",
+             "settings": "Settings", "title": "Title (NSP)", "all": "Uninstall game"}
+WARM_NAME = "shaders-warm.txt"  # O2N_WARM_NAME
+TITLE_NOTE = "Delete the title in System Settings > Data Management."
+FOLDER_RE = r"[A-Za-z0-9._\-]{1,64}"
+TITLE_RE = r"[A-Za-z0-9 ._()\-]+"
+
+
+def rm_allowed(folder, title, path):
+    """True only for games/<folder>, a path inside it without empty, '.' or
+    '..' parts, and install/<title>.nsp(.part) (o2n_remove_allowed)."""
+    if not re.fullmatch(FOLDER_RE, folder or "") or folder in (".", ".."):
+        return False
+    game = "%s/games/%s" % (ROOT, folder)
+    if path == game:
+        return True
+    if path.startswith(game + "/"):
+        rest = path[len(game) + 1:].split("/")
+        return all(p not in ("", ".", "..") for p in rest)
+    if not title or not re.fullmatch(TITLE_RE, title) or title in (".", ".."):
+        return False
+    nsp = "%s/install/%s.nsp" % (ROOT, title)
+    return path in (nsp, nsp + ".part")
+
+
+def rm_targets(card, folder, title, parts):
+    """[(part, path)] of the parts that are on the card, in the order they
+    go; 'all' is the title file and the whole folder."""
+    game = "%s/games/%s" % (ROOT, folder)
+    out = []
+
+    def add(part, d, names, have):
+        for n in names:
+            p = d + "/" + n
+            if n in have and all(p != q for _, q in out):
+                out.append((part, p))
+
+    def with_parts(*names):
+        return [x for n in names for x in (n, n + ".part")]
+
+    nsp = [title + ".nsp"] if title else []
+    if "all" in parts:
+        add("all", ROOT + "/install", with_parts(*nsp), card.list(ROOT + "/install"))
+        add("all", ROOT + "/games", [folder], card.list(ROOT + "/games"))
+        return out
+    top = card.list(game)
+    versions = []
+    if "romfs" in parts or "code" in parts:
+        versions = ([game + "/" + n for n in top if n == "base" or n.startswith("base.off")] +
+                    ["%s/updates/%s" % (game, n) for n in card.list(game + "/updates")])
+    for part in RM_PARTS:
+        if part not in parts:
+            continue
+        if part in ("romfs", "code"):
+            for v in versions:
+                add(part, v, ["romfs" if part == "romfs" else "exefs"], card.list(v))
+            if part == "code":
+                add(part, game, ["modules"], top)
+        elif part == "pack":
+            add(part, game, with_parts(PACK_NAME, *[PACK_PART_FMT % k
+                                                    for k in range(1, PACK_PARTS)],
+                                       PACK_FIX_NAME, SBUF_NAME, WARM_NAME), top)
+        elif part == "fix":
+            add(part, game, with_parts(PACK_FIX_NAME), top)
+        elif part == "movies":
+            add(part, game, with_parts(MOVIES_NAME), top)
+        elif part == "logs":
+            add(part, game, ["logs", DRAWDUMP_NAME], top)
+        elif part == "settings":
+            add(part, game, with_parts("settings.ini"), top)
+        elif part == "title":
+            add(part, ROOT + "/install", with_parts(*nsp), card.list(ROOT + "/install"))
+    return out
+
+
+def remove_game(card, folder, title, parts, dry=False, done=None):
+    """Deletes the parts of a game on the card: [(part, path)] of what was
+    there (with dry, only that list). Stops at the first file that does not
+    go (CardError); run again, it goes on. done(path) after each file."""
+    targets = rm_targets(card, folder, title, parts)
+    for _, path in targets:
+        if not rm_allowed(folder, title, path):
+            raise o2n_card.CardError("%s: not a file of this game" % path)
+    if dry:
+        return targets
+    for _, path in targets:
+        card.remove_tree(path, done)
+    if any(part in ("romfs", "code") for part, _ in targets):
+        # Version folders and updates/ left empty.
+        game = "%s/games/%s" % (ROOT, folder)
+        for v in ([game + "/" + n for n in card.list(game)
+                   if n == "base" or n.startswith("base.off")] +
+                  ["%s/updates/%s" % (game, n) for n in card.list(game + "/updates")]):
+            if not card.list(v):
+                card.rmdir(v)
+        if card.exists(game + "/updates") and not card.list(game + "/updates"):
+            card.rmdir(game + "/updates")
+    return targets
+
+
+def rm_parts(words):
+    parts = []
+    for w in words:
+        for p in w.split(","):
+            if p not in RM_PARTS + ("all",):
+                die("%s: a part is one of %s, or all" % (p, " ".join(RM_PARTS)))
+            parts.append(p)
+    if "all" in parts and len(parts) > 1:
+        die("all is the whole game: give it alone")
+    return parts
+
+
+def cmd_rm_game(card, args):
+    args, dry = take_flag(args, "--dry-run")
+    args, yes = take_flag(args, "--yes")
+    if len(args) < 2:
+        die("usage: rm-game <profile> <part> [<part> ...] [--dry-run] [--yes]; parts: %s, "
+            "or all" % " ".join(RM_PARTS))
+    prof = read_profile(args[0])
+    parts = rm_parts(args[1:])
+    title = o2n_profile.title_name(prof["name"], prof["folder"])
+    if not (dry or yes):
+        print("  (a dry run: give --yes to delete)")
+        dry = True
+    targets = remove_game(card, prof["folder"], title, parts, dry=dry)
+    for part, path in targets:
+        print("  %s %s  (%s)" % ("would remove" if dry else "removed ", path, RM_TITLES[part]))
+    if not targets:
+        print("  nothing of %s on the card" % ", ".join(RM_TITLES[p] for p in parts))
+    if "all" in parts and targets and not dry:
+        print("  " + TITLE_NOTE)
 
 
 def cmd_write_ini(_card, args):
@@ -1666,12 +1849,27 @@ def draw_dump_form(args):
 
 
 def cmd_draw_dump(card, args):
-    text = draw_dump_text(args)
+    text = draw_dump_text(args[1:]) if args else None
     if not text:
-        die("usage: draw-dump <after M presents> <for N presents> | kept <N> | "
+        die("usage: draw-dump <profile> <after M presents> <for N presents> | kept <N> | "
             "shader <16 hex digits> <N> | size <W>x<H> <N> | sticks <N>; the last four may "
             "end in 'after <M>'")
-    card.put_bytes(text.encode(), ROOT + "/drawdump.txt")
+    remote = "%s/games/%s/%s" % (ROOT, read_profile(args[0])["folder"], DRAWDUMP_NAME)
+    card.put_bytes(text.encode(), remote)
+    print("  wrote %s (a title built before each game had its own logs reads %s/%s: "
+          "build the title again)" % (remote, ROOT, DRAWDUMP_NAME))
+
+
+def log_sources(card, game):
+    """(card folder, local subfolder) pairs of the logs to fetch: the game's
+    own (o2n_log_dir) and the shared logs/ of older titles, or every game's."""
+    if game:
+        return [("%s/games/%s/logs" % (ROOT, read_profile(game)["folder"]), ""),
+                (ROOT + "/logs", "shared")]
+    out = [(ROOT + "/logs", "")]
+    for f in sorted(card.list(ROOT + "/games")):
+        out.append(("%s/games/%s/logs" % (ROOT, f), f))
+    return out
 
 
 def album_roots(card):
@@ -1722,23 +1920,28 @@ def cmd_pull_album(card, args):
 
 
 def cmd_pull_logs(card, args):
+    args, game = take_value(args, "--game")
     dest = args[0] if args else os.path.join(REPO, "private", "logs",
                                              time.strftime("%Y%m%d-%H%M%S"))
-    src = ROOT + "/logs"
-    names = card.list(src)
-    if not names and not card.exists(src):
-        die("%s does not exist yet (no boot has run)" % src)
-    os.makedirs(dest, exist_ok=True)
-    for n in names:
-        if n.endswith(".part"):
+    got = 0
+    for src, sub in log_sources(card, game):
+        names = [n for n in card.list(src) if not n.endswith(".part")]
+        if not names:
             continue
-        card.get("%s/%s" % (src, n), os.path.join(dest, n))
-        print("  %s/%s (%d bytes)" % (dest, n, os.path.getsize(os.path.join(dest, n))))
+        to = os.path.join(dest, sub) if sub else dest
+        os.makedirs(to, exist_ok=True)
+        for n in names:
+            card.get("%s/%s" % (src, n), os.path.join(to, n))
+            print("  %s/%s (%d bytes)" % (to, n, os.path.getsize(os.path.join(to, n))))
+            got += 1
+    if not got:
+        print("  no logs on the card yet")
+    os.makedirs(dest, exist_ok=True)
     # Atmosphère's reports, newest three per directory: for our titles, and
     # for system programs from the last two days (a GPU driver that stops
     # takes the whole system down, and its report names nvservices, not the
     # game). Report names start with the Unix time.
-    ids = profile_title_ids()
+    ids = {"%016x" % read_profile(game)["title_id"]} if game else profile_title_ids()
     since = time.time() - 2 * 86400
 
     def system_recent(n):
@@ -1765,6 +1968,7 @@ COMMANDS = {"ls": cmd_ls, "push-game": cmd_push_game, "push-nsp": cmd_push_nsp,
             "push-code": cmd_push_code,
             "push-settings": cmd_push_settings,
             "push-exefs": cmd_push_exefs, "push-romfs": cmd_push_romfs, "rm": cmd_rm,
+            "rm-game": cmd_rm_game,
             "pull-logs": cmd_pull_logs, "pull-modules": cmd_pull_modules,
             "write-ini": cmd_write_ini,
             "pull-settings": cmd_pull_settings, "set": cmd_set, "draw-dump": cmd_draw_dump,

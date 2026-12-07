@@ -115,7 +115,7 @@ static PeekOut g_peek_out[O2N_PEEK_MAX];
 static uint8_t *g_peek_big[O2N_PEEK_MAX];
 static bool g_dump_file_started;
 
-#define DUMP_FILE O2N_LOG_DIR "/stall-dumps.bin"
+#define DUMP_NAME "stall-dumps.bin" /* in o2n_log_dir() */
 #define DUMP_MAGIC 0x444E324Fu /* "O2ND" */
 
 /* One record of stall-dumps.bin, little-endian; the bytes read follow. */
@@ -229,9 +229,11 @@ static void log_big(uint32_t i, const O2nPeek *p, const PeekOut *o)
     if (o2n_log_get_level() == O2N_LOG_OFF) {
         return; /* log_level off: no log files */
     }
-    FILE *f = fopen(DUMP_FILE, g_dump_file_started ? "ab" : "wb");
+    char path[O2N_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", o2n_log_dir(), DUMP_NAME);
+    FILE *f = fopen(path, g_dump_file_started ? "ab" : "wb");
     if (!f) {
-        O2N_ERR("stall: cannot open %s for dump %s", DUMP_FILE, p->text);
+        O2N_ERR("stall: cannot open %s for dump %s", path, p->text);
         return;
     }
     g_dump_file_started = true;
@@ -1157,13 +1159,15 @@ static void play_sample(uint8_t t, Handle h)
 /* Every 64-byte block of the window's samples, to sum by function (the log lines show only the most sampled): one
    "window" line per thread, then "<module>+0x<offset> <samples>" lines. The
    file is emptied at the run's first window. Stall thread. */
-#define PLAY_FILE O2N_LOG_DIR "/play-profile.txt"
+#define PLAY_NAME "play-profile.txt" /* in o2n_log_dir() */
 static void play_file(uint32_t from, uint32_t to)
 {
     if (o2n_log_get_level() == O2N_LOG_OFF) {
         return; /* log_level off: no log files */
     }
-    FILE *f = fopen(PLAY_FILE, g_play_file_started ? "a" : "w");
+    char path[O2N_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", o2n_log_dir(), PLAY_NAME);
+    FILE *f = fopen(path, g_play_file_started ? "a" : "w");
     if (!f) {
         return;
     }

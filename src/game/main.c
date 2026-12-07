@@ -52,7 +52,7 @@ static void message_screen(const char *title, const char *text)
     printf("%s\n", title);
     printf("==============================================================================\n");
     printf("%s\n\n", text);
-    printf("Log: %s/last.log\n\nPress any button to close.\n", O2N_LOG_DIR);
+    printf("Log: %s/last.log\n\nPress any button to close.\n", o2n_log_dir());
     consoleUpdate(NULL);
     PadState pad;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);

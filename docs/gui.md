@@ -51,8 +51,9 @@ To run a build from source instead: `make gui` on Linux or
      `updates/<version>/`, each with `exefs` and `romfs`. A dump of another
      update than the profile's is refused. **Extract a NUP…** writes a dump
      folder out of a `.nup` file.
-  2. **Title (NSP)**: builds the title with the runtime. **Choose an icon…**
-     takes any picture and converts it.
+  2. **Title (NSP)**: builds the title with the runtime. It needs building
+     again only when the runtime's code changed. **Choose an icon…** takes
+     any picture and converts it.
   3. **Game modules**: only for games that load code at run time. Copy the
      game, install the title, let it run for a minute (without a shader pack
      the screen stays black), then **Fetch the modules**.
@@ -64,30 +65,46 @@ To run a build from source instead: `make gui` on Linux or
      while the dump, extractor, translator and compiler that made them are
      unchanged. A new translator translates every shader again; a new
      compiler compiles only the shaders its changes reach, or every shader
-     when its version is unknown. While compiling, the progress says how
-     many sources are new, reused and failed. After an app update whose
-     shader compiler changes some of the pack's shaders, the step opens
-     again: the new build compiles only those.
+     when its version is unknown. While translating and compiling, the
+     progress says how many shaders are done and, after the first half
+     minute, about how long the rest takes (from the rate so far; while
+     compiling it is weighted by shader size, since the largest shaders go
+     first). It also says how many sources are new, reused and failed.
+     After an app update whose shader compiler changes some of the pack's
+     shaders, the step opens again: the new build compiles only those. A
+     pack you picked yourself gets the same check.
   5. **Copy to the console**: what was copied, and what changed since.
      **Copy what changed** sends only that.
 
   **Handheld clocks** (before the title) picks the clocks the game asks for
   in handheld mode. **Movie pack** (after the shader pack) re-encodes movies
   larger or faster than the size and frame rate you choose (needs ffmpeg).
+
+  **Remove…** at the top of a game's page deletes parts of the game on the
+  SD card, or all of them (**Uninstall game**), and what the app made for it
+  on this PC: the title, its own shader pack, the shader work files and the
+  movie pack. Your dump and the game's profile are never deleted. Parts
+  removed from the card are sent again by the next copy.
 - **Console**: how files reach the SD card (Wi-Fi with an FTP app, USB, or a
   card folder), a connection test, fetching logs, and copying the settings
   app. To copy the files yourself: [usage.md](usage.md#copying-by-hand).
 - **Activity**: what the tools printed. IP addresses, console serials and
   title IDs are hidden, so it can be shared.
-- **Settings**: shader pack builds. **Threads**: processes at once (default:
-  every CPU thread but two). **Memory**: GiB the compiles may use (default:
-  the free memory minus 2 GiB). **Best of two**: also builds each shader a
-  second way and keeps the better one; much slower, for a very small gain,
-  off by default. **Rebuilds**: what a new build of a pack writes. **Full
-  pack** (default) writes the whole pack again: less space on the SD card,
-  a longer copy. **Fix pack** writes only the changed shaders to
-  `shaders.fix.pack` next to the pack, and only that file is copied: more
-  space on the card, a shorter copy.
+- **Settings**: how shader packs are built.
+  - **Threads**: how many compiles run at once. Default: every CPU thread
+    but two.
+  - **Memory**: how many GiB the compiles may use. Default: the free memory
+    minus 2 GiB.
+  - **Best of two**: builds each shader two ways and keeps the faster one.
+    The build takes much longer and the game gets only a little faster.
+    Off by default.
+  - **Rebuilds**: what happens when a pack is built again, for example
+    after an update of the tools.
+    - **Full pack** (default): the whole pack is written and copied again.
+      Uses less space on the SD card.
+    - **Fix pack**: only the changed shaders go into a small extra file,
+      `shaders.fix.pack`, and only that file is copied. Copies faster, uses
+      more space on the card.
 
 After copying, install `sdmc:/switch/ounce2nx/install/<Name>.nsp` with an
 NSP installer. A title with a new icon or name may keep the old one on the

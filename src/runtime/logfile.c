@@ -2,11 +2,37 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "o2n/boot.h"
 #include "o2n/config.h"
 #include "o2n/log.h"
+
+/* Room left in an O2N_PATH_MAX path for a file name after it. */
+static char g_log_dir[O2N_PATH_MAX - 64] = O2N_LOG_DIR;
+
+const char *o2n_log_dir(void)
+{
+    return g_log_dir;
+}
+
+void o2n_log_set_dir(const char *game)
+{
+    char dir[sizeof(g_log_dir)];
+    struct stat st;
+    if (!game || !game[0]) {
+        return;
+    }
+    int n = snprintf(dir, sizeof(dir), "%s/%s/%s", O2N_GAMES_DIR, game, O2N_GAME_LOG_DIR);
+    if (n <= 0 || (size_t)n >= sizeof(dir)) {
+        return;
+    }
+    mkdir(dir, 0777);
+    if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+        memcpy(g_log_dir, dir, (size_t)n + 1);
+    }
+}
 
 static FILE *g_file;
 static void (*g_mirror)(const char *line, size_t len);
@@ -28,16 +54,16 @@ bool o2n_logfile_open(const char *path)
 {
     o2n_logfile_close();
     char prev[O2N_PATH_MAX];
-    snprintf(prev, sizeof(prev), "%s/prev.log", O2N_LOG_DIR);
+    snprintf(prev, sizeof(prev), "%s/prev.log", g_log_dir);
     remove(prev);
     rename(path, prev);
     /* The diagnostic dumps of an earlier run (nvn_dk.c), so a pull holds
        only this run's. */
     for (int i = 1; i <= 16; i++) {
         char old[O2N_PATH_MAX];
-        snprintf(old, sizeof(old), "%s/screen-%d.bmp", O2N_LOG_DIR, i);
+        snprintf(old, sizeof(old), "%s/screen-%d.bmp", g_log_dir, i);
         remove(old);
-        snprintf(old, sizeof(old), "%s/rb-%d.bin", O2N_LOG_DIR, i);
+        snprintf(old, sizeof(old), "%s/rb-%d.bin", g_log_dir, i);
         remove(old);
     }
     g_file = fopen(path, "w");
@@ -78,7 +104,7 @@ void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len))
 void o2n_summary_write(const char *text)
 {
     char path[O2N_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/last-summary.txt", O2N_LOG_DIR);
+    snprintf(path, sizeof(path), "%s/last-summary.txt", g_log_dir);
     FILE *f = fopen(path, "w");
     if (!f) {
         return;
@@ -93,7 +119,7 @@ void o2n_summary_write(const char *text)
 bool o2n_summary_read(char *out, size_t outsz)
 {
     char path[O2N_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/last-summary.txt", O2N_LOG_DIR);
+    snprintf(path, sizeof(path), "%s/last-summary.txt", g_log_dir);
     FILE *f = fopen(path, "r");
     if (!f) {
         return false;

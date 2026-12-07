@@ -139,6 +139,7 @@ Nintendo. Game names belong to their owners.
 - [libvpx](https://chromium.googlesource.com/webm/libvpx): movie decoding
 - [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR):
   upscaling
+- Timothy Lottes' FXAA 3.11: the anti-aliasing algorithm
 - [borealis](https://github.com/xfangfang/borealis): the settings app and
   desktop app UI
 - [hacBrewPack](https://github.com/gayhearts/hacBrewPack) and

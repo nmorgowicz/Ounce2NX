@@ -292,6 +292,44 @@ class ShbuildTranslateTest(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.join(self.work, "in")), [])
         self.assertEqual(os.listdir(os.path.join(work2, "in")), [])
 
+    def test_stopped_pass_resumes_with_its_failures(self):
+        # A pass of a new translator that stops part way: what it finished,
+        # failures included, is kept; only the rest is translated again.
+        for k in ("a", "b", "c", "d"):
+            self.add(k)
+        self.fake.fail = {"b"}
+        tr = o2n_shbuild.translation_plan
+        new, fails, resumed = tr(self.work, self.jobs, "x2", "x1", {}, lambda j: True)
+        self.assertEqual((len(new), resumed), (4, 0))
+
+        def stop_at_c(key):
+            if key == "c":
+                raise KeyboardInterrupt
+        self.fake.on_key = stop_at_c
+        with self.assertRaises(KeyboardInterrupt):
+            o2n_shbuild.translate(self.opts(), new, fails, log=True)
+        saved = o2n_shbuild.load_fails(self.opts())
+        new, fails, resumed = tr(self.work, self.jobs, "x2", "x1", saved, lambda j: True)
+        self.assertEqual(sorted(j["key"] for j in new), ["c", "d"])
+        self.assertEqual((resumed, sorted(fails)), (2, ["b"]))
+
+
+class EtaTest(unittest.TestCase):
+    def test_eta_waits_then_scales_remaining_work(self):
+        eta = o2n_shbuild.eta_suffix
+        self.assertEqual(eta(0, 10, 100, now=29), "")  # too early to say
+        self.assertEqual(eta(0, 0, 100, now=600), "")  # nothing done yet
+        self.assertEqual(eta(0, 100, 100, now=600), "")  # finished
+        self.assertEqual(eta(0, 25, 100, now=60), " eta 180 s")
+
+    def test_compile_eta_weights_size_and_skips_reuse(self):
+        # One large new source took the time; a reused one costs nothing:
+        # the rest (one source half the large one's size) takes half as long.
+        line = o2n_shbuild.compiled_line("", 2, 3, {"new": 1, "reused": 1, "failed": 0,
+                                                    "attempted": 1},
+                                          o2n_shbuild.eta_suffix(0, 200, 300, now=100))
+        self.assertTrue(line.endswith("1 attempted) eta 50 s"), line)
+
 
 if __name__ == "__main__":
     unittest.main()

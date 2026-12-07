@@ -22,7 +22,9 @@ parts were written. The parts are written whole instead when a shader in
 them is no longer built, when the changes come to more than a quarter of the
 pack's bytes, or when the first queue's scratch would differ from a whole
 pack's; with no change, the fix pack is removed. An <out.pack> that is
-itself named shaders.fix.pack is written as any pack.
+itself named shaders.fix.pack is written as any pack. shaders.uam.json beside
+a pack names the uam that built it (o2n_shbuild.py writes it after the pack);
+any write here removes it, since this tool does not know the uam.
 
 A pack larger than --part-mib (default 3584: below FAT32's 4 GiB file limit
 and the format's 32-bit offsets) is written as several parts, each a complete
@@ -74,6 +76,9 @@ import sys
 
 MAGIC = b"O2NSHPK1"
 FIX_NAME = "shaders.fix.pack"  # include/o2n/nvn_pack.h O2N_PACK_FIX_NAME
+# Which uam built the pack beside it: written by tools/shaders/o2n_shbuild.py
+# after the pack, removed here whenever the pack or its fix pack changes.
+RECORD_NAME = "shaders.uam.json"
 FIX_SHARE = 4  # a fix pack holds at most 1/FIX_SHARE of the pack's bytes
 DKSH_MAGIC = 0x48534B44
 DK_STAGE = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4, "cs": 5}
@@ -444,6 +449,65 @@ def fix_plan(out, keys, blobs):
     return diff
 
 
+def remove_record(out):
+    """Removes the uam record beside the pack at out (see RECORD_NAME)."""
+    rec = os.path.join(os.path.dirname(os.path.abspath(out)), RECORD_NAME)
+    if os.path.exists(rec):
+        os.remove(rec)
+
+
+def module_has_constants(head):
+    """True if the DKSH module at the start of `head` has constant data
+    (its program's constbuf1), None when head is too short to tell."""
+    if len(head) < 24:
+        return None
+    poff = struct.unpack_from("<I", head, 16)[0]
+    if poff + 20 > len(head):
+        return None
+    return struct.unpack_from("<I", head, poff + 16)[0] != 0
+
+
+def entries_with_constants(path):
+    """{key: True if its module has constant data} of a pack and its later
+    parts, reading only the start of each entry."""
+    out = {}
+    for n in range(MAX_PARTS):
+        p = path if n == 0 else part_name(path, n)
+        if not os.path.exists(p):
+            break
+        with open(p, "rb") as f:
+            head = f.read(16)
+            if len(head) != 16 or head[:8] != MAGIC:
+                raise ValueError("%s: not a shader pack" % p)
+            count = struct.unpack_from("<I", head, 8)[0]
+            index = [struct.unpack_from("<QII", f.read(16)) for _ in range(count)]
+            for key, off, size in index:
+                f.seek(off)
+                b = f.read(min(size, 1024))
+                ncb, ntx, nim, nsb, _flags, nc2 = struct.unpack_from("<6B", b, 1)
+                at = (8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7
+                has = module_has_constants(b[at:])
+                if has is None:
+                    f.seek(off)
+                    has = module_has_constants(entry_dksh(f.read(size))) or False
+                out.setdefault("%016x" % key, has)
+    return out
+
+
+def old_dfdy_count(pack):
+    """How many shaders the runtime would load from the pack at `pack` (its
+    fix pack first) whose module has constant data. uam before the dFdy fix
+    (tools/shaders/uam/changes.json, e015ad728c5b1a80) left 16 bytes of it
+    in every shader that calls dFdy, and the fixed uam leaves none in any
+    shader: a pack without a uam record with such shaders needs them built
+    again."""
+    have = entries_with_constants(pack)
+    fix = os.path.join(os.path.dirname(os.path.abspath(pack)), FIX_NAME)
+    if os.path.exists(fix):
+        have.update(entries_with_constants(fix))
+    return sum(1 for v in have.values() if v)
+
+
 def remove_fix(out, why):
     """Removes the fix pack beside the pack at out (see --fix-pack)."""
     fix = os.path.join(os.path.dirname(os.path.abspath(out)), FIX_NAME)
@@ -539,6 +603,8 @@ def main():
                 big.append(k)
             else:
                 refused.append(k)
+    if main_pack:
+        remove_record(out)
     if fix_mode and main_pack and os.path.exists(out):
         plan = fix_plan(out, keys, blobs)
         if isinstance(plan, list) and 16 + sum(24 + len(blobs[i]) for i in plan) > part_bytes:

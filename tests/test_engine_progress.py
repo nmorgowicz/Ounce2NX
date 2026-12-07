@@ -42,6 +42,15 @@ class TestProgressParsing(unittest.TestCase):
         self.assertEqual(o2n_engine.parse_progress("o2n_shbuild: translated 2 of 9"),
                          ("translate", 2, 9, "shaders", "Part 2 of 3, translating"))
 
+    def test_remaining_time_joins_the_text(self):
+        got = o2n_engine.parse_progress(
+            "o2n_shbuild: compiled 5 of 9 (new 5, reused 0, failed 0; 5 attempted) eta 3725 s")
+        self.assertEqual(got[:4], ("compile", 5, 9, "sources"))
+        self.assertTrue(got[4].endswith("(5 attempted), about 1 h 03 min left"), got[4])
+        got = o2n_engine.parse_progress("o2n_shbuild: translated 600 of 1200 eta 20 s")
+        self.assertEqual(got[1:3], (600, 1200))
+        self.assertTrue(got[4].endswith(", about 1 min left"), got[4])
+
     def test_a_warning_is_not_progress(self):
         self.assertIsNone(o2n_engine.parse_progress(
             "o2n_shbuild: warning: 3 distinct shader sources failed the same way"))

@@ -52,7 +52,11 @@ typedef struct {
        scene_upscale): runs in place of the game's stretch of its scene to
        the picture (nvn_dk.c scene_stretch). 0: the game's own stretch. */
     uint32_t scene_upscale;
-    bool diagnostics;    /* diagnostics setting: rendering dumps on fixed frames */
+    /* scene_fxaa: the runtime's FXAA on the scene before its upscale, in
+       the DLSS stand-in (nvn_dk.c dlss_upscale) and in place of the game's
+       stretch (nvn_dk.c scene_stretch). */
+    bool scene_fxaa;
+    bool diagnostics;   /* diagnostics setting: rendering dumps on fixed frames */
     bool draw_timing;    /* draw_timing setting: GPU time by draw in sampled frames */
     bool draw_dump_sticks; /* draw_dump_sticks setting: both sticks start a draw dump */
     uint64_t record_buf; /* video_capture: the recording buffer set aside at boot, 0 if none */

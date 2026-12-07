@@ -33,6 +33,10 @@ enum {
    settings app shows ("None", "Bilinear + sharpening", "FSR 1"). */
 const char *o2n_up_name(uint32_t mode);
 const char *o2n_up_label(uint32_t mode);
+/* The passes of the scene upscale for log lines: mode's label, or with the
+   runtime's FXAA first (scene_fxaa) "FXAA + " and it, O2N_UP_NONE then
+   being a bilinear pass ("FXAA + Bilinear"). */
+const char *o2n_up_passes(uint32_t mode, bool fxaa);
 /* The mode a settings value names: O2N_UP_NONE for "", "none" or an
    unknown name. */
 uint32_t o2n_up_from_name(const char *name);
@@ -126,6 +130,30 @@ void o2n_up_hdr_source(uint16_t *texels);
 /* Checks O2N_UP_TEST_DST^2 texels read back: returns how many are wrong
    (0: passed), the first's index in *first. */
 uint32_t o2n_up_hdr_check(const uint16_t *texels, uint32_t *first);
+
+/* The FXAA check (the runtime FXAA before the scene upscale, scene_fxaa), with the
+   orientation the self-check found: a 16x16 texture, light above an edge
+   that drops a row every three columns (rows 4 to 8) and dark below,
+   through the FXAA pass 1:1 into a 16x16 target filled with a marker
+   (O2N_UP_TEST_MARKER, or O2N_UP_HDR_MARKER in each half). In RGBA8, and
+   for float colour in RGBA16F with the light above 1, through the tone map.
+   The right result has every texel written; each texel whose 5x5
+   neighbourhood in the source is one colour exactly that colour (FXAA
+   leaves a pixel without an edge alone; a flipped picture moves the edge,
+   so it fails here); each texel within the range of its 3x3 neighbourhood
+   (FXAA only blends neighbours); and at least O2N_UP_FXAA_BLEND texels
+   blended, their red away from both colours (a plain copy fails). */
+#define O2N_UP_FXAA_N 16u
+#define O2N_UP_FXAA_BLEND 8u
+/* Fills O2N_UP_FXAA_N^2 texels: RGBA8 as 0xAABBGGRR, or 4 halfs each
+   (r, g, b, a); rows tight. */
+void o2n_up_fxaa_source(uint32_t *texels);
+void o2n_up_fxaa_hdr_source(uint16_t *texels);
+/* Checks O2N_UP_FXAA_N^2 texels read back: returns how many are wrong (0
+   and *blended at least O2N_UP_FXAA_BLEND: passed), the first's index in
+   *first, the blended texels in *blended. */
+uint32_t o2n_up_fxaa_check(const uint32_t *texels, uint32_t *blended, uint32_t *first);
+uint32_t o2n_up_fxaa_hdr_check(const uint16_t *texels, uint32_t *blended, uint32_t *first);
 
 /* FSR 1's edge check, after the self-check above passed. The flat
    quadrants give the same picture whatever edge direction EASU works

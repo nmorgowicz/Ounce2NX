@@ -274,6 +274,22 @@ Button* button(const std::string& label, Kind kind, std::function<void()> onClic
 // Disables (or enables) a button; null is allowed.
 void enable(Button* b, bool on);
 
+// A choice that is on or off: a box with a tick, then its label. A click,
+// Enter or Space turns it over.
+class Check : public Pressable
+{
+  public:
+    Check(const std::string& label, bool on, std::function<void(bool)> onChange = {});
+    void setChecked(bool on);
+    bool isChecked() const { return checked; }
+    void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
+              brls::FrameContext* ctx) override;
+
+  private:
+    bool checked;
+    std::function<void(bool)> onChange;
+};
+
 // A whole row that opens something: hover background, hand cursor.
 class Row : public Pressable
 {
@@ -476,4 +492,9 @@ void alert(const std::string& title, const std::string& message);
 // A text field in a dialog (for a value without a field of its own).
 void ask(const std::string& title, const std::string& message, const std::string& current,
          const std::string& ok, std::function<void(const std::string&)> done);
+// A dialog around `content` (choices to make), `width` wide; `collect`
+// reads them before it closes, `onYes` after. A danger one starts on
+// Cancel.
+void form(const std::string& title, brls::View* content, float width, const std::string& yes,
+          Kind yesKind, std::function<void()> collect, std::function<void()> onYes);
 } // namespace o2n::desk

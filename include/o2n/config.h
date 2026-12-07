@@ -37,17 +37,27 @@
 
 #define O2N_SD_ROOT "sdmc:/switch/ounce2nx"
 #define O2N_GAMES_DIR O2N_SD_ROOT "/games"
+/* Shared logs: a title that did not find its folder, and titles built
+   before each game had its own (O2N_GAME_LOG_DIR). */
 #define O2N_LOG_DIR O2N_SD_ROOT "/logs"
+/* In a game's folder: its logs and captures (o2n_log_dir). */
+#define O2N_GAME_LOG_DIR "logs"
+/* In a game's folder: starts the draw dump when present ("after M frames
+   N", nvn_dk.c). */
+#define O2N_DRAWDUMP_NAME "drawdump.txt"
 /* In a game's folder: each module the game loads with nn::ro, kept once as
    <build ID>.nro for the PC shader extractor (src/runtime/ro.c,
    scripts/sdftp.py pull-modules). */
 #define O2N_MODULE_DIR "modules"
 /* Compute shader tests run by the NVN self-test when present (nvn_cstest.c). */
 #define O2N_CSTEST_DIR O2N_SD_ROOT "/cstest"
-/* Starts the draw dump when present ("after M frames N", nvn_dk.c). */
+/* The draw dump request of titles built before O2N_DRAWDUMP_NAME, still
+   read when the game's folder has none. */
 #define O2N_DRAWDUMP_FILE O2N_SD_ROOT "/drawdump.txt"
 #define O2N_SETTINGS_NAME "settings.ini"
 #define O2N_GAME_INFO_NAME "game.ini"
+/* In a game's folder: the shaders earlier runs loaded (nvn_dk.c). */
+#define O2N_WARM_NAME "shaders-warm.txt"
 
 #define O2N_CONFIG_VERSION 3
 /* retry_stop: consecutive failures of one IPC command after which the game
@@ -280,7 +290,7 @@ typedef struct {
                               below the render size */
 } O2nSceneChoice;
 /* The render sizes a game can offer, largest first (o2n_render_sizes). */
-#define O2N_RENDER_SIZE_MAX 9
+#define O2N_RENDER_SIZE_MAX 12
 typedef struct {
     uint16_t w, h;
 } O2nSize;
@@ -585,6 +595,17 @@ typedef struct {
        run that upscaler there instead (nvn_dk.c scene_stretch). A bad line
        sets option_bad_line. */
     bool scene_upscale;
+    /* scene_fxaa = [@<option>] on: the runtime's FXAA runs on the scene
+       before its upscale, in the DLSS stand-in (on the network's input
+       before its copy or upscale, nvn_dk.c dlss_upscale) and in place of
+       the game's stretch of a lowered scene (nvn_dk.c scene_stretch; the
+       runtime's bilinear pass when no upscaler is chosen); always, or with
+       an option only while it is on (scene_fxaa_opt, the option's index +
+       1). Once; a bad line, or an option not declared above it, sets
+       scene_fxaa_bad_line; the boot refuses. */
+    bool scene_fxaa;
+    uint32_t scene_fxaa_opt;
+    uint32_t scene_fxaa_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */
@@ -602,8 +623,8 @@ size_t o2n_option_group_len(const char *name);
 bool o2n_option_same_group(const char *a, const char *b);
 /* The render sizes gi offers, largest first, written to out (cap entries):
    1280x720 and the 16:9 sizes 1152x648, 1024x576, 960x540, 864x486,
-   768x432, 640x360, 512x288 and 416x234 that lie a whole number of
-   size_step steps below 1280x720, the same number across and down. Only
+   768x432, 704x396, 640x360, 576x324, 512x288, 448x252 and 416x234 that lie
+   a whole number of size_step steps below 1280x720, the same number across and down. Only
    1280x720 without size_step. Returns the count. */
 uint32_t o2n_render_sizes(const O2nGameInfo *gi, O2nSize *out, uint32_t cap);
 /* The index in that list of the largest size not above w x h on either
@@ -621,6 +642,9 @@ uint32_t o2n_present_upscale(const O2nGameInfo *gi, const O2nConfig *cfg);
    own stretch of its scene: the upscale group member cfg's upscaling names,
    when its value names one and gi has scene_upscale; else O2N_UP_NONE. */
 uint32_t o2n_scene_upscale(const O2nGameInfo *gi, const O2nConfig *cfg);
+/* Whether the runtime's FXAA runs before the scene's upscale (scene_fxaa):
+   its line without an option, or with its option on in cfg. */
+bool o2n_scene_fxaa(const O2nGameInfo *gi, const O2nConfig *cfg);
 /* Whether gi can change the scene size while the game runs: a dyn site
    (the game's own controller), a ranked size, a scene_gpu_time hook (the
    game's controller fed the GPU time) or a live site (the runtime's own
@@ -642,6 +666,12 @@ bool o2n_scene_choice(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
    ("option = up:fsr1 on ..."), else none. Boot and the settings app call
    it after loading both files. */
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi);
+/* Reset to defaults: deletes the settings file at path (a game without one
+   starts with the defaults, as after a fresh install, and follows its
+   profile's defaults when they change), then sets cfg to what loading would
+   give now: the defaults, and gi's (NULL: none) on top. False, and cfg left
+   as it was, when the file is there and cannot be deleted. */
+bool o2n_config_reset(O2nConfig *cfg, const O2nGameInfo *gi, const char *path);
 
 /* The name of the removed profile key gone_key (O2nGameInfo), and in *why
    what replaced it. */

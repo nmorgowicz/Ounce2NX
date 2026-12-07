@@ -38,6 +38,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
 /* Synthetic-code self-test through the real map/permission/gate path. */
 int o2n_selftest(char *err, size_t errsz);
 
+/* Where the logs and captures go: <games>/<game>/logs once
+   o2n_log_set_dir(game) made it, O2N_LOG_DIR before or when it could not.
+   Set once at boot, before any log file opens. */
+const char *o2n_log_dir(void);
+void o2n_log_set_dir(const char *game);
+
 /* Log file (launcher main thread only). */
 bool o2n_logfile_open(const char *path);
 void o2n_logfile_pump(void); /* drain the ring to the file and fsync */

@@ -106,6 +106,22 @@ const char *o2n_config_gone(uint32_t key, const char **why)
     return k_gone[key].key;
 }
 
+bool o2n_config_reset(O2nConfig *cfg, const O2nGameInfo *gi, const char *path)
+{
+    if (remove(path) != 0) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            fclose(f);
+            return false; /* there, and not deleted */
+        }
+    }
+    o2n_config_defaults(cfg);
+    if (gi) {
+        o2n_config_game_defaults(cfg, gi);
+    }
+    return true;
+}
+
 void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
 {
     if (!cfg->texture_size_set) {
@@ -1251,6 +1267,22 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->option_bad_line) {
                 gi->option_bad_line = lineno;
             }
+        } else if (strcmp(key, "scene_fxaa") == 0) {
+            /* scene_fxaa = [@<option>] on, once. */
+            uint32_t k = 0;
+            bool ref_ok = true;
+            if (*val == '@') {
+                size_t n = word_len(val + 1);
+                k = option_ref(gi, val + 1, n);
+                ref_ok = k != 0;
+                val = trim(val + 1 + n);
+            }
+            if (ref_ok && strcmp(val, "on") == 0 && !gi->scene_fxaa) {
+                gi->scene_fxaa = true;
+                gi->scene_fxaa_opt = k;
+            } else if (!gi->scene_fxaa_bad_line) {
+                gi->scene_fxaa_bad_line = lineno;
+            }
         } else if (strcmp(key, "shader_swap") == 0) {
             if (gi->shader_swap_count < O2N_SHADER_SWAP_MAX &&
                 parse_shader_swap(gi, val, &gi->shader_swap[gi->shader_swap_count])) {
@@ -1344,8 +1376,8 @@ bool o2n_option_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t k, bool
 
 /* The render sizes on offer before the size_step grid picks from them. */
 static const O2nSize k_render_sizes[O2N_RENDER_SIZE_MAX] = {
-    {1280, 720}, {1152, 648}, {1024, 576}, {960, 540}, {864, 486},
-    {768, 432},  {640, 360},  {512, 288},  {416, 234},
+    {1280, 720}, {1152, 648}, {1024, 576}, {960, 540}, {864, 486}, {768, 432},
+    {704, 396},  {640, 360},  {576, 324},  {512, 288}, {448, 252}, {416, 234},
 };
 
 uint32_t o2n_render_sizes(const O2nGameInfo *gi, O2nSize *out, uint32_t cap)
@@ -1397,6 +1429,14 @@ uint32_t o2n_scene_upscale(const O2nGameInfo *gi, const O2nConfig *cfg)
         return O2N_UP_NONE;
     }
     return o2n_up_from_name(cfg->upscaling);
+}
+
+bool o2n_scene_fxaa(const O2nGameInfo *gi, const O2nConfig *cfg)
+{
+    if (!gi->scene_fxaa) {
+        return false;
+    }
+    return !gi->scene_fxaa_opt || o2n_option_on(gi, cfg, gi->scene_fxaa_opt - 1, NULL);
 }
 
 bool o2n_scene_dynamic(const O2nGameInfo *gi)

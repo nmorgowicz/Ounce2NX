@@ -373,6 +373,158 @@ bool needsConnection(const json::Value& st)
     return st["copy"]["needs"].size() > 0;
 }
 
+std::string joined(const std::vector<std::string>& items, const std::string& sep)
+{
+    std::string out;
+    for (const auto& s : items) {
+        out += (out.empty() ? "" : sep) + s;
+    }
+    return out;
+}
+
+// Remove… on a game's page: the game's parts on the console and the files
+// the app made for it on this computer (engine protocol 1.12, remove and
+// remove-local). The game's dump and profile are never offered.
+void openRemove(const std::string& folder)
+{
+    const json::Value& st = task("state:" + folder).result;
+    const json::Value& rm = st["remove"];
+    std::string name      = st["game"]["name"].str(folder);
+    bool noConsole        = needsConnection(st);
+    bool console          = !noConsole && !cardBusy();
+    // Not while the game's title or packs are made or copied.
+    bool here = !running("nsp:" + folder) && !running("movies:" + folder) &&
+                !anyRunning("push:" + folder + ":") && st["job"]["state"].str() != "running";
+    struct Choice
+    {
+        std::string id, title;
+        Check* check;
+    };
+    auto onCard   = std::make_shared<std::vector<Choice>>();
+    auto onPc     = std::make_shared<std::vector<Choice>>();
+    auto all      = std::make_shared<Check*>(nullptr);
+    auto chosen   = std::make_shared<std::vector<Choice>>(); // read on close
+    auto everyone = std::make_shared<bool>(false);
+
+    auto column = [](const std::string& head) {
+        auto c = vbox();
+        c->setWidth(250);
+        auto h = text(head, size::body, color::text2(), Face::SemiBold);
+        h->setMarginBottom(gap::xs);
+        c->addView(h);
+        return c;
+    };
+    auto left = column("On the console");
+    for (size_t i = 0; i < rm["card"].size(); i++) {
+        auto c = new Check(rm["card"][i]["title"].str(), false);
+        c->setEnabled(console);
+        left->addView(c);
+        onCard->push_back({ rm["card"][i]["id"].str(), rm["card"][i]["title"].str(), c });
+    }
+    *all = new Check("Uninstall game", false, [onCard](bool on) {
+        for (auto& c : *onCard) {
+            c.check->setEnabled(!on);
+        }
+    });
+    (*all)->setEnabled(console);
+    (*all)->setMarginTop(gap::s);
+    left->addView(*all);
+    if (!console) {
+        auto n = caption(noConsole ? "Needs the console connection." : "SD card busy.");
+        n->setMarginTop(gap::s);
+        left->addView(n);
+    }
+    auto right = column("On this computer");
+    right->setMarginLeft(gap::xl);
+    for (size_t i = 0; i < rm["local"].size(); i++) {
+        const json::Value& p = rm["local"][i];
+        auto c               = new Check(p["title"].str(), false);
+        std::vector<std::string> paths;
+        for (size_t k = 0; k < p["paths"].size(); k++) {
+            paths.push_back(homeShort(p["paths"][k].str()));
+        }
+        c->tip = joined(paths, "\n");
+        c->setEnabled(here);
+        right->addView(c);
+        onPc->push_back({ p["id"].str(), p["title"].str(), c });
+    }
+    if (rm["local"].size() == 0) {
+        auto n = caption("Nothing made by the app.");
+        n->setMarginTop(gap::s);
+        right->addView(n);
+    } else if (!here) {
+        auto n = caption("Waits for the game's build or copy.");
+        n->setMarginTop(gap::s);
+        right->addView(n);
+    }
+    auto content = hbox();
+    content->setAlignItems(brls::AlignItems::FLEX_START);
+    content->addView(left);
+    content->addView(right);
+
+    auto collect = [onCard, onPc, all, chosen, everyone] {
+        chosen->clear();
+        *everyone = (*all)->isEnabled() && (*all)->isChecked();
+        for (auto* list : { onCard.get(), onPc.get() }) {
+            for (auto& c : *list) {
+                if (c.check->isEnabled() && c.check->isChecked()) {
+                    chosen->push_back({ (list == onCard.get() ? "card:" : "pc:") + c.id, c.title,
+                                        nullptr });
+                }
+            }
+        }
+    };
+    auto go = [folder, name, chosen, everyone] {
+        std::vector<std::string> card, pc, cardNames, pcNames;
+        for (const auto& c : *chosen) {
+            bool isCard = c.id.rfind("card:", 0) == 0;
+            (isCard ? card : pc).push_back(c.id.substr(isCard ? 5 : 3));
+            (isCard ? cardNames : pcNames).push_back(c.title);
+        }
+        if (*everyone) {
+            card      = { "all" };
+            cardNames = { "every file of the game" };
+        }
+        if (card.empty() && pc.empty()) {
+            return;
+        }
+        std::string list;
+        if (!card.empty()) {
+            list += "On the console: " + joined(cardNames, ", ");
+        }
+        if (!pc.empty()) {
+            list += std::string(list.empty() ? "" : "\n") +
+                    "On this computer: " + joined(pcNames, ", ");
+        }
+        bool uninstall = *everyone;
+        confirm(uninstall ? "Uninstall " + name + "?" : "Remove from " + name + "?", list,
+                uninstall ? "Uninstall" : "Remove",
+                [folder, card, pc, uninstall] {
+                    if (!pc.empty()) {
+                        startTask("remove-local:" + folder, { "remove-local", folder, joined(pc, ",") },
+                                  [folder](const Task& t) {
+                                      refreshGame(folder);
+                                      if (!t.ok) {
+                                          alert("Couldn't remove everything", errorText(t));
+                                      }
+                                  });
+                    }
+                    if (!card.empty()) {
+                        startTask("remove:" + folder, { "remove", folder, joined(card, ",") },
+                                  [folder, uninstall](const Task& t) {
+                                      refreshGame(folder);
+                                      if (t.ok && uninstall) {
+                                          alert("Uninstalled", "Delete the title in System "
+                                                               "Settings > Data Management.");
+                                      }
+                                  });
+                    }
+                },
+                true);
+    };
+    form("Remove from " + name, content, 250 * 2 + gap::xl * 3, "Remove", Kind::Danger, collect, go);
+}
+
 // A small round status light.
 class Dot : public brls::View
 {
@@ -751,6 +903,7 @@ class GamesTab : public brls::Box
     std::string open; // the game shown; empty: the list
     Button* refresh = nullptr;
     Button* addGame = nullptr; // the list's New game…
+    Button* removeGame = nullptr; // a game's Remove…
     brls::Box* body = nullptr;
     std::vector<GameRow> rows;
     std::string rowsFor;
@@ -856,6 +1009,14 @@ class GamesTab : public brls::Box
             addGame->setMarginRight(gap::s); // as the Activity page's buttons
             showIf(addGame, canAddGames());
             h.actions->addView(addGame);
+        }
+        removeGame = nullptr;
+        if (!folder.empty()) {
+            removeGame = button("Remove…", Kind::Secondary, [this] { openRemove(open); });
+            removeGame->setMarginRight(gap::s);
+            showIf(removeGame, protocolMinor() >= 12);
+            enable(removeGame, false); // until the state is read
+            h.actions->addView(removeGame);
         }
         h.actions->addView(refresh);
         body = vbox();
@@ -1169,6 +1330,9 @@ class GamesTab : public brls::Box
         const Task& t = task("state:" + open);
         enable(refresh, !t.running);
         const json::Value& st = t.result;
+        showIf(removeGame, protocolMinor() >= 12);
+        enable(removeGame, st.has("remove") && !running("remove:" + open) &&
+                               !running("remove-local:" + open));
         std::string ids;
         for (size_t i = 0; i < st["steps"].size(); i++) {
             ids += st["steps"][i]["id"].str() + ",";
@@ -1652,7 +1816,7 @@ class GamesTab : public brls::Box
                          { "Shader pack", "*.pack" },
                          [folder](const std::string& p) { pickedLocal(folder, "shader_pack", p); });
             });
-            // Where the pack is built (about 25 GB): a roomy drive.
+            // Where the pack is built: a roomy drive.
             s.work = button("Change the work folder…", Kind::Secondary, [folder] {
                 std::string at = settings().work.empty()
                                      ? dirName(task("state:" + folder).result["work"].str())
@@ -1756,7 +1920,10 @@ class GamesTab : public brls::Box
             return latest(keys);
         }
         if (s.id == "copy") {
-            return latest(copyKeys(open));
+            // A removal from the console shows here too.
+            std::vector<std::string> keys = copyKeys(open);
+            keys.push_back("remove:" + open);
+            return latest(keys);
         }
         if (s.id == "dump") {
             return latest({ s.task, "nup:" + open });
@@ -1793,13 +1960,23 @@ class GamesTab : public brls::Box
         return s;
     }
 
+    static std::string removedText(const Task& t)
+    {
+        if (t.result["removed"].size() == 0) {
+            return "None of these were on the console.";
+        }
+        return t.result["title_note"].truthy() ? "Uninstalled from the console."
+                                               : "Removed from the console.";
+    }
+
     void fillStep(StepView& s, const json::Value& st, bool isNow)
     {
         const json::Value* step = findStep(st, s.id);
         std::string key         = stepTask(s, st);
         const Task& t           = task(key);
-        // The copy shows on the modules step while the game never ran.
-        bool hidden = s.id == "copy" && copyInModules(st);
+        // The copy shows on the modules step while the game never ran (a
+        // removal from the console on the copy step all the same).
+        bool hidden = s.id == "copy" && copyInModules(st) && key.rfind("remove:", 0) != 0;
         // Saving a choice is no work to show: the choice shows at once.
         bool busy = t.running && !hidden && s.id != "clocks";
         // A stop asked for is no failure (the shader step says it stopped).
@@ -1866,7 +2043,7 @@ class GamesTab : public brls::Box
                 primary = isNow && !blocked ? 1 : -1;
             }
             if (t.ran && t.ok && !busy && !hidden) {
-                note = copiedText(key, nsp);
+                note = key.rfind("remove:", 0) == 0 ? removedText(t) : copiedText(key, nsp);
             }
         } else if (s.id == "clocks") {
             done          = true; // a choice is always in effect, the default too
@@ -2202,9 +2379,6 @@ class GamesTab : public brls::Box
         if (job["skipped"].num() > 0) {
             detail += "\n" + std::to_string((long long)job["skipped"].num()) +
                       " skipped while finding shaders (" + work + "/extract/summary.txt).";
-        }
-        if (!done) {
-            detail += "\nTakes hours and about 25 GB.";
         }
         // The work folder: the extraction and the build; the pack goes
         // there too, or into the output folder (Setup). It is shown as the

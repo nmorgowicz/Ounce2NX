@@ -17,10 +17,10 @@ options:
                   source stops the build before it starts
   --no-profile    build without a profile (a test build): no replacements
   --keys FILE     only these keys (the first word of each line: a key list,
-                  or the runtime's logs/shaders-loaded.txt or
+                  or the game's logs/shaders-loaded.txt or
                   logs/shaders-missing.txt); may be given more than once.
                   Default: every shader of the extraction
-  --images FILE   the runtime's logs/shader-images.txt, may be given more
+  --images FILE   the game's logs/shader-images.txt, may be given more
                   than once: the formats the game binds to each shader's
                   images. A shader that loads from an image of another
                   format than the translator assumed is translated again
@@ -69,7 +69,8 @@ options:
 
 A work dir remembers which uam and translator built it (tools.json, by
 their files' hashes and the --host file's): after a rebuild of the translator every shader is
-translated again. Each compile's record (comp/<key>.json) names the uam that
+translated again. Such a pass lists the shaders it finished in xlate_done.txt,
+so a build stopped during it goes on where it was. Each compile's record (comp/<key>.json) names the uam that
 made it, by its binary's hash and its source id (o2n-uam --o2n-id). A newer
 uam compiles again only the sources its changes reach (UamChanges,
 tools/shaders/uam/changes.json), and every failed one or one built without
@@ -254,6 +255,31 @@ def tool_hashes(opts):
     dlls = [os.path.join(xd, f) for f in os.listdir(xd) if f.endswith(".dll")]
     return {"uam": file_hash([opts.uam]), "uam_id": uam_source_id(opts.uam),
             "xlate": file_hash(dlls + ([opts.host] if opts.host else []))}
+
+
+UAM_RECORD = "shaders.uam.json"  # tools/host/o2n_shpack.py RECORD_NAME
+
+
+def write_uam_record(pack, tools):
+    """Names the uam that built the pack at `pack` in shaders.uam.json beside
+    it, so a front end can tell a pack to build again wherever it was built.
+    Kept modules and a fix pack's main pack are what this uam makes too."""
+    path = os.path.join(os.path.dirname(os.path.abspath(pack)), UAM_RECORD)
+    with open(path + ".tmp", "w") as f:
+        json.dump({"uam": tools["uam"], "uam_id": tools.get("uam_id") or ""}, f)
+        f.write("\n")
+    os.replace(path + ".tmp", path)
+
+
+def read_uam_record(pack):
+    """(uam hash, uam source id) of shaders.uam.json beside the pack at
+    `pack`; (None, None) without one."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(pack)), UAM_RECORD)) as f:
+            rec = json.load(f)
+        return (str(rec["uam"]) or None), (str(rec.get("uam_id") or "") or None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None, None
 
 
 def uam_reaches(uam, old_hash, old_id=None):
@@ -823,7 +849,68 @@ def pack_workers(j):
     return max(1, min(os.cpu_count() or 2, 2 * j + 2))
 
 
-def translate(opts, jobs, fails):
+DONE_NAME = "xlate_done.txt"  # a translator's pass over every shader, so far
+
+
+def read_done(work):
+    """(translator hash, keys) of the work dir's unfinished pass: the keys
+    a pass with a translator new to the work dir finished before it
+    stopped. (None, empty) without one."""
+    try:
+        with open(os.path.join(work, DONE_NAME)) as f:
+            words = f.read().split()
+    except OSError:
+        return None, set()
+    return (words[0], set(words[1:])) if words else (None, set())
+
+
+def translation_plan(work, jobs, xlate, stamped, fails, todo):
+    """(jobs to translate, fails, keys done before) for the translator
+    xlate. stamped is the translator tools.json names (None without one);
+    todo(job) says whether a job of a work dir that translator made needs
+    translating. A new translator translates every job, but a pass of it
+    that stopped (read_done) keeps what it finished and its failures, so a
+    stopped build goes on where it was. A pass another translator left
+    unfinished is translated again."""
+    done_hash, done = read_done(work)
+    if stamped != xlate:
+        if done_hash == xlate:
+            return ([j for j in jobs if j["key"] not in done],
+                    {k: v for k, v in fails.items() if k in done}, len(done))
+        with open(os.path.join(work, DONE_NAME), "w") as f:
+            f.write(xlate + "\n")
+        return list(jobs), {}, 0
+    new = [j for j in jobs if todo(j)]
+    if done_hash is not None and done_hash != xlate:
+        new += [j for j in jobs if j["key"] in done and not todo(j)]
+    return new, fails, 0
+
+
+def finish_translation(work, tools):
+    """Every job translated: tools.json names the tools, the unfinished
+    pass is over."""
+    with open(os.path.join(work, "tools.json"), "w") as f:
+        json.dump(tools, f)
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(work, DONE_NAME))
+
+
+ETA_AFTER = 30  # seconds of a phase before its remaining time is shown
+
+
+def eta_suffix(start, done, total, now=None):
+    """' eta <seconds> s' for a progress line, from the rate so far: work
+    units (shaders, or source bytes) done since start, of total. Empty for
+    the first ETA_AFTER seconds and before any work is done: an early rate
+    says nothing."""
+    now = time.monotonic() if now is None else now
+    spent = now - start
+    if done <= 0 or done >= total or spent < ETA_AFTER:
+        return ""
+    return " eta %d s" % round(spent * (total - done) / done)
+
+
+def translate(opts, jobs, fails, log=False):
     """Runs the translator on jobs, one process per chunk of at most BATCH
     jobs, up to opts.j chunks at once. A chunk writes its inputs, runs its
     process and deletes the inputs on its own, so a slow chunk does not hold
@@ -831,7 +918,8 @@ def translate(opts, jobs, fails):
     process done, then every GLSL compressed). The GLSL of a finished chunk
     is compressed on the pack threads, on the cores its process leaves.
     Fills fails with {key: (message, where)} and removes the keys it
-    translated."""
+    translated. With log, each finished batch's keys are added to the work
+    dir's unfinished pass (translation_plan)."""
     if not jobs:
         return
     if getattr(opts, "xlate_protocol", None) is None:
@@ -852,6 +940,7 @@ def translate(opts, jobs, fails):
     lab = getattr(opts, "label", "")
     step = BATCH * j
     total, done, mark = len(jobs), 0, step
+    start = time.monotonic()
     with cf.ThreadPoolExecutor(min(j, len(chunks))) as ex, \
             cf.ThreadPoolExecutor(pack_workers(j)) as pack:
         for keys, out in ex.map(lambda ch: translate_chunk(opts, ch, gd, pack), chunks):
@@ -859,12 +948,18 @@ def translate(opts, jobs, fails):
                 fails.pop(k, None)
             fails.update(out)
             done += len(keys)
+            if log:
+                # Failures first: a key in the pass with no GLSL and no
+                # recorded failure would count as translated on resume.
+                write_fails(opts, fails)
+                with open(os.path.join(opts.work, DONE_NAME), "a") as f:
+                    f.write("".join(k + "\n" for k in keys))
             if done == total or done >= mark:
                 mark = done + step
                 write_fails(opts, fails)
                 if total > step:
-                    print("o2n_shbuild: %stranslated %d of %d" % (lab, done, total),
-                          flush=True)
+                    print("o2n_shbuild: %stranslated %d of %d%s" % (
+                        lab, done, total, eta_suffix(start, done, total)), flush=True)
 
 
 def translate_chunk(opts, jobs, gd, pack):
@@ -941,7 +1036,7 @@ def image_lines(path):
 def known_images(opts, rows):
     """Every image format line the extraction's shaders were ever bound with:
     <extract dir>/shader-images.txt plus the --images files. Lines of other
-    games' shaders (one logs/ folder serves every game) are left out. New
+    games' shaders (the shared logs/ of older titles) are left out. New
     lines are added to the file, so a pack built later, in another work dir
     or without --images, still translates those loads with their formats.
     Returns (lines, how many were new)."""
@@ -1513,14 +1608,15 @@ def failure_line(err):
     return (err or "").strip()[:200]
 
 
-def compiled_line(lab, done, total, counts):
+def compiled_line(lab, done, total, counts, eta=""):
     """A progress line the front end reads: outcomes kept apart, so a
     cached failure is counted once as a failure, never also as an attempt
     or a reuse. new counts this run's successes; attempted counts every
-    source this run compiled (new plus this run's failures)."""
+    source this run compiled (new plus this run's failures). eta is
+    eta_suffix's text, or empty."""
     return ("o2n_shbuild: %scompiled %d of %d (new %d, reused %d, failed %d; "
-            "%d attempted)" % (lab, done, total, counts["new"], counts["reused"],
-                               counts["failed"], counts["attempted"]))
+            "%d attempted)%s" % (lab, done, total, counts["new"], counts["reused"],
+                                 counts["failed"], counts["attempted"], eta))
 
 
 def compile_all(opts, comp, todo):
@@ -1554,6 +1650,14 @@ def compile_all(opts, comp, todo):
     # more (12-03).
     done, shown = 0, time.monotonic()
     counts = {"new": 0, "reused": 0, "failed": 0, "attempted": 0}
+    # The remaining time is weighted by source size: the largest go first
+    # and take far longer each, so a count-based rate would promise too
+    # little. Reused results take no time and leave the estimate.
+    size_of = {j["key"]: j["glsl_size"] for j in reps}
+    work = {"start": shown, "done": 0, "reused": 0, "total": sum(size_of.values())}
+
+    def eta():
+        return eta_suffix(work["start"], work["done"], work["total"] - work["reused"])
     print(compiled_line(lab, 0, len(reps), counts), flush=True)
     # A handful of sources failing one way is a uam limitation, not a
     # reason to stop: say it once, as soon as the pattern is there, and
@@ -1569,13 +1673,17 @@ def compile_all(opts, comp, todo):
         if outcome == "new":
             counts["new"] += 1
             counts["attempted"] += 1
+            work["done"] += size_of.get(key, 0)
         elif outcome == "reused":
             counts["reused"] += 1
+            work["reused"] += size_of.get(key, 0)
         elif outcome == "failed_new":
             counts["failed"] += 1
             counts["attempted"] += 1
+            work["done"] += size_of.get(key, 0)
         elif outcome == "failed_reused":
             counts["failed"] += 1
+            work["reused"] += size_of.get(key, 0)
         else:
             return  # no result recorded: nothing to report
         if warned or outcome != "failed_new":
@@ -1616,7 +1724,7 @@ def compile_all(opts, comp, todo):
                 now = time.monotonic()
                 if done == len(reps) or now - shown >= 2:
                     shown = now
-                    print(compiled_line(lab, done, len(reps), counts),
+                    print(compiled_line(lab, done, len(reps), counts, eta()),
                           flush=True)
     else:
         with cf.ThreadPoolExecutor(opts.j) as ex:
@@ -1628,7 +1736,7 @@ def compile_all(opts, comp, todo):
                 now = time.monotonic()
                 if done == len(reps) or now - shown >= 2:
                     shown = now
-                    print(compiled_line(lab, done, len(reps), counts),
+                    print(compiled_line(lab, done, len(reps), counts, eta()),
                           flush=True)
     if c.kept:
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
@@ -1751,17 +1859,15 @@ def second_version(opts, jobs, comp, fails, redo):
     before = read_json(stamp)
     bfails = load_fails(bo)
     gd = os.path.join(bo.work, "glsl")
-    if not isinstance(before, dict) or before.get("xlate") != bo.tools["xlate"]:
-        bfails = {}
-        new = bjobs
-    else:
-        new = [j for j in bjobs if j["key"] in redo or
-               (not os.path.exists(os.path.join(gd, j["key"] + ".json")) and j["key"] not in bfails)]
-    print("o2n_shbuild: second version (without the predicated block step): %d to translate" %
-          len(new), flush=True)
-    translate(bo, new, bfails)
-    with open(stamp, "w") as f:
-        json.dump(bo.tools, f)
+    stamped = before.get("xlate") if isinstance(before, dict) else None
+    new, bfails, resumed = translation_plan(
+        bo.work, bjobs, bo.tools["xlate"], stamped, bfails,
+        lambda j: j["key"] in redo or
+        (not os.path.exists(os.path.join(gd, j["key"] + ".json")) and j["key"] not in bfails))
+    print("o2n_shbuild: second version (without the predicated block step): %d to translate%s" %
+          (len(new), " (%d done before a stop)" % resumed if resumed else ""), flush=True)
+    translate(bo, new, bfails, log=stamped != bo.tools["xlate"])
+    finish_translation(bo.work, bo.tools)
 
     def same(j):  # a GLSL equal to the first version's is not kept
         k = j["key"]
@@ -1848,15 +1954,16 @@ def main():
         before = {}
     fails = load_fails(opts)
     gd = os.path.join(opts.work, "glsl")
-    if before.get("xlate") != opts.tools["xlate"]:
-        if before:
-            print("o2n_shbuild: the translator changed since this work dir was built: every "
-                  "shader is translated again", flush=True)
-        fails = {}
-        new = list(jobs)
-    else:
-        new = [j for j in jobs if not os.path.exists(os.path.join(gd, j["key"] + ".json"))
-               and j["key"] not in fails]
+    new_xlate = before.get("xlate") != opts.tools["xlate"]
+    new, fails, resumed = translation_plan(
+        opts.work, jobs, opts.tools["xlate"], before.get("xlate"), fails,
+        lambda j: not os.path.exists(os.path.join(gd, j["key"] + ".json")) and j["key"] not in fails)
+    if resumed:
+        print("o2n_shbuild: going on with the translation a stopped build began (%d shaders "
+              "done)" % resumed, flush=True)
+    elif new_xlate and before:
+        print("o2n_shbuild: the translator changed since this work dir was built: every "
+              "shader is translated again", flush=True)
     if before and before.get("uam") != opts.tools["uam"]:
         ch = UamChanges(opts.uam, opts.tools["uam_id"])
         if ch.steps(ch.id_of(before.get("uam"), before.get("uam_id"))) is None:
@@ -1867,10 +1974,9 @@ def main():
                   "compiled again where its changes reach it (tools/shaders/uam/changes.json)",
                   flush=True)
     print("o2n_shbuild: %d shaders, %d to translate" % (len(jobs), len(new)), flush=True)
-    translate(opts, new, fails)
+    translate(opts, new, fails, log=new_xlate)
     redo = {j["key"] for j in new}
-    with open(stamp, "w") as f:
-        json.dump(opts.tools, f)
+    finish_translation(opts.work, opts.tools)
     pack_all_glsl(opts, [j["key"] for j in jobs])  # plain GLSL of older runs
     stale = gs_stale(opts, [j for j in jobs if j["key"] not in fails])
     if stale:
@@ -1981,6 +2087,7 @@ def main():
         r = subprocess.call(cmd, **popen_kwargs())
         if r:
             die("o2n_shpack.py failed (%d)" % r)
+        write_uam_record(opts.pack, opts.tools)
     # Everything written to the disk now: a machine that stops soon after
     # (WSL shutting down when its last program ends) would otherwise lose
     # the newest files and leave them empty.

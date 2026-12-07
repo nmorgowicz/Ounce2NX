@@ -23,15 +23,28 @@ Commands:
                               (scripts/bootstrap.sh: its checks, borealis,
                               then make app): needs devkitPro; Linux and macOS
   card                        whether the console's SD card can be reached,
-                              and which games are on it
+                              and which games are on it; parts removed on
+                              the console come off the copy record (when it
+                              is this card's)
+  remove <folder> <part>[,<part>...] [--dry-run]
+                              delete parts of the game on the card
+                              (scripts/sdftp.py rm-game): romfs code pack fix
+                              movies logs settings title, or all; they come
+                              off the copy record
+  remove-local <folder> <part>[,<part>...] [--dry-run]
+                              delete what the app made for the game on this
+                              computer: nsp, pack (its own, never one chosen
+                              by hand), work (the shader work files), movies
+                              (its movie pack); never the dump or the profile
   push <folder> <what>        copy to the card: game, code, ini, nsp, pack,
                               fix, movies, romfs (scripts/sdftp.py), or
                               changed: each part
                               that is not on the card as it is here now (see
-                              "copied" below)
+                              "copied" below; parts removed on the console
+                              count as not copied)
   pull <folder> modules       the modules the game saved on the card, next
                               to its dump (scripts/sdftp.py pull-modules)
-  pull-logs                   the runtime's logs and crash reports, into
+  pull-logs                   each game's logs and crash reports, into
                               private/logs/<time> (scripts/sdftp.py pull-logs)
   push-settings               the settings app, build/Ounce2NX.nro
   nup-info <file.nup>         what a NUP container holds (tools/host/o2n_nup.py)
@@ -1247,7 +1260,10 @@ def cmd_state(args):
             "work": job_dir(args[0]), "copy": copy, "nsp": nsp_path(info),
             "dump_choices": dump_choices(info),
             "pack_target": profile_mod().pack_path(args[0], work_version(args[0])) or
-            os.path.join(job_dir(args[0]), "shaders.pack")}
+            os.path.join(job_dir(args[0]), "shaders.pack"),
+            # Remove: the card's parts (all offered) and the app's files here.
+            "remove": {"card": [{"id": p, "title": t} for p, t in REMOVE_TITLES],
+                       "local": local_remove_state(args[0], info)}}
 
 
 def cmd_set_local(args):
@@ -2558,6 +2574,56 @@ def cmd_preflight(args):
     return shader_preflight(args[0])
 
 
+PACK_CHECK_NAME = "pack-check.json"
+
+
+def chosen_pack_advice(folder, pack):
+    """Why a pack chosen by hand needs building again, or None. Its
+    shaders.uam.json (o2n_shbuild.py) names the uam that built it; a pack
+    from before that record is checked for shaders a uam before the dFdy fix
+    built (o2n_shpack.py old_dfdy_count), once per pack file."""
+    uam = shader_uam()  # o2n-uam.exe on Windows
+    try:
+        sb = shbuild_mod()
+        old, old_id = sb.read_uam_record(pack)
+        if old:
+            if os.path.isfile(uam) and sb.uam_reaches(uam, old, old_id):
+                return "The shader compiler changed since this pack was built: build it again."
+            return None
+        sig = []
+        d = os.path.dirname(os.path.abspath(pack))
+        for name in sorted(os.listdir(d)):
+            if name.startswith("shaders.") and name.endswith(".pack"):
+                st = os.stat(os.path.join(d, name))
+                sig.append([name, st.st_size, st.st_mtime_ns])
+        check = os.path.join(job_dir(folder), PACK_CHECK_NAME)
+        try:
+            with open(check) as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            doc = {}
+        if not (isinstance(doc, dict) and doc.get("pack") == os.path.abspath(pack)
+                and doc.get("sig") == sig and isinstance(doc.get("old_dfdy"), int)):
+            sys.path.insert(0, os.path.join(REPO, "tools", "host"))
+            try:
+                import o2n_shpack
+            finally:
+                sys.path.pop(0)
+            doc = {"pack": os.path.abspath(pack), "sig": sig,
+                   "old_dfdy": o2n_shpack.old_dfdy_count(pack)}
+            os.makedirs(job_dir(folder), exist_ok=True)
+            with open(check + ".tmp", "w") as f:
+                json.dump(doc, f)
+            os.replace(check + ".tmp", check)
+    except Exception:  # an unreadable pack or a broken checkout: no advice
+        return None
+    if doc["old_dfdy"]:
+        n = doc["old_dfdy"]
+        return ("Built before a shader compiler fix (%d shader%s): build it again." %
+                (n, "" if n == 1 else "s"))
+    return None
+
+
 def pack_state(info, folder):
     """(ok, detail, failed) of the game's shader pack: built by the app from
     this dump and these modules, or chosen by hand."""
@@ -2580,6 +2646,9 @@ def pack_state(info, folder):
             return False, ("The shader compiler changed since the last build: build it "
                            "again."), int(built.get("failed") or 0)
         return True, pack, int(built.get("failed") or 0)
+    advice = chosen_pack_advice(folder, pack)
+    if advice:
+        return False, advice, 0
     return True, pack, 0
 
 
@@ -2609,11 +2678,18 @@ def read_copied(folder):
     return parts if isinstance(parts, dict) else {}
 
 
-def save_copied(folder, parts, card):
+def save_copied(folder, parts, card, removed_title=True):
+    """removed_title: the title's record from before its file was removed
+    on the card (drop_copied), so a copy of the same title asks for no
+    reinstall; True keeps the one recorded, None drops it."""
     path = copied_path(folder)
+    if removed_title is True:
+        removed_title = read_copied_doc(folder).get("removed_title")
     doc = {"parts": parts}
     if card:
         doc["card"] = card
+    if isinstance(removed_title, dict) and "title" not in parts:
+        doc["removed_title"] = removed_title
     with open(path + ".tmp", "w") as f:
         json.dump(doc, f, indent=1, sort_keys=True)
     os.replace(path + ".tmp", path)
@@ -2650,7 +2726,7 @@ def same_card(folder, cid):
     this card's."""
     old = read_copied_doc(folder).get("card")
     if old and old != cid:
-        save_copied(folder, {}, cid)
+        save_copied(folder, {}, cid, None)
         return False
     if not old:
         save_copied(folder, read_copied(folder), cid)
@@ -2866,12 +2942,29 @@ def progress_text(text, m):
     return text
 
 
+ETA = re.compile(r" eta (\d+) s$")  # o2n_shbuild.py eta_suffix
+
+
+def eta_text(secs):
+    """About how long, for a person: rounded up to whole minutes, hours
+    with minutes past an hour."""
+    mins = max(1, -(-secs // 60))
+    if mins < 60:
+        return "about %d min left" % mins
+    return "about %d h %02d min left" % divmod(mins, 60)
+
+
 def parse_progress(line):
-    """(task, done, total, unit, text) for a progress line, else None."""
+    """(task, done, total, unit, text) for a progress line, else None. The
+    text ends with the remaining time when the line carries one."""
     for pat, task, unit, text in PROGRESS:
         m = pat.search(line)
         if m:
-            return task, int(m.group(1)), int(m.group(2)), unit, progress_text(text, m)
+            text = progress_text(text, m)
+            e = ETA.search(line)
+            if e:
+                text += ", " + eta_text(int(e.group(1)))
+            return task, int(m.group(1)), int(m.group(2)), unit, text
     return None
 
 
@@ -3198,9 +3291,49 @@ def cmd_card(args, via):
     def fn(sd, card):
         root = sd.ROOT if hasattr(sd, "ROOT") else "/switch/ounce2nx"
         games = sorted(n for n in card.list(root + "/games")) if card.exists(root) else []
-        return {"reachable": True, "ounce2nx": card.exists(root),
-                "games": [posixpath_base(g) for g in games]}
+        names = [posixpath_base(g) for g in games]
+        dropped = reconcile_copied(sd, card, names) if card.exists(root) else {}
+        return {"reachable": True, "ounce2nx": card.exists(root), "games": names,
+                "dropped": dropped}
     return with_card(via, fn)
+
+
+def reconcile_copied(sd, card, on_card, folders=None):
+    """Takes parts removed on the console (the settings app's Remove) off
+    each game's copy record (or those of `folders`), when the record is
+    this card's. Reads only."""
+    cid = read_card_id(sd, card)
+    out = {}
+    d = games_dir()
+    if folders is None:
+        folders = sorted(os.listdir(d)) if os.path.isdir(d) else []
+    for folder in folders:
+        if not os.path.isfile(os.path.join(d, folder, "profile.ini")):
+            continue
+        done = read_copied(folder) if os.path.isfile(copied_path(folder)) else {}
+        if not done or not cid or read_copied_doc(folder).get("card") != cid:
+            continue
+        try:
+            prof = sd.read_profile(os.path.join(d, folder))
+        except SystemExit:
+            continue
+        title = sd.o2n_profile.title_name(prof["name"], prof["folder"])
+        # A stopped copy's .part file and the modules the game saved are not
+        # the copied part.
+        parts = [p for p in sd.RM_PARTS if p != "fix"] if prof["folder"] in on_card else ["title"]
+        have = {p for p, path in sd.rm_targets(card, prof["folder"], title, parts)
+                if not path.endswith(".part") and not path.endswith("/modules")}
+        if prof["folder"] in on_card:
+            names = card.list("%s/games/%s" % (sd.ROOT, prof["folder"]))
+            if "game.ini" in names:
+                have.add("ini")
+            if "shaders.pack" not in names:
+                have.discard("pack")
+        gone = [p for p in COPY_PARTS if p in done and p not in have]
+        if gone:
+            drop_copied(folder, gone)
+            out[folder] = gone
+    return out
 
 
 def posixpath_base(p):
@@ -3250,6 +3383,256 @@ def remove_movies(sd, card, d, folder):
     save_copied(folder, done, read_copied_doc(folder).get("card"))
 
 
+# --- Remove ------------------------------------------------------------------
+# Card parts (sdftp.py rm-game, the settings app's Remove) and the copy record
+# parts each takes off: a removed part counts as not copied. fix takes the
+# pack's record, which holds the pack and its fix pack together.
+REMOVE_RECORDS = {"romfs": ("romfs",), "code": ("code",), "pack": ("pack",), "fix": ("pack",),
+                  "movies": ("movies",), "logs": (), "settings": (), "title": ("title",),
+                  "all": COPY_PARTS}
+REMOVE_TITLES = (("romfs", "Game data"), ("code", "Game code"), ("pack", "Shader pack"),
+                 ("fix", "Shader fix pack"), ("movies", "Movie pack"), ("logs", "Logs"),
+                 ("settings", "Settings"), ("title", "Title (NSP)"))
+
+
+def read_card_id(sd, card):
+    """The SD card's ID, or None: never written here."""
+    data = card.read("%s/%s" % (sd.ROOT, CARD_ID_NAME))
+    cid = data.decode("ascii", "replace").strip() if data else ""
+    return cid if re.fullmatch(r"[0-9a-f]{32}", cid) else None
+
+
+def record_is_cards(folder, cid):
+    """The copy record is this card's (or from before card IDs)."""
+    old = read_copied_doc(folder).get("card")
+    return not old or (cid is not None and old == cid)
+
+
+def drop_copied(folder, parts, keep_title=True):
+    """keep_title False: an uninstall, after which the installed title is
+    deleted too (a copy then asks for an install)."""
+    done = read_copied(folder)
+    if any(p in done for p in parts) or not keep_title:
+        title = done.get("title") if "title" in parts else True
+        title = title if keep_title else None
+        for p in parts:
+            done.pop(p, None)
+        save_copied(folder, done, read_copied_doc(folder).get("card"),
+                    title if isinstance(title, dict) or title is None else True)
+
+
+def remove_parts(args):
+    if len(args) != 2:
+        raise Failure("usage", "usage: remove <folder> <part>[,<part>...] [--dry-run]; parts: "
+                      "%s, or all" % " ".join(p for p in REMOVE_RECORDS if p != "all"))
+    parts = [p for p in args[1].split(",") if p]
+    if not parts or any(p not in REMOVE_RECORDS for p in parts) or \
+            ("all" in parts and len(parts) > 1):
+        raise Failure("usage", "Parts: %s, or all alone." %
+                      ", ".join(p for p in REMOVE_RECORDS if p != "all"))
+    return parts
+
+
+def cmd_remove(args, via):
+    """Deletes parts of a game on the card (sdftp.py rm-game) and takes them
+    off the copy record when it is this card's. The app's dialog is the
+    question: no --yes here. --dry-run: only what would go."""
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    parts = remove_parts(args)
+    folder = args[0]
+    d = profile_dir(folder)
+
+    def fn(sd, card):
+        prof = sd.read_profile(d)
+        title = sd.o2n_profile.title_name(prof["name"], prof["folder"])
+        if dry:
+            targets = sd.remove_game(card, prof["folder"], title, parts, dry=True)
+            return {"would": [{"part": p, "path": path} for p, path in targets]}
+        ours = record_is_cards(folder, read_card_id(sd, card))
+        if ours:
+            # Off the record first: a removal that stops shows them as not
+            # copied, and the next copy sends them again.
+            drop_copied(folder, [r for p in parts for r in REMOVE_RECORDS[p]],
+                        keep_title="all" not in parts)
+        count = [0]
+
+        def done(path):
+            count[0] += 1
+            if count[0] % 25 == 1:
+                emit("progress", task="remove", done=count[0], total=0, unit="files",
+                     text="Removing")
+        targets = sd.remove_game(card, prof["folder"], title, parts, done=done)
+        return {"removed": [{"part": p, "path": path} for p, path in targets],
+                "files": count[0], "record": ours, "title_note": "all" in parts}
+    res = with_card(via, fn)
+    res["game"] = folder
+    return res
+
+
+# Parts on this computer: only what the app made. Never the dump, its
+# modules or the game's profile.
+LOCAL_PARTS = ("nsp", "pack", "work", "movies")
+LOCAL_TITLES = {"nsp": "Title (NSP)", "pack": "Shader pack", "work": "Shader work files",
+                "movies": "Movie pack"}
+PACK_FILES = (["shaders.pack"] + ["shaders.%d.pack" % k for k in range(1, 8)] +
+              ["shaders.fix.pack", "shaders.sbuf", "shaders.uam.json"])
+
+
+def app_folders(folder):
+    """The folders the app writes for a game: its work folder (every
+    version's) and its packs in the output folder."""
+    out = [os.path.join(work_root(), folder)]
+    root = profile_mod().output_root()
+    if root:
+        out.append(os.path.join(root, "packs", folder))
+    return [os.path.realpath(p) for p in out]
+
+
+def game_versions(folder):
+    return profile_mod().versions(os.path.join(games_dir(), folder)) or [None]
+
+
+def local_targets(folder, info, parts):
+    """[(part, path)] of the app's files for these parts that exist. Each
+    path is checked to lie in the app's folders for the game (the title:
+    the title file and its .json), and outside the dump."""
+    out = []
+
+    def add(part, path):
+        if os.path.lexists(path) and all(path != q for _, q in out):
+            out.append((part, path))
+
+    versions = game_versions(folder)
+    if "nsp" in parts:
+        nsp = nsp_path(info)
+        add("nsp", nsp)
+        add("nsp", nsp + ".json")
+    if "pack" in parts:
+        for v in versions:
+            built = ((read_job_file(folder, v) or {}).get("built") or {}).get("pack")
+            dirs = {job_dir(folder, v)}
+            if built:
+                dirs.add(os.path.dirname(os.path.abspath(built)))
+            p = profile_mod().pack_path(folder, v)
+            if p:
+                dirs.add(os.path.dirname(p))
+            for d in sorted(dirs):
+                # A pack recorded outside the app's folders now (another
+                # output folder since) is left alone.
+                if any(os.path.realpath(d) == a or os.path.realpath(d).startswith(a + os.sep)
+                       for a in app_folders(folder)):
+                    for n in PACK_FILES:
+                        add("pack", os.path.join(d, n))
+    if "work" in parts:
+        for v in versions:
+            jd = job_dir(folder, v)
+            add("work", os.path.join(jd, "build"))
+            ex = os.path.join(jd, "extract")
+            # The image formats learned from console runs stay
+            # (o2n_shbuild.py known_images).
+            for n in sorted(os.listdir(ex)) if os.path.isdir(ex) else []:
+                if n != "shader-images.txt":
+                    add("work", os.path.join(ex, n))
+            for n in sorted(os.listdir(jd)) if os.path.isdir(jd) else []:
+                if n.startswith(JOB_LOG):
+                    add("work", os.path.join(jd, n))
+            # The check of a pack chosen by hand, made again when needed.
+            add("work", os.path.join(jd, PACK_CHECK_NAME))
+    if "movies" in parts:
+        for v in versions:
+            add("movies", os.path.join(job_dir(folder, v), "movies"))
+            p = profile_mod().pack_path(folder, v)
+            if p:
+                m = os.path.join(os.path.dirname(p), "movies.pack")
+                add("movies", m)
+                add("movies", m + ".json")
+    allowed = app_folders(folder)
+    nsp = os.path.realpath(nsp_path(info))
+    # dump_paths gives the current folder when no dump is chosen.
+    dump = [os.path.realpath(p) for p in dump_paths(info)] \
+        if info["local"].get("exefs") else []
+    for part, path in out:
+        real = os.path.realpath(os.path.dirname(path))
+        real = os.path.join(real, os.path.basename(path))
+        inside = any(real.startswith(a + os.sep) for a in allowed) or \
+            (part == "nsp" and real in (nsp, nsp + ".json"))
+        if not inside or any(real == x or real.startswith(x + os.sep) or
+                             x.startswith(real + os.sep) for x in dump):
+            raise Failure("not_ours", "%s is not a file the app made for this game." % path)
+    return out
+
+
+def local_remove_state(folder, info):
+    """The app's files for a game on this computer, by part, that exist."""
+    try:
+        targets = local_targets(folder, info, LOCAL_PARTS)
+    except Failure:
+        return []
+    return [{"id": part, "title": LOCAL_TITLES[part],
+             "paths": [p for x, p in targets if x == part]}
+            for part in LOCAL_PARTS if any(x == part for x, _ in targets)]
+
+
+def remove_local_path(path):
+    """A file, a link (never followed) or a folder."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)
+
+
+def cmd_remove_local(args):
+    """Deletes what the app made for a game on this computer: its title, its
+    own shader pack (never one chosen by hand), the shader work files, its
+    movie pack. --dry-run: only what would go."""
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    if len(args) != 2:
+        raise Failure("usage", "usage: remove-local <folder> <part>[,<part>...] [--dry-run]; "
+                      "parts: %s" % " ".join(LOCAL_PARTS))
+    folder = args[0]
+    parts = [p for p in args[1].split(",") if p]
+    if not parts or any(p not in LOCAL_PARTS for p in parts):
+        raise Failure("usage", "Parts: %s." % ", ".join(LOCAL_PARTS))
+    profile_dir(folder)
+    info = game_info(folder)
+    if any(p in parts for p in ("pack", "work", "movies")) and \
+            any(job_running(folder, v) for v in game_versions(folder)):
+        raise Failure("job_running", "A build of this game is running.", "Stop it first.")
+    targets = local_targets(folder, info, parts)
+    if dry:
+        return {"would": [{"part": p, "path": path} for p, path in targets], "game": folder}
+    gone = []
+    for part, path in targets:
+        remove_local_path(path)
+        gone.append({"part": part, "path": path})
+    if "work" in parts:
+        # Nothing left to continue: the job keeps only what it built.
+        for v in game_versions(folder):
+            job = read_job_file(folder, v)
+            path = os.path.join(job_dir(folder, v), JOB_FILE)
+            if job is None:
+                continue
+            if job.get("built"):
+                with open(path + ".tmp", "w") as f:
+                    json.dump({"built": job["built"]}, f, indent=1)
+                os.replace(path + ".tmp", path)
+            else:
+                os.remove(path)
+    # A pack or movie pack chosen from what went is chosen no more. Its copy
+    # stays on the card: off the record, or the next copy would take the
+    # movie pack off the card (copy_state "removed").
+    removed = [os.path.abspath(x["path"]) for x in gone]
+    for key, record in (("shader_pack", "pack"), ("movie_pack", "movies")):
+        chosen = version_local(folder).get(key) or ""
+        c = os.path.abspath(os.path.expanduser(chosen)) if chosen else ""
+        if c and any(c == r or c.startswith(r + os.sep) for r in removed):
+            choose_pack(folder, key, "")
+            drop_copied(folder, [record])
+    return {"removed": gone, "game": folder}
+
+
 def cmd_push(args, via):
     if len(args) != 2 or (args[1] not in PUSH and args[1] != "changed"):
         raise Failure("usage", "usage: push <folder> <%s|changed>" % "|".join(PUSH))
@@ -3257,6 +3640,8 @@ def cmd_push(args, via):
     d = profile_dir(folder)
     info = game_info(folder)
     before = read_copied(folder)
+    # The title copied before its file was removed on the card.
+    removed_title = read_copied_doc(folder).get("removed_title")
     todo = changed_pushes(copy_state(info, folder)) if args[1] == "changed" else [args[1]]
     if args[1] == "game" and any(p["id"] == "movies" and p["status"] == "removed"
                                  for p in copy_state(info, folder)):
@@ -3267,14 +3652,19 @@ def cmd_push(args, via):
     sent = []
 
     def fn(sd, card):
-        nonlocal todo, before
+        nonlocal todo, before, removed_title
         if not same_card(folder, card_id(sd, card)):
             # Another SD card than the last copy: it gets everything.
             emit("log", level="info", text="Another SD card than the last copy: the record "
                                            "starts over.")
             before = {}
+            removed_title = None
             if args[1] == "changed":
                 todo = changed_pushes(copy_state(info, folder))
+        elif args[1] == "changed" and \
+                reconcile_copied(sd, card, card.list(sd.ROOT + "/games"), [folder]):
+            # Parts removed on the console go again.
+            todo = changed_pushes(copy_state(info, folder))
         # What was sent, not found the same on the card already.
         send = card.send
 
@@ -3299,11 +3689,14 @@ def cmd_push(args, via):
             sd.push_settings_app(card)
         return None
     with_card(via, fn)
-    # A title that was sent is installed again on the console.
+    # A title that was sent is installed again on the console, unless it is
+    # the one copied before (its file removed on the console since).
     title = any("/install/" in p for p in sent)
-    old = before.get("title") if isinstance(before.get("title"), dict) else None
+    old = before.get("title") if isinstance(before.get("title"), dict) else \
+        removed_title if isinstance(removed_title, dict) else None
+    same = old is not None and old.get("stamp") == copy_now(info, folder).get("title")
     left = [p["id"] for p in copy_state(info, folder) if p["status"] == "missing"]
-    return {"pushed": todo, "game": folder, "missing": left, "reinstall": title,
+    return {"pushed": todo, "game": folder, "missing": left, "reinstall": title and not same,
             "settings_app": any(p.rstrip("/").split("/")[-1].startswith("Ounce2NX.nro")
                                 for p in sent),
             "first_title": title and old is None,
@@ -3316,12 +3709,15 @@ PULL = {"modules": "cmd_pull_modules"}
 
 def cmd_pull_logs(args, via):
     """The runtime's logs and the system's crash reports for these games, into
-    private/logs/<time> of the checkout (sdftp.py pull-logs)."""
+    private/logs/<time> of the checkout (sdftp.py pull-logs): each game's in
+    its folder's name, the shared logs of older titles at the top. "files":
+    the paths under "dir"."""
     dest = os.path.join(REPO, "private", "logs", time.strftime("%Y%m%d-%H%M%S"))
 
     def fn(sd, card):
         sd.cmd_pull_logs(card, [dest])
-        names = sorted(os.listdir(dest)) if os.path.isdir(dest) else []
+        names = sorted(os.path.relpath(os.path.join(r, n), dest)
+                       for r, _, ns in os.walk(dest) for n in ns)
         return {"dir": dest, "files": names}
     return with_card(via, fn)
 
@@ -3417,9 +3813,11 @@ COMMANDS = {
     "job-status": cmd_job_status,
     "job-watch": cmd_job_watch,
     "job-stop": cmd_job_stop,
+    "remove-local": cmd_remove_local,
 }
 CARD_COMMANDS = {"card": cmd_card, "push": cmd_push, "pull": cmd_pull,
-                 "pull-logs": cmd_pull_logs, "push-settings": cmd_push_settings}
+                 "pull-logs": cmd_pull_logs, "push-settings": cmd_push_settings,
+                 "remove": cmd_remove}
 
 
 def take(args, opt):

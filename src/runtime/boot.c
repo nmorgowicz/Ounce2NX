@@ -37,13 +37,40 @@
 #include "o2n/util.h"
 #include "o2n/version.h"
 
-/* The commit the runtime was built from (app/Makefile writes it; "-dirty"
-   with uncommitted changes), so a log names its build. */
-#if __has_include("o2n_commit.h")
-#include "o2n_commit.h"
-#else
-#define O2N_COMMIT "unknown"
-#endif
+/* The log names the runtime's build by its linker build ID (the module ID
+   of its NSO), not by a commit: no git name in the runtime, so a commit that
+   leaves its code alone leaves its bytes alone, and the desktop app asks for
+   no title rebuild. app/Makefile lists each build ID with its commit in
+   private/runtime-builds.txt. switch.ld puts the GNU build-id note last in
+   rodata, before the page-aligned __relro_start (make check-build checks
+   this). */
+extern const u8 __relro_start[] __attribute__((visibility("hidden")));
+
+#define BUILD_ID_SHOWN 8 /* bytes of the 20 in the log */
+
+static void own_build_id(char *hex, size_t hexsz)
+{
+    static const u8 head[16] = { 4, 0, 0, 0, 20, 0, 0, 0, 3, 0, 0, 0, 'G', 'N', 'U', 0 };
+    static const char digits[] = "0123456789abcdef";
+    // As a number: the search reads before the symbol, in the rodata.
+    uintptr_t end = (uintptr_t)__relro_start;
+    o2n_snprintf(hex, hexsz, "unknown");
+    for (uintptr_t at = end - 36; at >= end - 0x1000 - 36; at -= 4) {
+        const u8 *p = (const u8 *)at;
+        size_t k = 0;
+        while (k < sizeof(head) && p[k] == head[k]) {
+            k++;
+        }
+        if (k == sizeof(head) && hexsz > 2 * BUILD_ID_SHOWN) {
+            for (k = 0; k < BUILD_ID_SHOWN; k++) {
+                hex[2 * k]     = digits[p[16 + k] >> 4];
+                hex[2 * k + 1] = digits[p[16 + k] & 15];
+            }
+            hex[2 * BUILD_ID_SHOWN] = 0;
+            return;
+        }
+    }
+}
 
 #define STACK_GUARD 0x4000
 #define CODE_GUARD 0x10000
@@ -725,7 +752,9 @@ static void log_heap_layout(uint64_t reserve)
 static void log_header(const O2nConfig *cfg, const char *game)
 {
     u32 hos = hosversionGet();
-    O2N_INFO("Ounce2NX %s runtime (build %s)", O2N_VERSION, O2N_COMMIT);
+    char build[2 * BUILD_ID_SHOWN + 1];
+    own_build_id(build, sizeof(build));
+    O2N_INFO("Ounce2NX %s runtime (build %s)", O2N_VERSION, build);
     O2N_INFO("firmware %u.%u.%u%s, game folder \"%s\"", HOSVER_MAJOR(hos), HOSVER_MINOR(hos),
              HOSVER_MICRO(hos), hosversionIsAtmosphere() ? " (Atmosphere)" : "", game);
     O2N_INFO_LONG("settings: log_level %s, svc_trace %s, ipc_trace %s, boot_stop %s, retry_stop %u, "
@@ -1046,7 +1075,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
 
     mkdir(O2N_SD_ROOT, 0777);
     mkdir(O2N_LOG_DIR, 0777);
-    snprintf(log_path, sizeof(log_path), "%s/last.log", O2N_LOG_DIR);
+    /* The game's own log folder; the shared one if it cannot be made. */
+    o2n_log_set_dir(game);
+    snprintf(log_path, sizeof(log_path), "%s/last.log", o2n_log_dir());
     /* log_level off: no last.log (the earlier logs stay as they are); the
        one-line summary for the settings app is still written. */
     if (cfg->log_level != O2N_LOG_OFF && !o2n_logfile_open(log_path)) {
@@ -1216,6 +1247,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->max_aniso_bad_line) {
         FAIL("%s line %u: gpu_max_anisotropy must be 1, 2, 4, 8 or 16", O2N_GAME_INFO_NAME,
              gi->max_aniso_bad_line);
+    }
+    if (gi->scene_fxaa_bad_line) {
+        FAIL("%s line %u: scene_fxaa must be one line, [@<option>] on, its option declared above",
+             O2N_GAME_INFO_NAME, gi->scene_fxaa_bad_line);
     }
     if (gi->barrier_l2_bad_line) {
         FAIL("%s line %u: gpu_barrier_l2 must be on, off or alternate", O2N_GAME_INFO_NAME,
@@ -1618,6 +1653,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 t.patch_used += cave_bytes / 4;
             }
         }
+        /* The log reaches the card at each step from here to the game's
+           entry, so a hang in boot shows where it stopped. */
+        o2n_logfile_pump();
         /* Profile patches: last, so they are checked against the code as the
            game will run it. Those of an option set that is off are left out;
            the scene size words follow (o2n_patch_plan). */
@@ -1711,6 +1749,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         O2N_INFO("rewrite done: %zu patch words used of %zu (rewrite+map %lu ms)", t.patch_used,
                  t.patch_cap, (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+        o2n_logfile_pump();
         if (R_FAILED(rc)) {
             FAIL("MapProcessCodeMemory(0x%lx, 0x%lx bytes): 0x%x", (unsigned long)g_b.dst,
                  (unsigned long)g_b.lay.total_size, rc);
@@ -1733,6 +1772,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         }
         O2N_INFO("mapped %-8s at 0x%lx", ml->name, (unsigned long)(g_b.dst + ml->offset));
     }
+    o2n_logfile_pump();
     rc = svcSetProcessMemoryPermission(self, g_b.dst + g_b.lay.patch_offset, g_b.lay.patch_size,
                                        Perm_Rx);
     if (R_FAILED(rc)) {
@@ -1986,6 +2026,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              g_b.stack_dst, (unsigned long)g_o2n_gate.heap_reserve);
     log_memory("after map");
     log_heap_layout(g_o2n_gate.heap_reserve);
+    o2n_logfile_pump();
 
     if (cfg->boot_stop == O2N_STOP_MAP) {
         O2N_INFO("boot_stop = map: everything mapped; undoing");
@@ -2074,6 +2115,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  o2n_up_label(g_o2n_gfx.scene_upscale));
     } else if (gi->scene_upscale && !gi->upscale_group[0]) {
         O2N_ERR("game.ini: scene_upscale without an upscale group: it does nothing");
+    }
+    g_o2n_gfx.scene_fxaa = o2n_scene_fxaa(gi, cfg);
+    if (g_o2n_gfx.scene_fxaa) {
+        O2N_INFO("present: the runtime's FXAA on the scene before its upscale, in the DLSS "
+                 "stand-in or in place of the game's stretch (scene_fxaa%s%s; none if the FXAA "
+                 "check fails)",
+                 gi->scene_fxaa_opt ? ", option " : "",
+                 gi->scene_fxaa_opt ? gi->option[gi->scene_fxaa_opt - 1].name : "");
     }
     g_o2n_gfx.diagnostics = cfg->diagnostics;
     g_o2n_gfx.draw_timing = cfg->draw_timing;

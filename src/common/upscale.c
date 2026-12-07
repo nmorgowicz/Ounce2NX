@@ -15,6 +15,16 @@ const char *o2n_up_label(uint32_t mode)
     return mode < O2N_UP_COUNT ? k_label[mode] : k_label[0];
 }
 
+const char *o2n_up_passes(uint32_t mode, bool fxaa)
+{
+    static const char *const k_fxaa[O2N_UP_COUNT] = {"FXAA + Bilinear",
+                                                      "FXAA + Bilinear + sharpening", "FXAA + FSR 1"};
+    if (!fxaa) {
+        return o2n_up_label(mode);
+    }
+    return mode < O2N_UP_COUNT ? k_fxaa[mode] : k_fxaa[0];
+}
+
 uint32_t o2n_up_from_name(const char *name)
 {
     for (uint32_t m = 1; name && m < O2N_UP_COUNT; m++) {
@@ -225,6 +235,142 @@ uint32_t o2n_up_hdr_check(const uint16_t *texels, uint32_t *first)
         }
     }
     return bad;
+}
+
+/* --- the FXAA check -------------------------------------------------------------- */
+
+/* Light above an edge that drops a row every three columns, dark below. */
+static bool fxaa_light(int x, int y)
+{
+    return 3 * y < x + 12;
+}
+
+static const float k_fxaa_light[4] = {0.9f, 0.8f, 0.7f, 1.0f};
+static const float k_fxaa_dark[4] = {0.1f, 0.15f, 0.2f, 1.0f};
+/* Linear light, a channel above 1, alpha differing too. */
+static const float k_fxaa_hdr_light[4] = {6.0f, 4.0f, 2.0f, 0.5f};
+static const float k_fxaa_hdr_dark[4] = {0.05f, 0.1f, 0.2f, 1.0f};
+
+static uint32_t fxaa_byte(float v)
+{
+    return (uint32_t)(v * 255.0f + 0.5f);
+}
+
+void o2n_up_fxaa_source(uint32_t *texels)
+{
+    const int n = (int)O2N_UP_FXAA_N;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            const float *v = fxaa_light(x, y) ? k_fxaa_light : k_fxaa_dark;
+            texels[y * n + x] = fxaa_byte(v[3]) << 24 | fxaa_byte(v[2]) << 16 |
+                                fxaa_byte(v[1]) << 8 | fxaa_byte(v[0]);
+        }
+    }
+}
+
+void o2n_up_fxaa_hdr_source(uint16_t *texels)
+{
+    const int n = (int)O2N_UP_FXAA_N;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            const float *v = fxaa_light(x, y) ? k_fxaa_hdr_light : k_fxaa_hdr_dark;
+            for (int c = 0; c < 4; c++) {
+                texels[(y * n + x) * 4 + c] = o2n_up_half(v[c]);
+            }
+        }
+    }
+}
+
+/* The checks on the texels read back, 4 values each (0..1 for RGBA8,
+   linear light for float), written[i] false where the marker stayed:
+   light and dark the pattern's colours (light's red the larger); a value
+   may be off by rel of it plus abs; a blended red is more than gap away
+   from both. */
+static uint32_t fxaa_check(const float *v, const bool *written, const float *light,
+                           const float *dark, float rel, float abs_tol, float gap,
+                           uint32_t *blended, uint32_t *first)
+{
+    const int n = (int)O2N_UP_FXAA_N;
+    uint32_t bad = 0, mixed = 0;
+    *first = 0;
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            const float *t = &v[(y * n + x) * 4];
+            bool own = fxaa_light(x, y), flat = true, near_light = own, near_dark = !own;
+            /* The source's 5x5 neighbourhood and its 3x3 one, inside the
+               texture (the pass reads clamped to it). */
+            for (int dy = -2; dy <= 2; dy++) {
+                for (int dx = -2; dx <= 2; dx++) {
+                    int nx = x + dx < 0 ? 0 : x + dx >= n ? n - 1 : x + dx;
+                    int ny = y + dy < 0 ? 0 : y + dy >= n ? n - 1 : y + dy;
+                    bool l = fxaa_light(nx, ny);
+                    flat = flat && l == own;
+                    if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) {
+                        near_light = near_light || l;
+                        near_dark = near_dark || !l;
+                    }
+                }
+            }
+            const float *want = own ? light : dark;
+            bool ok = written[y * n + x];
+            for (int c = 0; c < 4 && ok; c++) {
+                /* The range of the colours in the 3x3 neighbourhood; a
+                   flat texel's own colour. */
+                float g = t[c], lo = want[c], hi = want[c];
+                if (near_light && !flat) {
+                    lo = light[c] < lo ? light[c] : lo;
+                    hi = light[c] > hi ? light[c] : hi;
+                }
+                if (near_dark && !flat) {
+                    lo = dark[c] < lo ? dark[c] : lo;
+                    hi = dark[c] > hi ? dark[c] : hi;
+                }
+                ok = g == g && g >= lo - lo * rel - abs_tol && g <= hi + hi * rel + abs_tol;
+            }
+            if (ok && t[0] > dark[0] + gap && t[0] < light[0] - gap) {
+                mixed++;
+            }
+            if (!ok && !bad++) {
+                *first = (uint32_t)(y * n + x);
+            }
+        }
+    }
+    *blended = mixed;
+    return bad;
+}
+
+/* The values read back, for fxaa_check: one check at a time, on the NVN
+   service thread or the host tests. */
+static float g_fxaa_v[O2N_UP_FXAA_N * O2N_UP_FXAA_N * 4u];
+static bool g_fxaa_written[O2N_UP_FXAA_N * O2N_UP_FXAA_N];
+
+uint32_t o2n_up_fxaa_check(const uint32_t *texels, uint32_t *blended, uint32_t *first)
+{
+    for (uint32_t i = 0; i < O2N_UP_FXAA_N * O2N_UP_FXAA_N; i++) {
+        g_fxaa_written[i] = texels[i] != O2N_UP_TEST_MARKER;
+        for (uint32_t c = 0; c < 4; c++) {
+            g_fxaa_v[i * 4u + c] = (float)((texels[i] >> (8u * c)) & 0xFFu) / 255.0f;
+        }
+    }
+    /* A byte either way; blended: more than 8 levels from both. */
+    return fxaa_check(g_fxaa_v, g_fxaa_written, k_fxaa_light, k_fxaa_dark, 0.0f, 1.5f / 255.0f,
+                      8.0f / 255.0f, blended, first);
+}
+
+uint32_t o2n_up_fxaa_hdr_check(const uint16_t *texels, uint32_t *blended, uint32_t *first)
+{
+    for (uint32_t i = 0; i < O2N_UP_FXAA_N * O2N_UP_FXAA_N; i++) {
+        bool marker = true;
+        for (uint32_t c = 0; c < 4; c++) {
+            marker = marker && texels[i * 4u + c] == O2N_UP_HDR_MARKER;
+            g_fxaa_v[i * 4u + c] = o2n_up_float(texels[i * 4u + c]);
+        }
+        g_fxaa_written[i] = !marker;
+    }
+    /* Half precision and the tone map's round trip (flat texels come
+       through unchanged); blended: 0.1 from both. */
+    return fxaa_check(g_fxaa_v, g_fxaa_written, k_fxaa_hdr_light, k_fxaa_hdr_dark, 0.01f, 0.002f,
+                      0.1f, blended, first);
 }
 
 /* --- FSR 1's edge check ---------------------------------------------------------- */

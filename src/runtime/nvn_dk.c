@@ -30,6 +30,7 @@
 
 #include "nvn_priv.h"
 #include "o2n/arena.h"
+#include "o2n/boot.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/config.h"
@@ -573,6 +574,16 @@ static __attribute__((noinline)) DkMemBlock memblock_make(const DkMemBlockMaker 
     if (__atomic_load_n(&g_nv_oom, __ATOMIC_ACQUIRE)) {
         return NULL;
     }
+    if (mm->size % DK_MEMBLOCK_ALIGNMENT) {
+        /* deko3d checks this only in its debug build; a release build's
+           block fails when it is made, with a plain "failed". */
+        char at[64];
+        o2n_gate_describe(ra, at, sizeof(at));
+        O2N_ERR("NVN: a memory block of 0x%x bytes, not a whole number of pages, asked for at "
+                "%s: not made",
+                mm->size, at);
+        return NULL;
+    }
     NvnGuard g;
     if (GUARD_TRY(&g)) {
         guard_log("dkMemBlockCreate");
@@ -626,6 +637,14 @@ static char g_game_dir[O2N_PATH_MAX];
 void o2n_nvn_set_game_dir(const char *dir)
 {
     snprintf(g_game_dir, sizeof(g_game_dir), "%s", dir);
+}
+
+/* A log or capture file: in the game's log folder (o2n_log_dir). */
+static FILE *log_fopen(const char *name, const char *mode)
+{
+    char path[O2N_PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", o2n_log_dir(), name);
+    return fopen(path, mode);
 }
 
 const char *o2n_nvn_game_dir(void)
@@ -931,7 +950,7 @@ static void note_missing(uint64_t key)
         if (o2n_log_get_level() == O2N_LOG_OFF) {
             return; /* log_level off: no log files */
         }
-        g_missing_file = fopen(O2N_LOG_DIR "/shaders-missing.txt", "w");
+        g_missing_file = log_fopen("shaders-missing.txt", "w");
         if (!g_missing_file) {
             return;
         }
@@ -962,7 +981,7 @@ static FILE *g_loaded_file;
    but never draws with are not read. A load whose entry is being read waits
    for that read; one whose entry is only queued reads it itself. At most
    PF_BYTES are kept; the oldest read entries go first. */
-#define WARM_NAME "shaders-warm.txt"
+#define WARM_NAME O2N_WARM_NAME
 #define WARM_MAX 32768u
 #define PF_ENTS 512u
 #define PF_BYTES (8u << 20)
@@ -1338,7 +1357,7 @@ static void note_loaded(uint64_t key, const PackPart *part)
         if (o2n_log_get_level() == O2N_LOG_OFF) {
             return;
         }
-        g_loaded_file = fopen(O2N_LOG_DIR "/shaders-loaded.txt", "w");
+        g_loaded_file = log_fopen("shaders-loaded.txt", "w");
         if (!g_loaded_file) {
             return;
         }
@@ -1384,7 +1403,7 @@ static void note_image(NvnShader *s, uint32_t k, uint64_t handle)
     if (!g_img_file) {
         g_img_file = o2n_log_get_level() == O2N_LOG_OFF
                          ? NULL
-                         : fopen(O2N_LOG_DIR "/shader-images.txt", "w");
+                         : log_fopen("shader-images.txt", "w");
         if (!g_img_file) {
             g_img_notes = IMG_NOTES_MAX;
             return;
@@ -4533,8 +4552,10 @@ static uint32_t tex_init(NvnCall *c)
         }
         for (uint32_t i = 0; i < NVN_TEX_BLOCK; i++) {
             if (!blk[i].used) {
+                static uint32_t gen; /* under g_nvn.lock */
                 memset(&blk[i], 0, sizeof(blk[i]));
                 blk[i].used = 1;
+                blk[i].gen = ++gen ? gen : ++gen; /* never 0 */
                 slot = b * NVN_TEX_BLOCK + i + 1;
                 break;
             }
@@ -7415,7 +7436,8 @@ void o2n_nvn_rx_first_image(void)
 
 /* --- draw dump (diagnostic) ------------------------------------------------------------
  *
- * Started by the card file O2N_DRAWDUMP_FILE ("after M frames N"), whatever
+ * Started by the game folder's O2N_DRAWDUMP_NAME, or the shared
+ * O2N_DRAWDUMP_FILE of older titles ("after M frames N"), whatever
  * the diagnostics setting: from the game's present M on, for N presents,
  * every record replayed on any queue goes to logs/draw-dump.bin as its text
  * line (cap_format, with texture sizes and formats). Each draw also gets its
@@ -7742,17 +7764,20 @@ static void dd_close(void)
     g_dd.state = 3;
     dd_rx_update();
     O2N_INFO("NVN draw dump: %s %lu records, %lu draws, %lu KiB (presents %lu to %lu) to "
-             O2N_LOG_DIR "/draw-dump.bin",
+             "%s/draw-dump.bin",
              ok ? "wrote" : "could not write all of", (unsigned long)g_dd.recs,
              (unsigned long)g_dd.draws, (unsigned long)(g_dd.bytes >> 10),
-             (unsigned long)g_dd.from, (unsigned long)g_dd.to);
+             (unsigned long)g_dd.from, (unsigned long)g_dd.to, o2n_log_dir());
 }
+
+/* The request file the dump was started by ("" for Glitch capture). */
+static char g_dd_request[O2N_PATH_MAX + 32];
 
 static void dd_start(uint64_t n)
 {
     g_dd.buf = malloc(DD_BUF);
     g_dd.seen = calloc(DD_SEEN * 3, sizeof(uint64_t));
-    g_dd.f = g_dd.buf && g_dd.seen ? fopen(O2N_LOG_DIR "/draw-dump.bin", "wb") : NULL;
+    g_dd.f = g_dd.buf && g_dd.seen ? log_fopen("draw-dump.bin", "wb") : NULL;
     if (!g_dd.f) {
         free(g_dd.buf);
         free(g_dd.seen);
@@ -7771,7 +7796,9 @@ static void dd_start(uint64_t n)
         g_dd.to = n + g_dd.frames;
     }
     /* Once only: a later start must not overwrite this dump. */
-    remove(O2N_DRAWDUMP_FILE);
+    if (g_dd_request[0]) {
+        remove(g_dd_request);
+    }
     dd_put("O2NDRAW1", 8);
     uint32_t kept = 0;
     if (g_dd.ring) {
@@ -7887,8 +7914,16 @@ static void dd_present_step(uint64_t n)
 {
     if (g_dd.state == 0) {
         g_dd.state = 3;
-        FILE *c = fopen(O2N_DRAWDUMP_FILE, "r");
+        /* The game folder's request; the shared one a title built before
+           it read. */
+        snprintf(g_dd_request, sizeof(g_dd_request), "%s/%s", g_game_dir, O2N_DRAWDUMP_NAME);
+        FILE *c = g_game_dir[0] ? fopen(g_dd_request, "r") : NULL;
         if (!c) {
+            snprintf(g_dd_request, sizeof(g_dd_request), "%s", O2N_DRAWDUMP_FILE);
+            c = fopen(g_dd_request, "r");
+        }
+        if (!c) {
+            g_dd_request[0] = 0;
             /* The draw_dump_sticks setting (the settings app's Glitch
                capture): "on sticks frames DD_STICKS_FRAMES" at every start
                without a card file. */
@@ -7938,10 +7973,10 @@ static void dd_present_step(uint64_t n)
             O2N_INFO("NVN draw dump: armed for both sticks pressed in at once, then %lu presents",
                      frames);
         } else {
-            O2N_ERR("NVN draw dump: " O2N_DRAWDUMP_FILE " must read \"after M frames N\", \"on "
+            O2N_ERR("NVN draw dump: %s must read \"after M frames N\", \"on "
                     "kept frames N\", \"on shader <16 hex digits> frames N\", \"on size WxH "
                     "frames N\" or \"on sticks frames N\" (the last four may end in \"after "
-                    "M\"); no dump");
+                    "M\"); no dump", g_dd_request);
             return;
         }
         /* An event trigger ending in " after M" waits for the event only from
@@ -8654,7 +8689,7 @@ static void rb_crops_write(void)
         return;
     }
     O2nDiagFile *d = &g_rb_df;
-    o2n_snprintf(d->path, sizeof(d->path), O2N_LOG_DIR "/rb-%u.bin", g_rb_k);
+    o2n_snprintf(d->path, sizeof(d->path), "%s/rb-%u.bin", o2n_log_dir(), g_rb_k);
     const uint32_t hdr[4] = {0x5242324fu /* "O2RB" */, 1u, g_rb_n, 0};
     memcpy(g_rb_hdr, hdr, sizeof(hdr));
     for (uint32_t k = 0; k < g_rb_n; k++) {
@@ -9407,7 +9442,7 @@ static void hls_present(void)
     /* The file, written by the launcher main thread; the memory is freed at
        the first present after it is done (state 4). */
     O2nDiagFile *d = &g_hls_df;
-    o2n_snprintf(d->path, sizeof(d->path), O2N_LOG_DIR "/hl-snap.bin");
+    o2n_snprintf(d->path, sizeof(d->path), "%s/hl-snap.bin", o2n_log_dir());
     const uint32_t hdr[8] = {0x4c48324fu /* "O2HL" */, 1u, g_hls_n, g_hls_ndraw,
                              (uint32_t)sizeof(HlsSnap), (uint32_t)sizeof(HlsDraw),
                              HLS_UBO, HLS_VSTRIDE};
@@ -9521,7 +9556,9 @@ static bool target_is_depth(const RecTarget *t)
    the boot self-test's put-back bound an R11G11B10F texture as its depth
    target, the GPU refused the format (method 0x3fa DepthTargetFormat =
    0xe0) and the channel failed, so every command after the first texture
-   clear of a list was lost. */
+   clear of a list was lost. The put-back now leaves out a target
+   whose slot holds another texture (last_rt_gen); this test stays behind
+   it. */
 static uint32_t rt_views(const RecRenderTargets *r, DkImageView cv[8], const DkImageView *pc[8],
                          DkImageView *dv, bool *has_depth)
 {
@@ -10015,12 +10052,31 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         dkCmdBufSetScissors(cb, 0, &sc, 1);
         dkCmdBufClearColor(cb, 0, r->mask & 0xF, r->rgba);
     }
-    /* Put back what the game bound. */
+    /* Put back what the game bound, less a target whose slot was given to
+       another texture since (the game finalized the one it bound: its
+       draws need targets bound again before they could use it). */
     if (rs->have_rt) {
+        RecRenderTargets back = rs->last_rt;
+        for (uint32_t i = 0; i < 9; i++) {
+            RecTarget *bt =
+                i ? (i <= back.ncolor && i <= 8 ? &back.color[i - 1] : NULL) : &back.depth;
+            const NvnTexHost *bh = bt && bt->tex ? nvn_tex_host(bt->tex) : NULL;
+            if (bt && bt->tex && (!bh || bh->gen != rs->last_rt_gen[i])) {
+                static bool told;
+                if (!told) {
+                    told = true;
+                    O2N_INFO("NVN: a texture clear puts back the game's render targets, but the "
+                             "%s target's slot %u holds another texture now (the game finalized "
+                             "the one it bound): it is left out",
+                             i ? "colour" : "depth", bt->tex);
+                }
+                bt->tex = 0;
+            }
+        }
         DkImageView cv[8], dv;
         const DkImageView *pc[8];
         bool has_depth;
-        uint32_t n = rt_views(&rs->last_rt, cv, pc, &dv, &has_depth);
+        uint32_t n = rt_views(&back, cv, pc, &dv, &has_depth);
         dkCmdBufBindRenderTargets(cb, pc, n, has_depth ? &dv : NULL);
     }
     /* No scissor set yet: deko3d's initial one, 0 to 0xFFFF (its queue
@@ -10777,14 +10833,43 @@ static void list_split(NvnQueueHost *q)
    dynamic resolution) with that target's size as its first size. Such a
    shader can reach the lowered scene through its texture coordinates only
    (the game's own picture would be wrong otherwise), so a smaller viewport
-   draws the same picture smaller. */
+   draws the same picture smaller. With scene_fxaa the runtime's FXAA runs
+   on the scene first, then the upscale (the runtime's bilinear pass in
+   place of the game's own stretch when no upscaler is chosen). A scene at
+   the target's size is no lowered texture: no stretch is found, and no
+   FXAA runs. */
 typedef struct {
     const NvnTexHost *t; /* the target */
     uint32_t w, h;       /* the scene's size */
     uint32_t src;        /* its texture slot */
+    uint32_t mode;       /* the upscaler (scene_upscale) */
+    bool fxaa;           /* FXAA first (scene_fxaa) */
 } SceneStretch;
 
+/* The scene upscaler is off after an error: the game's own stretch, and
+   without the runtime's FXAA no anti-aliasing (the game's own is off). */
+static void scene_stretch_off(void)
+{
+    O2N_ERR("NVN: upscale: off after that error; the game's stretch of its scene stays%s",
+            g_o2n_gfx.scene_fxaa ? ", without FXAA (no anti-aliasing)" : "");
+    o2n_up_failed();
+    g_o2n_gfx.scene_upscale = 0;
+    g_o2n_gfx.scene_fxaa = false;
+}
+
 static uint32_t g_ss_done;
+
+/* A scene stretched over the whole target keeps the target's shape (the
+   render size and dynamic resolution's steps keep it, give or take their
+   rounding): a w x h picture of another shape drawn from a lowered texture
+   is something else, such as a menu's preview panel drawn into part of the
+   target (tennis' character and racket previews). */
+static bool scene_shape_ok(uint32_t w, uint32_t h, uint32_t tw, uint32_t th)
+{
+    uint64_t want = ((uint64_t)w * th + tw / 2u) / tw; /* h at the target's shape */
+    uint64_t off = want > h ? want - h : h - want;
+    return off <= 2u + h / 64u;
+}
 
 static bool scene_stretch_find(const NvnReplayState *rs, uint32_t count, uint32_t instances,
                                SceneStretch *ss)
@@ -10833,31 +10918,55 @@ static bool scene_stretch_find(const NvnReplayState *rs, uint32_t count, uint32_
         return false;
     }
     /* A small draw reads the lowered scene into a target of its first size:
-       the stretch, or why not (once). */
+       the stretch, or why not (twice for each reason). A depth target bound
+       beside it is no matter while the draw can neither read nor write it
+       (no depth test, depth write, stencil test or depth bounds test; with
+       no depth/stencil state seen, unknown: refused): its picture does not
+       change with the viewport, and the upscaler writes the colour target
+       alone. */
     const DkViewport *v = &rs->vp[0];
-    const char *why = NULL;
+    const NvnTexHost *zt = rs->last_rt.depth.tex ? nvn_tex_host(rs->last_rt.depth.tex) : NULL;
+    bool z_used = !rs->have_ds || rs->ds.depthTestEnable || rs->ds.depthWriteEnable ||
+                  rs->ds.stencilTestEnable || rs->depth_bounds;
+    static const char *const k_why[] = {
+        "reads two lowered textures of different sizes",
+        "has more than one colour target",
+        "has a depth target it tests or writes",
+        "draws into a level other than the first",
+        "has viewport 0 not over the whole target",
+        "reads a scene larger than the target",
+        "reads a picture not of the target's shape",
+    };
+    int why = -1;
     if (src == UINT32_MAX) {
-        why = "reads two lowered textures of different sizes";
+        why = 0;
     } else if (rs->last_rt.ncolor != 1) {
-        why = "has more than one colour target";
-    } else if (rs->last_rt.depth.tex) {
-        why = "has a depth target";
+        why = 1;
+    } else if (rs->last_rt.depth.tex && z_used) {
+        why = 2;
     } else if ((ct->view.set & NVN_VIEW_LEVELS) && ct->view.base_level) {
-        why = "draws into a level other than the first";
+        why = 3;
     } else if (v->x != 0.0f || v->y != 0.0f || v->width != (float)t->width ||
                v->height != (float)t->height) {
-        why = "has viewport 0 not over the whole target";
+        why = 4;
     } else if (!w || !h || w > t->width || h > t->height) {
-        why = "reads a scene larger than the target";
+        why = 5;
+    } else if (!scene_shape_ok(w, h, t->width, t->height)) {
+        why = 6;
     }
-    if (why) {
-        static uint32_t told;
-        if (told++ < 2) {
+    if (why >= 0) {
+        static uint8_t told[sizeof(k_why) / sizeof(k_why[0])];
+        if (told[why] < 2) {
+            told[why]++;
             O2N_INFO("NVN: upscale: a draw of %u vertices reads a lowered scene (%ux%u) into "
-                     "texture %u (%ux%u) but %s (viewport 0 %d,%d %dx%d): the game's stretch "
-                     "stays for it",
-                     count, w, h, ct->tex, t->width, t->height, why, (int)v->x, (int)v->y,
-                     (int)v->width, (int)v->height);
+                     "texture %u (%ux%u) but %s (viewport 0 %d,%d %dx%d; depth target %u %ux%u, "
+                     "depth/stencil state %s: test %u write %u stencil %u, bounds %u): the "
+                     "game's stretch stays for it",
+                     count, w, h, ct->tex, t->width, t->height, k_why[why], (int)v->x, (int)v->y,
+                     (int)v->width, (int)v->height, rs->last_rt.depth.tex, zt ? zt->width : 0u,
+                     zt ? zt->height : 0u, rs->have_ds ? "seen" : "not seen",
+                     (unsigned)rs->ds.depthTestEnable, (unsigned)rs->ds.depthWriteEnable,
+                     (unsigned)rs->ds.stencilTestEnable, (unsigned)rs->depth_bounds);
         }
         return false;
     }
@@ -10875,29 +10984,36 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
 {
     NvnReplayState *rs = &q->rs;
     uint32_t mode = g_o2n_gfx.scene_upscale;
+    bool fxaa = g_o2n_gfx.scene_fxaa;
     if (!scene_stretch_find(rs, count, instances, ss)) {
         return false;
     }
+    ss->mode = mode;
+    ss->fxaa = fxaa;
     if (ss->t->format != 0x25 && ss->t->format != 0x38) {
         /* RGBA8 or its sRGB form only (nvn_upscale.c). */
         ONCE("NVN: upscale: the game stretches its scene into a target of format 0x%x, not one "
-             "the scene upscaler takes; its own stretch stays for it",
-             ss->t->format);
+             "the scene upscaler takes; its own stretch stays for it%s",
+             ss->t->format, fxaa ? ", without FXAA" : "");
         return false;
     }
     bool ok = false;
     NvnGuard g;
     if (GUARD_TRY(&g)) {
         guard_log("the scene upscaler's set-up");
-        O2N_ERR("NVN: upscale: off after that error; the game's stretch of its scene stays");
-        o2n_up_failed();
-        g_o2n_gfx.scene_upscale = 0;
+        scene_stretch_off();
         return false;
     }
-    ok = o2n_up_scene_ready(mode, ss->t->format, ss->t->width, ss->t->height);
+    ok = o2n_up_scene_ready(mode, fxaa, ss->t->format, ss->t->width, ss->t->height);
     GUARD_END(&g);
     if (!ok) {
-        g_o2n_gfx.scene_upscale = 0; /* the set-up failed: told once by the upscaler */
+        /* The set-up failed: told once by the upscaler. */
+        if (fxaa) {
+            ONCE("NVN: upscale: the game's stretch of its scene stays, without FXAA (no "
+                 "anti-aliasing)");
+        }
+        g_o2n_gfx.scene_upscale = 0;
+        g_o2n_gfx.scene_fxaa = false;
         return false;
     }
     DkViewport v = rs->vp[0];
@@ -10914,11 +11030,16 @@ static bool scene_stretch_begin(NvnQueueHost *q, uint32_t count, uint32_t instan
     }
     if (!g_ss_done) {
         const NvnTexHost *src = nvn_tex_host(ss->src);
+        char zn[64] = "";
+        if (rs->last_rt.depth.tex) {
+            o2n_snprintf(zn, sizeof(zn), "; depth target %u bound, neither tested nor written",
+                         rs->last_rt.depth.tex);
+        }
         O2N_INFO("NVN: upscale: the game stretches its scene (texture %u, %ux%u, first made "
-                 "%ux%u) into texture %u (%ux%u, format 0x%x): %s takes it",
+                 "%ux%u) into texture %u (%ux%u, format 0x%x%s): %s takes it",
                  ss->src, ss->w, ss->h, src ? src->full_w : 0u, src ? src->full_h : 0u,
-                 rs->last_rt.color[0].tex, ss->t->width, ss->t->height, ss->t->format,
-                 o2n_up_label(mode));
+                 rs->last_rt.color[0].tex, ss->t->width, ss->t->height, ss->t->format, zn,
+                 o2n_up_passes(mode, fxaa));
     }
     return true;
 }
@@ -10942,13 +11063,11 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
     NvnGuard g;
     if (GUARD_TRY(&g)) {
         guard_log("the scene upscaler");
-        O2N_ERR("NVN: upscale: off after that error; the game's stretch of its scene stays");
-        o2n_up_failed();
-        g_o2n_gfx.scene_upscale = 0;
+        scene_stretch_off();
     } else {
         O2nUpRect vr = {0, 0, ss->w, ss->h};
-        ok = o2n_up_scene(g_o2n_gfx.scene_upscale, &before, &ss->t->img, ss->t->width,
-                          ss->t->height, vr, &done);
+        ok = o2n_up_scene(ss->mode, ss->fxaa, &before, &ss->t->img, ss->t->width, ss->t->height,
+                          vr, &done);
         GUARD_END(&g);
     }
     ring_begin(q);
@@ -10971,13 +11090,14 @@ static void scene_stretch_end(NvnQueueHost *q, const SceneStretch *ss)
 
 /* The DLSS stand-in's copy (nvn.c nvnCommandBufferEvaluateDlss, marked
    REC_T2T_DLSS) with Bilinear + sharpening or FSR 1 for the scene
-   (scene_upscale): the list ends, the upscaler runs from the network's
-   input to its output on its own queue, and the next list waits for it, as
-   for the scene's stretch. An evaluation that does not enlarge (1:1)
-   stays a copy. False: the filtered copy runs. Each
-   guarded call has a frame of its own: nothing is read after a jump back. */
-static __attribute__((noinline)) bool dlss_ready(uint32_t mode, const NvnTexHost *in,
-                                                 const NvnTexHost *out)
+   (scene_upscale), FXAA first with scene_fxaa: the list ends, the upscaler
+   runs from the network's input to its output on its own queue, and the
+   next list waits for it, as for the scene's stretch. An evaluation that
+   does not enlarge (1:1) stays a copy, or with FXAA gets FXAA alone.
+   False: the filtered copy runs. Each guarded call has a frame of its own:
+   nothing is read after a jump back. */
+static __attribute__((noinline)) bool dlss_ready(uint32_t mode, bool fxaa, const NvnTexHost *in,
+                                                 const NvnTexHost *out, bool same)
 {
     NvnGuard g;
     if (GUARD_TRY(&g)) {
@@ -10985,14 +11105,16 @@ static __attribute__((noinline)) bool dlss_ready(uint32_t mode, const NvnTexHost
         O2N_ERR("NVN: upscale: off after that error; the DLSS stand-in keeps its filtered copy");
         o2n_up_failed();
         g_o2n_gfx.scene_upscale = 0;
+        g_o2n_gfx.scene_fxaa = false;
         return false;
     }
-    bool ok = o2n_up_dlss_ready(mode, in->format, out->format, out->width, out->height);
+    bool ok = o2n_up_dlss_ready(mode, fxaa, in->format, out->format, out->width, out->height,
+                                same ? 0 : in->width, same ? 0 : in->height);
     GUARD_END(&g);
     return ok;
 }
 
-static __attribute__((noinline)) bool dlss_run(uint32_t mode, const DkFence *before,
+static __attribute__((noinline)) bool dlss_run(uint32_t mode, bool fxaa, const DkFence *before,
                                                const NvnTexHost *in, const NvnTexHost *out,
                                                const O2nUpRect *crop, const O2nUpRect *dst,
                                                DkFence *done)
@@ -11003,9 +11125,10 @@ static __attribute__((noinline)) bool dlss_run(uint32_t mode, const DkFence *bef
         O2N_ERR("NVN: upscale: off after that error; the DLSS stand-in keeps its filtered copy");
         o2n_up_failed();
         g_o2n_gfx.scene_upscale = 0;
+        g_o2n_gfx.scene_fxaa = false;
         return false;
     }
-    bool ran = o2n_up_dlss(mode, before, &in->img, in->format, in->width, in->height, *crop,
+    bool ran = o2n_up_dlss(mode, fxaa, before, &in->img, in->format, in->width, in->height, *crop,
                            &out->img, out->format, out->width, out->height, *dst, done);
     GUARD_END(&g);
     return ran;
@@ -11014,6 +11137,7 @@ static __attribute__((noinline)) bool dlss_run(uint32_t mode, const DkFence *bef
 static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
 {
     uint32_t mode = g_o2n_gfx.scene_upscale;
+    bool fxaa = g_o2n_gfx.scene_fxaa;
     const NvnTexHost *in = nvn_tex_host(r->src.tex), *out = nvn_tex_host(r->dst.tex);
     const char *why = NULL;
     if (!in || !out || !in->ok || !out->ok) {
@@ -11047,10 +11171,11 @@ static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
                       (uint32_t)r->sr.height};
     O2nUpRect dst = {(uint32_t)r->dr.x, (uint32_t)r->dr.y, (uint32_t)r->dr.width,
                      (uint32_t)r->dr.height};
-    if (crop.w == dst.w && crop.h == dst.h) {
+    bool same = crop.w == dst.w && crop.h == dst.h;
+    if (same && !fxaa) {
         return false; /* 1:1: the copy is the same picture */
     }
-    if (!dlss_ready(mode, in, out)) {
+    if (!dlss_ready(mode, fxaa, in, out, same)) {
         return false; /* told by the upscaler */
     }
     NvnReplayState *rs = &q->rs;
@@ -11060,7 +11185,7 @@ static bool dlss_upscale(NvnQueueHost *q, const RecCopyT2T *r)
     tc_flush(q->cb, rs);
     dkCmdBufSignalFence(q->cb, &before, true);
     ring_submit(q);
-    bool ran = dlss_run(mode, &before, in, out, &crop, &dst, &done);
+    bool ran = dlss_run(mode, fxaa, &before, in, out, &crop, &dst, &done);
     ring_begin(q);
     if (ran) {
         dkCmdBufWaitFence(q->cb, &done);
@@ -11212,6 +11337,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         }
         rs->last_rt = *r; /* put back after a texture clear */
         rs->have_rt = 1;
+        for (uint32_t i = 0; i < 9; i++) {
+            const RecTarget *bt =
+                i ? (i <= r->ncolor && i <= 8 ? &r->color[i - 1] : NULL) : &r->depth;
+            const NvnTexHost *bh = bt && bt->tex ? nvn_tex_host(bt->tex) : NULL;
+            rs->last_rt_gen[i] = bh ? bh->gen : 0;
+        }
         pass_targets(rs, r);
         if (g_clear_skip) {
             RecRenderTargets t;
@@ -11416,6 +11547,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         DkDepthStencilState d;
         memcpy(&d, r->words, 8);
         dkCmdBufBindDepthStencilState(cb, &d);
+        rs->ds = d;
+        rs->have_ds = 1;
         break;
     }
     case OP_POLYGON: {
@@ -11481,7 +11614,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDraw *r = pl;
         if (draw_ready(q)) {
             SceneStretch ss;
-            bool up = g_o2n_gfx.scene_upscale &&
+            bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             c0_base_instance(cb, rs, r->base_instance);
             dkCmdBufDraw(cb, (DkPrimitive)r->prim, r->count, r->instances, r->first,
@@ -11500,7 +11633,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIdx *r = pl;
         if (draw_ready(q)) {
             SceneStretch ss;
-            bool up = g_o2n_gfx.scene_upscale &&
+            bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             c0_base_instance(cb, rs, r->base_instance);
@@ -11692,7 +11825,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             break;
         }
         color_seen_note(q, r->dst.tex, &r->dst.view);
-        if (r->mark == REC_T2T_DLSS && g_o2n_gfx.scene_upscale && dlss_upscale(q, r)) {
+        if (r->mark == REC_T2T_DLSS && (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
+            dlss_upscale(q, r)) {
             wlog_tex(q, W_DLSS, r->dst.tex, &r->dst.view, &r->dr);
             break;
         }
@@ -11758,6 +11892,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                  (int)(b[0] * 1000.0f), (int)(b[1] * 1000.0f));
         }
         dkCmdBufSetDepthBounds(cb, r->words[0] != 0, b[0], b[1]);
+        rs->depth_bounds = r->words[0] != 0;
         break;
     }
     case OP_TILED_CACHE:
@@ -12445,7 +12580,7 @@ static void shot_write(void)
     }
     g_shot.armed = false;
     O2nDiagFile *d = &g_shot_df;
-    o2n_snprintf(d->path, sizeof(d->path), O2N_LOG_DIR "/screen-%u.bmp", g_shot.file + 1);
+    o2n_snprintf(d->path, sizeof(d->path), "%s/screen-%u.bmp", o2n_log_dir(), g_shot.file + 1);
     const uint32_t row = SHOT_W * 3u, img = row * SHOT_H;
     uint8_t *h = g_shot_hdr;
     memset(h, 0, sizeof(g_shot_hdr));

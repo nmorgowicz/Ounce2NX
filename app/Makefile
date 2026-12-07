@@ -17,7 +17,7 @@ FRONT       ?= game
 INCLUDES    := ../include
 DATA        :=
 APP_AUTHOR  := Ounce2NX contributors
-APP_VERSION := 0.1.2
+APP_VERSION := 0.1.3
 NO_ICON     := 1
 
 ifeq ($(FRONT),game)
@@ -107,22 +107,16 @@ export FRONT
 
 all: $(BUILD)
 
-# The commit name built in (the log's first line) is the last commit that
-# changed the runtime's own sources, "-dirty" when they have uncommitted
-# changes. A commit elsewhere (the desktop app, the tools, the docs) then
-# leaves the runtime's bytes alone, and the app asks for no title rebuild.
-RUNTIME_SRC := src/runtime src/game src/common include app config \
-               third_party/libvpx third_party/deko3d
-
+# The runtime holds no commit name: its log names the build by its linker
+# build ID (the NSO's module ID). A commit that leaves the runtime's code
+# alone then leaves its bytes alone, and the desktop app asks for no title
+# rebuild. scripts/runtime-build-id.sh lists each build ID with its commit.
 $(BUILD):
 	@mkdir -p $@ $(dir $(OUTPUT))
-	@c=$$(cd $(CURDIR)/.. && h=$$(git log -1 --format=%H -- $(RUNTIME_SRC) 2>/dev/null) && \
-	      [ -n "$$h" ] && d=$$(git describe --always --abbrev=7 $$h 2>/dev/null) && \
-	      { git diff --quiet HEAD -- $(RUNTIME_SRC) 2>/dev/null && echo "$$d" || echo "$$d-dirty"; } \
-	      || echo unknown); \
-	 l="#define O2N_COMMIT \"$$c\""; \
-	 [ "$$(cat $@/o2n_commit.h 2>/dev/null)" = "$$l" ] || echo "$$l" > $@/o2n_commit.h
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile FRONT=$(FRONT) O2N_INNER=1
+ifeq ($(FRONT),game)
+	@$(CURDIR)/../scripts/runtime-build-id.sh $(OUTPUT).nso
+endif
 
 clean:
 	@echo clean ...

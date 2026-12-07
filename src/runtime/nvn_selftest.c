@@ -11,6 +11,7 @@
 #include <switch.h>
 
 #include <malloc.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -2083,7 +2084,9 @@ out:
    flipped picture fails), and a column at the seam must hold some of both
    (the copy is filtered). With Bilinear + sharpening or FSR 1 for the
    scene (scene_upscale) the runtime's upscaler runs in place of the copy
-   (nvn_dk.c dlss_upscale), and this checks it. In the self-test's pool,
+   (nvn_dk.c dlss_upscale), with FXAA first under scene_fxaa (it blends the
+   outer columns' texels beside the middle rows by about 5%, a quarter of
+   which reaches the rows checked), and this checks it. In the self-test's pool,
    where nothing else is by then. */
 #define DLSS_IN_OFF (128u << 10)
 #define DLSS_OUT_OFF (192u << 10)
@@ -2092,15 +2095,28 @@ out:
 typedef struct {
     uint32_t fmt, red, blue, green;
     uint8_t rs, rb, gs, gb, bs, bb; /* each channel's shift and bits */
+    bool fl;                        /* small floats (5-bit exponent), not unorm */
 } DlssFmt;
 static const DlssFmt k_dlss_fmt[2] = {
-    {NVN_FORMAT_RGBA8, 0xFF0000FFu, 0xFFFF0000u, 0xFF00FF00u, 0, 8, 8, 8, 16, 8},
+    {NVN_FORMAT_RGBA8, 0xFF0000FFu, 0xFFFF0000u, 0xFF00FF00u, 0, 8, 8, 8, 16, 8, false},
     /* 1.0 is 0x3C0 in an 11-bit float, 0x1E0 in a 10-bit one */
-    {0x3F, 0x3C0u, 0x1E0u << 22, 0x3C0u << 11, 0, 11, 11, 11, 22, 10},
+    {0x3F, 0x3C0u, 0x1E0u << 22, 0x3C0u << 11, 0, 11, 11, 11, 22, 10, true},
 };
 static uint32_t dlss_ch(uint32_t c, uint32_t shift, uint32_t bits)
 {
     return c >> shift & ((1u << bits) - 1);
+}
+/* A channel's value: an 8-bit unorm, or an unsigned small float (5-bit
+   exponent, the rest mantissa). */
+static float dlss_val(uint32_t c, uint32_t shift, uint32_t bits, bool fl)
+{
+    uint32_t v = dlss_ch(c, shift, bits);
+    if (!fl) {
+        return (float)v / (float)((1u << bits) - 1u);
+    }
+    uint32_t mb = bits - 5u, e = v >> mb, m = v & ((1u << mb) - 1u);
+    float f = (float)m / (float)(1u << mb);
+    return e ? ldexpf(1.0f + f, (int)e - 15) : ldexpf(f, -14);
 }
 static bool dlss_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
                       const DlssFmt *df, const char **step, uint32_t *got)
@@ -2252,11 +2268,16 @@ static bool dlss_test(void *dev, void *queue, void *sync, void *pool, uint8_t *m
             a = b;
             b = t;
         }
-        if (dlss_ch(a, df->rs, df->rb) < rmax - rmax / 16 || dlss_ch(a, df->bs, df->bb) > bmax / 16) {
+        /* By value, within 1/16 of the colour (a float's bits would allow
+           next to nothing of the other colour, and the filter and FXAA
+           leave a little of it a few texels from the seam). */
+        if (dlss_val(a, df->rs, df->rb, df->fl) < 15.0f / 16.0f ||
+            dlss_val(a, df->bs, df->bb, df->fl) > 1.0f / 16.0f) {
             *got = a;
             goto out;
         }
-        if (dlss_ch(b, df->bs, df->bb) < bmax - bmax / 16 || dlss_ch(b, df->rs, df->rb) > rmax / 16) {
+        if (dlss_val(b, df->bs, df->bb, df->fl) < 15.0f / 16.0f ||
+            dlss_val(b, df->rs, df->rb, df->fl) > 1.0f / 16.0f) {
             *got = b;
             goto out;
         }

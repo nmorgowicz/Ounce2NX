@@ -69,7 +69,8 @@ add_library(o2n_common STATIC
     ${O2N_ROOT}/src/common/peek.c
     ${O2N_ROOT}/src/common/bisect.c
     ${O2N_ROOT}/src/common/dump.c
-    ${O2N_ROOT}/src/common/npdm.c)
+    ${O2N_ROOT}/src/common/npdm.c
+    ${O2N_ROOT}/src/common/remove.c)
 target_include_directories(o2n_common PUBLIC ${O2N_ROOT}/include)
 target_compile_definitions(o2n_common PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
 if(MSVC)
@@ -121,6 +122,7 @@ set(O2N_UI_SOURCES
     games.cpp
     game_tab.cpp
     console_tab.cpp
+    remove_page.cpp
     script.cpp)
 if(PLATFORM_SWITCH)
     list(APPEND O2N_UI_SOURCES platform_switch.c

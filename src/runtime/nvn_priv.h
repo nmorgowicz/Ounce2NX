@@ -492,6 +492,10 @@ typedef struct {
        faces for cube maps): target_view refuses a view past them. */
     uint8_t levels;
     uint32_t layers;
+    /* Which texture this is: a number no other texture made in any slot
+       has had (nvn_dk.c tex_init), so a record that names the slot can tell
+       when the slot has been given to another texture since. */
+    uint32_t gen;
 } NvnTexHost;
 
 typedef struct {
@@ -633,7 +637,16 @@ typedef struct {
        clear (nvn_dk.c clear_texture). */
     uint8_t have_rt, have_sc0;
     RecRenderTargets last_rt;
+    /* The gen of each of last_rt's textures when they were bound (0: the
+       depth target, then the colour targets): the put-back after a texture
+       clear leaves out a target whose slot holds another texture now. */
+    uint32_t last_rt_gen[9];
     DkScissor sc0;
+    /* The bound depth/stencil state (have_ds: one was bound since the
+       queue was made) and whether the depth bounds test is on, for
+       nvn_dk.c scene_stretch_find. */
+    uint8_t have_ds, depth_bounds;
+    DkDepthStencilState ds;
     /* Set at each submit (nvn_dk.c submit): whether the present gate is on
        (it never changes after the setup; read once a submit, not a record). */
     uint8_t pgate;
@@ -981,31 +994,36 @@ static inline DkImageFormat nvn_window_raw_format(uint32_t nvn_format)
     }
 }
 void o2n_up_failed(void);
-/* Scene upscaler (scene_upscale, nvn_dk.c scene_stretch), service thread.
-   o2n_up_scene_ready: mode can upscale into a w x h target of NVN format
-   nvn_format (RGBA8 or its sRGB form); the first call sets up the queue
-   and runs the self-check. o2n_up_scene: after *before, upscales the part
-   of img (w x h) that viewport rectangle vr drew to all of img, and
-   signals *done; false: nothing was submitted. */
-bool o2n_up_scene_ready(uint32_t mode, uint32_t nvn_format, uint32_t w, uint32_t h);
-bool o2n_up_scene(uint32_t mode, const DkFence *before, const DkImage *img, uint32_t w,
-                  uint32_t h, O2nUpRect vr, DkFence *done);
-/* The DLSS stand-in's upscale (scene_upscale, nvn_dk.c dlss_upscale),
-   service thread. o2n_up_dlss_ready: mode can upscale from NVN format
+/* Scene upscaler (scene_upscale, nvn_dk.c scene_stretch) and FXAA
+   (scene_fxaa: FXAA on the scene first, then the upscale, mode O2N_UP_NONE
+   a bilinear pass), service thread. o2n_up_scene_ready: mode (with fxaa)
+   can upscale into a w x h target of NVN format nvn_format (RGBA8 or its
+   sRGB form); the first call sets up the queue and runs the self-check.
+   o2n_up_scene: after *before, upscales the part of img (w x h) that
+   viewport rectangle vr drew to all of img, and signals *done; false:
+   nothing was submitted. */
+bool o2n_up_scene_ready(uint32_t mode, bool fxaa, uint32_t nvn_format, uint32_t w, uint32_t h);
+bool o2n_up_scene(uint32_t mode, bool fxaa, const DkFence *before, const DkImage *img,
+                  uint32_t w, uint32_t h, O2nUpRect vr, DkFence *done);
+/* The DLSS stand-in's upscale (scene_upscale, nvn_dk.c dlss_upscale) and
+   FXAA (scene_fxaa: FXAA on the input first, then the upscale, mode
+   O2N_UP_NONE a bilinear pass; at 1:1 FXAA alone), service thread.
+   o2n_up_dlss_ready: mode (with fxaa) can upscale from NVN format
    in_format to out_format into an output of at most w x h (RGBA8 and its
    sRGB form to either, or RGBA16F and RG11B10F to either: linear light,
-   through the tone map); the first call sets up the queue and runs the
-   self-check, the first float one the float check. o2n_up_dlss: after
-   *before, upscales the rectangle crop of in (in_w x in_h) onto the
+   through the tone map), with FXAA's result for an input of up to
+   fx_w x fx_h (0: 1:1, none needed); the first call sets up the queue and
+   runs the self-check, the first float one the float check. o2n_up_dlss:
+   after *before, upscales the rectangle crop of in (in_w x in_h) onto the
    rectangle dst of out (out_w x out_h, no smaller than crop), both in
    memory coordinates (first row first), and signals *done; false: nothing
    was submitted. */
-bool o2n_up_dlss_ready(uint32_t mode, uint32_t in_format, uint32_t out_format, uint32_t w,
-                       uint32_t h);
-bool o2n_up_dlss(uint32_t mode, const DkFence *before, const DkImage *in, uint32_t in_format,
-                 uint32_t in_w, uint32_t in_h, O2nUpRect crop, const DkImage *out,
-                 uint32_t out_format, uint32_t out_w, uint32_t out_h, O2nUpRect dst,
-                 DkFence *done);
+bool o2n_up_dlss_ready(uint32_t mode, bool fxaa, uint32_t in_format, uint32_t out_format,
+                       uint32_t w, uint32_t h, uint32_t fx_w, uint32_t fx_h);
+bool o2n_up_dlss(uint32_t mode, bool fxaa, const DkFence *before, const DkImage *in,
+                 uint32_t in_format, uint32_t in_w, uint32_t in_h, O2nUpRect crop,
+                 const DkImage *out, uint32_t out_format, uint32_t out_w, uint32_t out_h,
+                 O2nUpRect dst, DkFence *done);
 void o2n_up_fini(void);
 /* The frame pacing summary's line on the upscales since the last one
    (none: no line), over its frames. Service thread. */

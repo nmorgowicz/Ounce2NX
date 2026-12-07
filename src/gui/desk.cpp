@@ -1022,6 +1022,62 @@ void enable(Button* b, bool on)
     }
 }
 
+namespace
+{
+constexpr float CHECK_SIZE = 18;
+}
+
+Check::Check(const std::string& text_, bool on, std::function<void(bool)> f)
+    : checked(on)
+    , onChange(std::move(f))
+{
+    setAxis(brls::Axis::ROW);
+    setAlignItems(brls::AlignItems::CENTER);
+    setAlignSelf(brls::AlignSelf::FLEX_START);
+    setHeight(CONTROL_HEIGHT);
+    // The box is drawn in the left padding.
+    setPadding(0, gap::s, 0, CHECK_SIZE + gap::s + 2);
+    auto label = text(text_, size::body, color::text());
+    label->setSingleLine(true);
+    addView(label);
+    setOnClick([this] {
+        setChecked(!checked);
+        if (onChange) {
+            auto g = onChange; // the view may go away while it runs
+            g(checked);
+        }
+    });
+}
+
+void Check::setChecked(bool on) { checked = on; }
+
+void Check::draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
+                 brls::FrameContext* ctx)
+{
+    bool hov = enabled && hovered(this);
+    float bx = x + 1, by = y + std::floor((height - CHECK_SIZE) / 2);
+    nvgBeginPath(vg);
+    nvgRoundedRect(vg, bx + 0.5f, by + 0.5f, CHECK_SIZE - 1, CHECK_SIZE - 1, 4);
+    if (checked) {
+        nvgFillColor(vg, a(hov ? color::accentHover() : color::accent()));
+        nvgFill(vg);
+    } else {
+        nvgFillColor(vg, a(hov ? nvgRGB(48, 58, 64) : color::field()));
+        nvgFill(vg);
+        nvgStrokeColor(vg, a(hov ? nvgRGB(86, 98, 106) : nvgRGB(70, 82, 90)));
+        nvgStrokeWidth(vg, 1);
+        nvgStroke(vg);
+    }
+    if (checked) {
+        drawGlyph(vg, glyph::TICK, bx + CHECK_SIZE / 2, by + CHECK_SIZE / 2, 16,
+                  a(color::onAccent()));
+    }
+    Box::draw(vg, x, y, width, height, style, ctx);
+    if (isFocused() && focusVisible()) {
+        drawFocusRing(vg, x - 3, y + 2, width + 3, height - 4, CONTROL_RADIUS);
+    }
+}
+
 Row::Row(std::function<void()> f)
     : Pressable(std::move(f))
 {
@@ -1967,12 +2023,14 @@ void closeDialog(bool yes)
 
 void openDialog(const std::string& title, const std::string& message, brls::View* extra,
                 const std::string& yes, Kind yesKind, const std::string& no, Dialog d,
-                const std::string& other = "")
+                const std::string& other = "", float width = 0)
 {
     auto root = new DialogRoot();
     auto box  = vbox();
     // Three buttons need the room of three.
-    box->setWidth(other.empty() ? 460 : 3 * BUTTON_WIDTH + 2 * gap::s + 2 * gap::xl);
+    box->setWidth(width > 0       ? width
+                  : other.empty() ? 460
+                                  : 3 * BUTTON_WIDTH + 2 * gap::s + 2 * gap::xl);
     box->setBackgroundColor(color::panel());
     box->setBorderColor(nvgRGB(58, 68, 74));
     box->setBorderThickness(1);
@@ -2062,5 +2120,15 @@ void ask(const std::string& title, const std::string& message, const std::string
     d.collect = [field, text] { *text = field->getText(); };
     d.yes     = [text, done] { done(*text); };
     openDialog(title, message, field, ok, Kind::Primary, "Cancel", d);
+}
+
+void form(const std::string& title, brls::View* content, float width, const std::string& yes,
+          Kind yesKind, std::function<void()> collect, std::function<void()> onYes)
+{
+    Dialog d;
+    d.collect  = std::move(collect);
+    d.yes      = std::move(onYes);
+    d.enterYes = yesKind != Kind::Danger;
+    openDialog(title, "", content, yes, yesKind, "Cancel", d, "", width);
 }
 } // namespace o2n::desk

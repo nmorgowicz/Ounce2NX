@@ -31,19 +31,64 @@ class ConsoleTab : public Page
         fillApp();
         content->addView(section("HOME menu icons"));
         content->addView(icons());
+        content->addView(section("Logs"));
+        content->addView(logs());
     }
 
   private:
     brls::Box* appCard;
 
+    brls::Label* lastLine;
+    brls::Label* lastLog;
+
     brls::View* lastRun()
     {
         auto c = card();
-        std::string s = readText(logDir() + "/last-summary.txt", 600);
-        c->addView(text(s.empty() ? "No game has run yet." : s, 19));
-        auto n = note("Log: " + logDir() + "/last.log", 16);
-        n->setMarginTop(4);
-        c->addView(n);
+        lastLine = text("", 19);
+        c->addView(lastLine);
+        lastLog = note("", 16);
+        lastLog->setMarginTop(4);
+        c->addView(lastLog);
+        showLastRun();
+        return c;
+    }
+
+    // Read again after Delete logs.
+    void showLastRun()
+    {
+        std::string s, dir, game;
+        if (!o2n::ui::lastRun(s, dir, game) || s.empty()) {
+            lastLine->setText("No game has run yet.");
+            lastLog->setVisibility(brls::Visibility::GONE);
+            return;
+        }
+        lastLine->setText(game.empty() ? s : game + ": " + s);
+        lastLog->setText("Log: " + dir + "/last.log");
+        lastLog->setVisibility(brls::Visibility::VISIBLE);
+    }
+
+    brls::View* logs()
+    {
+        auto c = card();
+        c->addView(note("Each game keeps its logs in its folder", 17));
+        auto buttons = row();
+        buttons->setMarginTop(14);
+        auto b = button("Delete logs", ButtonKind::Danger, [this] {
+            confirm("Delete the logs of every game?", "Delete", [this] {
+                int left = deleteLogs();
+                showLastRun();
+                if (left) {
+                    alert("Couldn't delete every log",
+                          std::to_string(left) + (left == 1 ? " file" : " files") +
+                              " could not be deleted.");
+                } else {
+                    toast("Logs deleted");
+                }
+            }, true);
+        });
+        b->setWidth(240);
+        buttons->addView(b);
+        c->addView(buttons);
         return c;
     }
 
@@ -184,7 +229,7 @@ class AboutTab : public Page
         content->addView(section("Files"));
         auto f = card();
         f->addView(note("Games: " + root() + "/games\nSettings: settings.ini in each game "
-                        "folder\nLogs: " + logDir(),
+                        "folder\nLogs: logs in each game folder",
                         17));
         content->addView(f);
         content->addView(section("Open source"));
@@ -230,9 +275,12 @@ brls::View* makeNoGamesTab()
     return new NoGamesTab();
 }
 
-brls::Activity* mainActivity()
+namespace
 {
-    auto tabs = new brls::TabFrame();
+brls::TabFrame* g_tabs = nullptr;
+
+void fillTabs(brls::TabFrame* tabs)
+{
     if (games().empty()) {
         tabs->addTab("Games", [] { return makeNoGamesTab(); });
     }
@@ -242,6 +290,24 @@ brls::Activity* mainActivity()
     tabs->addSeparator();
     tabs->addTab("System", [] { return makeConsoleTab(); });
     tabs->addTab("About", [] { return makeAboutTab(); });
+}
+}
+
+void reloadTabs(int focus)
+{
+    loadGames();
+    refreshApp();
+    g_tabs->clearTabs();
+    fillTabs(g_tabs);
+    int last = games().empty() ? 0 : (int)games().size() - 1;
+    g_tabs->focusTab(focus < 0 ? 0 : focus > last ? last : focus);
+}
+
+brls::Activity* mainActivity()
+{
+    auto tabs = new brls::TabFrame();
+    g_tabs = tabs;
+    fillTabs(tabs);
     tabs->getAppletFrameItem()->title = "Ounce2NX";
     tabs->getAppletFrameItem()->setIconFromRes("img/o2n_icon.png");
     auto frame = new brls::AppletFrame(tabs);

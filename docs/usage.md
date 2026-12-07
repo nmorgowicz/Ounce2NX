@@ -98,6 +98,10 @@ this takes depend on the game. Keep the outputs outside the checkout.
    and the fix pack removed. Without `--fix-pack`, the whole pack is written
    and a fix pack next to it removed.
 
+   Each build writes `shaders.uam.json` next to the pack: which uam built
+   it. The desktop app uses it to tell when a pack chosen by hand needs
+   building again.
+
 4. Set `shader_pack = <pack dir>/shaders.pack` in `games/<folder>/local.ini`
    and copy it:
 
@@ -139,8 +143,9 @@ the console's USB file transfer app (needs `gio` and gvfs-mtp), or
 | `push-ini <profile>` | the game's `game.ini` only (after a profile change) |
 | `push-settings` | the settings app |
 | `pull-modules <profile>` | the modules the runtime saved |
-| `pull-logs [dir]` | the logs, into `private/logs/` by default |
+| `pull-logs [dir] [--game <profile>]` | the logs, into `private/logs/` by default |
 | `ls [path]`, `rm <path>` | list or delete under `sdmc:/switch/ounce2nx/` |
+| `rm-game <profile> <part> ... [--yes]` | delete parts of a game on the card, or `all` (lists only without `--yes`) |
 
 After a new title (`push-nsp`), install it again. Settings and save data
 stay as long as the title ID stays the same.
@@ -197,7 +202,7 @@ The other direction, also by hand:
 - Game modules (for the shader pack): copy
   `/switch/ounce2nx/games/<folder>/modules/*.nro` from the card into
   `<dump>/updates/<version>/modules/`.
-- Logs: `/switch/ounce2nx/logs/`.
+- Logs: `/switch/ounce2nx/games/<folder>/logs/` (each game's own).
 
 ## Settings app
 
@@ -208,7 +213,17 @@ games: each game starts from the home screen.
 
 **System** shows the last run's result and **HOME menu icons**: after a new
 icon or name, press **Check icons**, empty the cache and restart the
-console.
+console. **Delete logs** deletes the logs of every game.
+
+**Reset to defaults** on a game's page sets all of its settings back to
+their defaults: it deletes the game's `settings.ini`, so the game starts as
+after a fresh install.
+
+**Remove** at the bottom of a game's page deletes the game's files on the
+SD card. **Remove files** lets you pick parts: game data, game code, shader
+pack, shader fix pack, movie pack, logs, settings, and the title file in
+`install/`. **Uninstall game** deletes all of them. Then delete the
+installed title in System Settings > Data Management.
 
 The settings are saved per game in
 `sdmc:/switch/ounce2nx/games/<folder>/settings.ini`
@@ -234,7 +249,8 @@ Logs are off by default. Set **Log detail** in the game's
 **Troubleshooting** settings, play, then fetch them:
 
 ```bash
-python3 -I scripts/sdftp.py pull-logs
+python3 -I scripts/sdftp.py pull-logs --game <profile>
 ```
 
+Each game keeps its logs in `games/<folder>/logs/` on the SD card.
 `last.log` is the latest start, `prev.log` the one before.
