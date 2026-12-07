@@ -620,7 +620,7 @@ def translate_batch(opts, jobs, fails):
             json.dump(chunk, f)
         r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
                            ([opts.host] if opts.host else []), capture_output=True, text=True,
-                           **popen_kwargs())
+                           encoding="utf-8", errors="replace", **popen_kwargs())
         os.unlink(jp)
         out = {}
         for line in r.stderr.splitlines():
@@ -1326,7 +1326,7 @@ def main():
 
     if opts.pack:
         os.makedirs(os.path.dirname(os.path.abspath(opts.pack)), exist_ok=True)
-        cmd = [sys.executable, "-I", SHPACK]
+        cmd = [sys.executable, "-I", "-X", "utf8", SHPACK]
         if opts.part_mib:
             cmd += ["--part-mib", opts.part_mib]
         cmd.append(opts.pack)

@@ -246,6 +246,7 @@ def hacbrewpack_source(out):
     with zipfile.ZipFile(path + ".tmp", "a", zipfile.ZIP_DEFLATED) as z:
         for arc, data in extras:
             zi = zipfile.ZipInfo(arc, when)
+            zi.create_system = 3
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o644 << 16
             z.writestr(zi, data)

@@ -101,6 +101,46 @@ class TestWindowsCompat(unittest.TestCase):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
+    def test_engine_cmd_build_nsp_works_without_os_sync(self):
+        os.makedirs(os.path.join(ROOT, ".tmp"), exist_ok=True)
+        fake_nsp = os.path.join(ROOT, ".tmp", "fake_title.nsp")
+        with open(fake_nsp, "wb") as f:
+            f.write(b"PFS0")
+        try:
+            fake_pg = mock.Mock()
+            with mock.patch.object(o2n_engine, "profile_dir", return_value="games/pokopia"), \
+                 mock.patch.object(o2n_engine, "check_output"), \
+                 mock.patch.object(o2n_engine, "game_info", return_value={"folder": "pokopia"}), \
+                 mock.patch.object(o2n_engine, "refuse_wrong_dump"), \
+                 mock.patch.object(o2n_engine, "emit"), \
+                 mock.patch.object(o2n_engine, "script", return_value=fake_pg), \
+                 mock.patch.object(o2n_engine, "nsp_path", return_value=fake_nsp):
+                res = o2n_engine.cmd_build_nsp(["pokopia"])
+            self.assertEqual(res["nsp"], fake_nsp)
+            self.assertEqual(res["size"], 4)
+        finally:
+            if os.path.exists(fake_nsp):
+                os.remove(fake_nsp)
+
+    def test_pack_game_version_from_exefs_windows_backslashes(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pack_game", os.path.join(ROOT, "scripts", "pack-game.py"))
+        pg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pg)
+        self.assertEqual(pg.version_from_exefs(r"E:\sw2\Game\updates\655360\exefs"), 655360)
+        self.assertEqual(pg.version_from_exefs("/mnt/game/updates/131072/exefs/"), 131072)
+        self.assertEqual(pg.version_from_exefs(r"E:\sw2\Game\base\exefs"), 0)
+
+    def test_engine_and_shbuild_pass_utf8_to_child_python(self):
+        with open(os.path.join(ROOT, "tools", "engine", "o2n_engine.py"), encoding="utf-8") as f:
+            eng_src = f.read()
+        self.assertNotIn('[sys.executable, "-I", os.path.join(SCRIPTS, "pack-game.py")', eng_src)
+        self.assertNotIn('[vpy, "-I", extract,', eng_src)
+        self.assertNotIn('[sys.executable, "-I", build,', eng_src)
+        with open(os.path.join(ROOT, "tools", "shaders", "o2n_shbuild.py"), encoding="utf-8") as f:
+            sh_src = f.read()
+        self.assertNotIn('[sys.executable, "-I", SHPACK]', sh_src)
+
 
 if __name__ == "__main__":
     unittest.main()

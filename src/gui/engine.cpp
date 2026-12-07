@@ -71,8 +71,7 @@ std::string str(const fs::path& p)
 
 std::string env(const char* name)
 {
-    const char* v = std::getenv(name);
-    return v ? v : "";
+    return envVar(name);
 }
 
 std::string trim(const std::string& s)
@@ -252,6 +251,35 @@ void reap()
 Settings& settings()
 {
     return g_settings;
+}
+
+std::filesystem::path u8Path(const std::string& s)
+{
+    return u8(s);
+}
+
+std::string envVar(const char* name)
+{
+#ifdef _WIN32
+    if (!name || !*name) {
+        return "";
+    }
+    std::wstring wn(name, name + std::strlen(name));
+    const wchar_t* wv = _wgetenv(wn.c_str());
+    if (!wv || !*wv) {
+        return "";
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, wv, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) {
+        return "";
+    }
+    std::string out((size_t)(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wv, -1, out.data(), n, nullptr, nullptr);
+    return out;
+#else
+    const char* v = std::getenv(name);
+    return v ? v : "";
+#endif
 }
 
 bool isPortable()

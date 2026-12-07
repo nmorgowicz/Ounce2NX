@@ -256,7 +256,7 @@ def git_commit(path):
         return (src.get("commit") or "")[:12] or None if src else None
     try:
         r = subprocess.run([git, "-C", path, "rev-parse", "--short=12", "HEAD"],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=10, **popen_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.strip() or None
@@ -1133,9 +1133,10 @@ def make_new_game(exefs, name):
         raise Failure("exists", "%s in the list is this game." % game_info(same)["name"])
     folder = folder_for(name)
     pdir = os.path.join(games_dir(), folder)
-    r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "pack-game.py"), "new",
-                        exefs, name, folder, pdir],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(SCRIPTS, "pack-game.py"),
+                        "new", exefs, name, folder, pdir],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", **popen_kwargs())
     if r.returncode != 0:
         if os.path.isdir(pdir) and not os.path.exists(os.path.join(pdir, "profile.ini")):
             shutil.rmtree(pdir, ignore_errors=True)
@@ -1331,7 +1332,8 @@ def cmd_build_nsp(args):
     with scripts_output():
         pg.cmd_pack([d])
     nsp = nsp_path(game_info(args[0]))
-    os.sync()  # on the disk before a push: WSL can stop right after the app closes
+    if hasattr(os, "sync"):
+        os.sync()  # on the disk before a push: WSL can stop right after the app closes
     emit("progress", task="nsp", done=1, total=1, unit="steps", text="Packed")
     return {"nsp": nsp, "size": os.path.getsize(nsp)}
 
@@ -1469,7 +1471,7 @@ def cmd_movies(args):
     tool = os.environ.get("O2N_MOVIES") or os.path.join(REPO, "tools", "host", "o2n_movies.py")
     jobs = max(1, min(2, (os.cpu_count() or 2) // 4))
     # -u: its lines as they come (the progress), not when it ends.
-    argv = [sys.executable, "-I", "-u", tool, "--jobs", str(jobs),
+    argv = [sys.executable, "-I", "-X", "utf8", "-u", tool, "--jobs", str(jobs),
             "--threads", str(max(1, min(8, (os.cpu_count() or 2) // jobs)))] + opts + \
         ["--pack", out, romfs, work]
     total, done, first, found = 0, 0, None, None
@@ -1585,9 +1587,10 @@ def nup_tool(argv, progress=None, need_zstd=True):
                       "Set up the shader extractor's Python under Setup (it has zstd), or "
                       "use Python 3.14.")
     tool = os.environ.get("O2N_NUP") or os.path.join(OWN_REPO, "tools", "host", "o2n_nup.py")
-    p = subprocess.Popen([py, "-I", "-u", tool] + argv + ["--json"], cwd=REPO,
+    p = subprocess.Popen([py, "-I", "-X", "utf8", "-u", tool] + argv + ["--json"], cwd=REPO,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace", **popen_kwargs())
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                         **popen_kwargs())
     result, error = None, None
     for line in p.stdout:
         line = line.rstrip()
@@ -2665,7 +2668,7 @@ def cmd_job_run(args):
         else:
             if os.path.isfile(stamp_file):
                 os.unlink(stamp_file)
-            run_tool(folder, "extract", [vpy, "-I", extract, exefs, romfs, extract_dir])
+            run_tool(folder, "extract", [vpy, "-I", "-X", "utf8", extract, exefs, romfs, extract_dir])
             with open(stamp_file + ".tmp", "w") as f:
                 json.dump(want, f)
             os.replace(stamp_file + ".tmp", stamp_file)
@@ -2681,7 +2684,7 @@ def cmd_job_run(args):
         if found <= 0:
             raise Failure("no_shaders", "The extractor found no shaders in the dump.",
                           "It does not read this game's shader files yet.")
-        run_tool(folder, "build", [sys.executable, "-I", build, "--profile",
+        run_tool(folder, "build", [sys.executable, "-I", "-X", "utf8", build, "--profile",
                                    profile_dir(folder), "--pack", pack] + build_options() +
                  [extract_dir, build_dir])
         failed = 0
@@ -2779,7 +2782,8 @@ def cmd_job_stop(args):
     if not pid or not job_running(folder):
         return {"stopped": False}
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True,
+                       **popen_kwargs())
     else:
         import signal
         try:

@@ -226,6 +226,11 @@ def runtime_version():
     return m.group(1) if m else "0.0.0"
 
 
+def version_from_exefs(exefs):
+    m = re.search(r"[/\\]updates[/\\](\d+)[/\\]exefs[/\\]?$", exefs or "")
+    return int(m.group(1)) if m else 0
+
+
 def cmd_new(args):
     if len(args) < 3:
         die("usage: new <exefs dir> <name> <folder> [profile folder]")
@@ -245,8 +250,7 @@ def cmd_new(args):
         tid = 0x0100000000000000 | (secrets.randbits(35) << 13)
         if tid >= APP_MIN and tid != gid:
             break
-    m = re.search(r"/updates/(\d+)/exefs/?$", exefs)
-    version = int(m.group(1)) if m else 0
+    version = version_from_exefs(exefs)
     os.makedirs(os.path.join(pdir, o2n_profile.PATCH_DIR), exist_ok=True)
     with open(path, "w") as f:
         f.write("# Ounce2NX game profile (docs/profile.md). Patches go in patches/*.ini,\n"
@@ -268,7 +272,10 @@ def cmd_new(args):
 
 
 def run(argv):
-    r = subprocess.run(argv, capture_output=True, text=True)
+    kw = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    r = subprocess.run(argv, **kw)
     if r.returncode != 0:
         sys.stderr.write(r.stdout + r.stderr)
         die("%s failed (exit %d)" % (os.path.basename(argv[0]), r.returncode))
