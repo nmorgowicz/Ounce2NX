@@ -309,7 +309,11 @@ def which_any(*names):
 
 def devkitpro_dir():
     d = os.environ.get("DEVKITPRO") or ("/opt/devkitpro" if os.name != "nt" else "C:\\devkitPro")
-    return d if os.path.isdir(d) else None
+    if os.path.isdir(d):
+        return d
+    if os.name == "nt" and os.path.isdir("C:\\devkitPro"):
+        return "C:\\devkitPro"
+    return None
 
 
 def dkp_tool(name):
