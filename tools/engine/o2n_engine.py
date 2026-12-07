@@ -868,6 +868,11 @@ def scan_dump(info, path):
     elsewhere is its own one candidate (version None)."""
     p = os.path.abspath(os.path.expanduser(path)).rstrip("/\\") or path
     if os.path.isfile(os.path.join(p, "main.npdm")) and not dump_root(p):
+        if info and info["several_versions"]:
+            for sv in reversed(info["versions"]):
+                ok, detail = exefs_check(info, p, sv)
+                if ok:
+                    return p, [{"version": sv, "exefs": p, "ok": True, "detail": detail}], None
         ok, detail = exefs_check(info, p)
         return p, [{"version": None, "exefs": p, "ok": ok, "detail": detail}], None
     root = dump_root(p)
@@ -884,6 +889,11 @@ def scan_dump(info, path):
     own = os.path.join(root, "exefs")
     if os.path.isfile(os.path.join(own, "main.npdm")) and \
             os.path.isdir(os.path.join(root, "romfs")):
+        if info and info["several_versions"]:
+            for sv in reversed(info["versions"]):
+                ok, detail = exefs_check(info, own, sv)
+                if ok:
+                    return root, [{"version": sv, "exefs": own, "ok": True, "detail": detail}], None
         ok, detail = exefs_check(info, own)
         return root, [{"version": None, "exefs": own, "ok": ok, "detail": detail}], None
     places = [(0, os.path.join(root, "base"))]
@@ -904,8 +914,20 @@ def scan_dump(info, path):
                             os.path.isdir(os.path.join(d, "romfs"))):
             continue
         if sup and v not in sup:
-            ok, detail = False, "%s; the profile is made for %s." % (
-                version_name(v)[0].upper() + version_name(v)[1:], made_for(info))
+            # A merged dump (for example update files copied over base/) still
+            # carries the update's own module IDs: accept it when exefs_check passes.
+            matched = None
+            for sv in reversed(sup):
+                ok_m, det_m = exefs_check(info, exefs,
+                                          sv if info and info["several_versions"] else None)
+                if ok_m:
+                    matched = (sv, True, det_m)
+                    break
+            if matched:
+                v, ok, detail = matched
+            else:
+                ok, detail = False, "%s; the profile is made for %s." % (
+                    version_name(v)[0].upper() + version_name(v)[1:], made_for(info))
         else:
             ok, detail = exefs_check(info, exefs,
                                      v if info and info["several_versions"] else None)

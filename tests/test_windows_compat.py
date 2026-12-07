@@ -81,5 +81,26 @@ class TestWindowsCompat(unittest.TestCase):
             shutil.rmtree(work, ignore_errors=True)
 
 
+    def test_engine_scan_dump_accepts_merged_update_in_base(self):
+        os.makedirs(os.path.join(ROOT, ".tmp"), exist_ok=True)
+        d = tempfile.mkdtemp(dir=os.path.join(ROOT, ".tmp"))
+        try:
+            exefs = os.path.join(d, "base", "exefs")
+            romfs = os.path.join(d, "base", "romfs")
+            os.makedirs(exefs)
+            os.makedirs(romfs)
+            with open(os.path.join(exefs, "main.npdm"), "wb") as f:
+                f.write(b"META")
+            info = {"folder": "pokopia", "versions": [655360], "version": 655360,
+                    "several_versions": False, "local": {}}
+            with mock.patch.object(o2n_engine, "exefs_check", return_value=(True, "ok")):
+                _root, cands, _named = o2n_engine.scan_dump(info, d)
+            self.assertEqual(len(cands), 1)
+            self.assertTrue(cands[0]["ok"])
+            self.assertEqual(cands[0]["version"], 655360)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()
