@@ -447,7 +447,9 @@ FIX = {
     },
     "usb": {
         "linux": "Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
-        "any": "USB copies work only on Linux so far; use FTP or a card reader",
+        "windows": "Part of a release's prebuilt tools (external/bin/o2n-mtp.exe); or build "
+                   "with scripts/build-windows.py --mtp",
+        "any": "USB copies work on Linux and Windows; use FTP or a card reader",
     },
     "console": {
         "any": "Start an FTP app on the console (for example ftpd) and enter the address "
@@ -610,10 +612,19 @@ def doctor_checks():
     ffmpeg, ffmpeg_why = ffmpeg_check()
     out.append(check("ffmpeg", "ffmpeg with VP9", ["movies"], not ffmpeg_why,
                      ffmpeg_why or ffmpeg, optional=True))
-    gio = which_any("gio") if platform_name() == "linux" else None
-    out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
-                     gio or ("not found" if platform_name() == "linux" else
-                             "not available on this system"), optional=True))
+    if platform_name() == "linux":
+        gio = which_any("gio")
+        out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
+                         gio or "not found", optional=True))
+    elif platform_name() == "windows":
+        mtp = os.path.join(REPO, "external", "bin", "o2n-mtp.exe")
+        if not os.path.isfile(mtp):
+            mtp = which_any("o2n-mtp") or ""
+        out.append(check("usb", "USB copies (MTP)", ["usb"], bool(mtp),
+                         mtp or "not built yet (external/bin/o2n-mtp.exe)", optional=True))
+    else:
+        out.append(check("usb", "USB copies", ["usb"], False,
+                         "not available on this system", optional=True))
     via = (os.environ.get("O2N_VIA") or "ftp").strip()
     if via == "ftp":
         host = os.environ.get("O2N_FTP_HOST") or os.environ.get("O2N_DEVICE_IP")

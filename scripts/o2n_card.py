@@ -577,6 +577,166 @@ def ftp_connect():
     return ftp
 
 
+def find_mtp_helper():
+    """Locate o2n-mtp.exe (Windows Portable Devices helper)."""
+    env = os.environ.get("O2N_MTP")
+    if env and os.path.isfile(env):
+        return env
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cand = os.path.join(repo, "external", "bin", "o2n-mtp.exe")
+    if os.path.isfile(cand):
+        return cand
+    found = shutil.which("o2n-mtp")
+    if found:
+        return found
+    return None
+
+
+def mtp_run(args, check=True):
+    """Run o2n-mtp.exe with UTF-8 output and no console window."""
+    helper = find_mtp_helper()
+    if not helper:
+        raise CardError("o2n-mtp.exe not found (build external/bin/o2n-mtp.exe for Windows USB)")
+    kw = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        p = subprocess.run([helper] + list(args), **kw)
+    except OSError as e:
+        raise CardError("o2n-mtp: %s" % e)
+    if check and p.returncode != 0:
+        raise CardError("o2n-mtp %s: %s" % (args[0], (p.stderr or p.stdout).strip()))
+    return p
+
+
+def win_mtp_card(tmpdir):
+    """Pick the Switch MTP storage on Windows via o2n-mtp.exe (same rule as mtp_card)."""
+    out = mtp_run(["storages"]).stdout
+    entries = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            entries.append((parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
+    if not entries:
+        raise CardError("no console found over USB: is the console's USB file transfer app "
+                        "running and the cable in?")
+    by_key = {}
+    keys = []
+    for dev, sid, label in entries:
+        k = dev + "\t" + sid
+        if k not in by_key:
+            by_key[k] = (dev, sid, label)
+            keys.append(k)
+
+    def has_path(key_plus_path):
+        k, rel = key_plus_path.split("\n", 1)
+        dev, sid, _ = by_key[k]
+        return mtp_run(["info", dev, sid, rel], check=False).returncode == 0
+
+    found = pick_storage([k + "\n" for k in keys], has_path)
+    if found:
+        dev, sid, label = by_key[found.rstrip("\n")]
+        return WinMtpCard(dev, sid, label, tmpdir)
+    raise CardError("no SD card with switch/ounce2nx, and not exactly one with a switch "
+                    "folder, among the %d USB (MTP) storages found. On a new card, make the "
+                    "folder switch on its SD card, or copy once over FTP." % len(keys))
+
+
+class WinMtpCard(Card):
+    """A Switch SD card reached over Windows Portable Devices (o2n-mtp.exe)."""
+
+    checks = ("size", "sha256")
+
+    def __init__(self, device_id, storage_id, friendly_name, tmpdir):
+        self.device_id = device_id
+        self.storage_id = storage_id
+        self.tmpdir = tmpdir
+        self.label = "USB (%s)" % (friendly_name or storage_id)
+        self.made = set()
+
+    def _p(self, path):
+        return "/" + path.strip("/") if path.strip("/") else "/"
+
+    def list(self, path):
+        p = mtp_run(["list", self.device_id, self.storage_id, self._p(path)], check=False)
+        return sorted(n.strip() for n in p.stdout.splitlines() if n.strip()) \
+            if p.returncode == 0 else []
+
+    def exists(self, path):
+        return mtp_run(["info", self.device_id, self.storage_id, self._p(path)],
+                       check=False).returncode == 0
+
+    def size(self, path):
+        p = mtp_run(["info", self.device_id, self.storage_id, self._p(path)], check=False)
+        if p.returncode != 0:
+            return None
+        parts = p.stdout.strip().split()
+        if len(parts) == 2 and parts[0] == "file" and parts[1].isdigit():
+            return int(parts[1])
+        return None
+
+    def room(self, size, what):
+        free = shutil.disk_usage(self.tmpdir).free
+        if free < size + (256 << 20):
+            raise CardError("%.1f GiB free in %s, %.1f GiB needed for %s; give --tmp DIR on a "
+                            "drive with room" % (free / (1 << 30), self.tmpdir,
+                                                 size / (1 << 30), what))
+
+    def get(self, path, local):
+        p = mtp_run(["get", self.device_id, self.storage_id, self._p(path), local], check=False)
+        if p.returncode != 0:
+            raise CardError("reading %s failed: %s" % (path, (p.stderr or p.stdout).strip()))
+
+    def remove(self, path):
+        return mtp_run(["rm", self.device_id, self.storage_id, self._p(owned(path))],
+                       check=False).returncode == 0
+
+    def mkdirs(self, path):
+        target = self._p(owned(path))
+        if target in self.made:
+            return
+        mtp_run(["mkdir", self.device_id, self.storage_id, target])
+        self.made.add(target)
+
+    def rename(self, src, dst):
+        mtp_run(["rename", self.device_id, self.storage_id, self._p(owned(src)),
+                 posixpath.basename(dst)])
+        self.made = moved_away(self.made, self._p(src))
+
+    def holds(self, local, base, size, path, full):
+        if not full:
+            return True
+        self.room(size, "reading %s back" % posixpath.basename(path))
+        d = tempfile.mkdtemp(prefix="o2n-readback-", dir=self.tmpdir)
+        try:
+            back = os.path.join(d, "file")
+            self.get(path, back)
+            with open(local, "rb") as a, open(back, "rb") as b:
+                return file_sha256(a, base, size) == file_sha256(b, 0, os.path.getsize(back))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def send(self, local, base, size, part, progress):
+        self.remove(part)
+        src, d = local, None
+        if base != 0 or size != os.path.getsize(local):
+            self.room(size, "a part of %s" % os.path.basename(local))
+            d = tempfile.mkdtemp(prefix="o2n-part-", dir=self.tmpdir)
+            src = os.path.join(d, "part")
+            copy_range(local, base, size, src)
+        try:
+            p = mtp_run(["put", self.device_id, self.storage_id, src, self._p(owned(part))],
+                        check=False)
+        finally:
+            if d:
+                shutil.rmtree(d, ignore_errors=True)
+        if p.returncode != 0:
+            self.remove(part)
+            raise CardError("USB copy to %s failed (%s); run again (finished files are "
+                            "skipped)" % (part, (p.stderr or p.stdout).strip()))
+        return 0
+
+
 def open_card(via, tmpdir=None):
     """The card the way via names: 'ftp' (or empty), 'usb' (or 'mtp'), a gio
     URI, or the folder of a mounted card."""
@@ -585,6 +745,8 @@ def open_card(via, tmpdir=None):
     if via == "ftp":
         return FtpCard(ftp_connect)
     if via in ("usb", "mtp"):
+        if os.name == "nt":
+            return win_mtp_card(tmpdir)
         return GioCard(mtp_card(), tmpdir)
     if "://" in via:
         return GioCard(via, tmpdir)
