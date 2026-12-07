@@ -195,7 +195,8 @@ def find_vs_env():
     vswhere = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
     if os.path.isfile(vswhere):
         r = subprocess.run(
-            [vswhere, "-all", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            [vswhere, "-all", "-products", "*",
+             "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
              "-property", "installationPath"],
             capture_output=True, text=True,
         )
@@ -208,6 +209,7 @@ def find_vs_env():
         r"C:\Program Files\Microsoft Visual Studio\2022\Professional",
         r"C:\Program Files\Microsoft Visual Studio\2022\Community",
         r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools",
+        r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools",
     ):
         if os.path.isdir(p) and p not in candidates:
             candidates.append(p)

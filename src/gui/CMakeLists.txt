@@ -80,7 +80,6 @@ if(MSVC)
 endif()
 if(MSVC AND TARGET yogacore)
     target_compile_options(yogacore PRIVATE /WX-)
->>>>>>> 0d8552a3ca40fd125f59aee7049b484d8ababfae
 endif()
 # Our notification manager in place of borealis's GPL-3.0 one.
 include("${O2N_ROOT}/src/borealis_notify/notification_manager.cmake")
