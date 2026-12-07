@@ -76,9 +76,12 @@ Commands:
                               O2N_SHADER_JOBS (processes at once),
                               O2N_SHADER_MEM_GIB (memory for compiles) and
                               O2N_SHADER_BEST_OF_TWO=1 (a second version
-                              of each shader, the better kept) become
-                              o2n_shbuild.py's -j, --mem-gib and
-                              --best-of-two; unset: its defaults
+                              of each shader, the better kept) and
+                              O2N_SHADER_FIX_PACK=1 (a rebuild writes only
+                              the changed shaders, to shaders.fix.pack beside
+                              the pack) become o2n_shbuild.py's -j,
+                              --mem-gib, --best-of-two and --fix-pack;
+                              unset: its defaults
   job-watch <folder>          follow that build until it ends
   job-status <folder>         its state; job-stop <folder> stops it
 
@@ -232,6 +235,18 @@ def script(name, file):
 
 def profile_mod():
     return script("o2n_profile", "o2n_profile.py")
+
+
+def shbuild_mod():
+    """tools/shaders/o2n_shbuild.py of the checkout the builds run from, as a
+    module: which uam built a pack and what a newer one changes."""
+    if "o2n_shbuild" not in _MODULES:
+        spec = importlib.util.spec_from_file_location(
+            "o2n_shbuild", os.path.join(REPO, "tools", "shaders", "o2n_shbuild.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _MODULES["o2n_shbuild"] = mod
+    return _MODULES["o2n_shbuild"]
 
 
 # --- this checkout ------------------------------------------------------
@@ -2257,6 +2272,47 @@ def have_modules(info):
     return os.path.isdir(mdir) and any(n.endswith(".nro") for n in os.listdir(mdir))
 
 
+def uam_changed(folder, built):
+    """True if the uam the builds use now would build the pack recorded in
+    built differently (o2n_shbuild.py uam_reaches). A record from before
+    the uam was recorded goes by the work dir's tools.json, which names the
+    uam of its last build."""
+    uam = os.path.join(REPO, "external", "bin", "o2n-uam")
+    old, old_id = built.get("uam"), built.get("uam_id")
+    if not old:
+        old, old_id = read_tools_stamp(os.path.join(job_dir(folder), "build"))
+    if not old or not os.path.isfile(uam):
+        return False
+    try:
+        return bool(shbuild_mod().uam_reaches(uam, old, old_id))
+    except Exception:  # a broken checkout: no advice rather than no state
+        return False
+
+
+def read_tools_stamp(build_dir):
+    """(uam hash, uam source id) of the work dir's last build, by its
+    tools.json (o2n_shbuild.py); (None, None) without one."""
+    try:
+        with open(os.path.join(build_dir, "tools.json")) as f:
+            tools = json.load(f)
+        return tools.get("uam") or None, tools.get("uam_id") or None
+    except (OSError, ValueError, AttributeError):
+        return None, None
+
+
+def keep_built_uam(folder, build_dir):
+    """Writes the uam of the finished pack into its record when the record
+    has none (a pack from before the uam was recorded), while tools.json
+    still names it: the build about to start rewrites tools.json before its
+    compiles, and one that stops must leave the pack's own uam."""
+    built = (read_job_file(folder) or {}).get("built") or {}
+    if not built or built.get("uam"):
+        return
+    uam, uam_id = read_tools_stamp(build_dir)
+    if uam:
+        write_job(folder, built=dict(built, uam=uam, **({"uam_id": uam_id} if uam_id else {})))
+
+
 def pack_state(info, folder):
     """(ok, detail, failed) of the game's shader pack: built by the app from
     this dump and these modules, or chosen by hand."""
@@ -2273,6 +2329,11 @@ def pack_state(info, folder):
                            pack), 0
         if old_stamp(built.get("stamp")):
             upgrade_built_stamp(folder, info)
+        if uam_changed(folder, built):
+            # A rebuild compiles only the shaders the new uam changes
+            # (tools/shaders/uam/changes.json).
+            return False, ("The shader compiler changed since the last build: build it "
+                           "again."), int(built.get("failed") or 0)
         return True, pack, int(built.get("failed") or 0)
     return True, pack, 0
 
@@ -2609,6 +2670,8 @@ def build_options():
         pass
     if os.environ.get("O2N_SHADER_BEST_OF_TWO", "").strip() == "1":
         out.append("--best-of-two")
+    if os.environ.get("O2N_SHADER_FIX_PACK", "").strip() == "1":
+        out.append("--fix-pack")
     return out
 
 
@@ -2637,6 +2700,7 @@ def cmd_job_run(args):
         stamp = dump_stamp(info)
         extract_dir = os.path.join(d, "extract")
         build_dir = os.path.join(d, "build")
+        keep_built_uam(folder, build_dir)
         # Into the output folder when one is chosen (kept for this build
         # even if the choice changes meanwhile).
         pack = profile_mod().pack_path(folder, work_version(folder)) or \
@@ -2695,8 +2759,11 @@ def cmd_job_run(args):
             pass
         choose_pack(folder, "shader_pack", pack)
         ended = time.time()
+        built = {"pack": pack, "stamp": stamp, "failed": failed, "ended": ended}
+        uam, uam_id = read_tools_stamp(build_dir)  # the uam that built it
+        built.update({k: v for k, v in (("uam", uam), ("uam_id", uam_id)) if v})
         write_job(folder, state="done", step="done", failed=failed, pack=pack, ended=ended,
-                  built={"pack": pack, "stamp": stamp, "failed": failed, "ended": ended})
+                  built=built)
         return {"pack": pack, "failed": failed}
     except Failure as e:
         write_job(folder, state="failed", error=e.text, fix=e.fix or None, ended=time.time())

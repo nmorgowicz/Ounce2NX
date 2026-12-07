@@ -1,0 +1,42 @@
+{
+  "about": [
+    "Each version of the patched uam (o2n-uam.patch) and the shaders its change reaches.",
+    "id: the version's source id, printed by 'o2n-uam --o2n-id' (scripts/build-shader-tools.sh",
+    "stamp_of: uam's commit and the patch's SHA-256). A new patch needs a new last entry, or",
+    "shader pack builds take the new uam for an unknown one and compile everything again.",
+    "rule: the shaders whose module the change can make different, as a list of tests (any",
+    "one is enough):",
+    "  {\"glsl\": regex}            the GLSL source given to uam has a match",
+    "  {\"constant_data\": true}    the module made by the version before has constant data",
+    "                              (constbuf1 of its program)",
+    "An empty list: no module changes. An entry without rule: every shader is compiled again.",
+    "tools/shaders/o2n_shbuild.py keeps a compiled shader of an earlier version when no rule",
+    "after it reaches the shader; tools/shaders/o2n_uamcheck.py compiles work folders with both",
+    "versions to check a rule before it goes in.",
+    "binaries: uam binaries built before uam printed its id (their hash as o2n_shbuild.py",
+    "file_hash takes it) and the id they were built from. external/bin/o2n-uam.history adds the",
+    "binaries this computer built (scripts/build-shader-tools.sh)."
+  ],
+  "binaries": {
+    "ba985d48441400ed": "fb141eb4223094fb"
+  },
+  "changes": [
+    {
+      "id": "fb141eb4223094fb",
+      "what": "uam of releases 0.1.0 and 0.1.1"
+    },
+    {
+      "id": "e015ad728c5b1a80",
+      "what": "dFdy and interpolateAtOffset no longer use a state variable that stayed 0; a shader that reads another state variable is refused",
+      "rule": [
+        {"constant_data": true},
+        {"glsl": "\\b(dFdy|dFdyFine|dFdyCoarse|interpolateAtOffset)\\s*\\("}
+      ]
+    },
+    {
+      "id": "6f5c8745a605bd60",
+      "what": "uam --o2n-id prints the source id",
+      "rule": []
+    }
+  ]
+}

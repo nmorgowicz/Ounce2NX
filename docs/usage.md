@@ -87,6 +87,17 @@ this takes depend on the game. Keep the outputs outside the checkout.
    and keeps the better one (much slower, very small gain). Shaders that
    failed are listed in `<work dir>/failed.txt`.
 
+   After a new uam (a new version of Ounce2NX), a rerun compiles only the
+   shaders the new uam changes, plus the ones that failed.
+   [`tools/shaders/uam/changes.json`](../tools/shaders/uam/changes.json)
+   lists, for each uam version, which shaders it can change. With
+   `--fix-pack`, a rerun writes only the shaders that differ from the pack
+   already there, to `shaders.fix.pack` next to it, and leaves the pack as
+   it is. The fix pack holds every change since the pack was written. Once
+   the changes pass a quarter of the pack, the whole pack is written again
+   and the fix pack removed. Without `--fix-pack`, the whole pack is written
+   and a fix pack next to it removed.
+
 4. Set `shader_pack = <pack dir>/shaders.pack` in `games/<folder>/local.ini`
    and copy it:
 
@@ -123,7 +134,7 @@ the console's USB file transfer app (needs `gio` and gvfs-mtp), or
 | `push-game <profile>` | the game's code, settings file, shader pack, movie pack and title |
 | `push-romfs <profile>` | the game's data (only what differs) |
 | `push-nsp <profile>` | the title only |
-| `push-pack <profile>` | the shader pack only |
+| `push-pack <profile>` | the shader pack only (with its fix pack; unchanged files are skipped) |
 | `push-movies <profile>` | the movie pack only |
 | `push-ini <profile>` | the game's `game.ini` only (after a profile change) |
 | `push-settings` | the settings app |

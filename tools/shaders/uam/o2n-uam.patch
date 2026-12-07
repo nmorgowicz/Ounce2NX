@@ -2134,7 +2134,7 @@ index ff4be26..a83eb46 100644
        case ir_binop_nequal:  new_op = ir_binop_equal;   break;
        case ir_binop_all_equal:   new_op = ir_binop_any_nequal;  break;
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
-index 8ee1094..5ad78bf 100644
+index 8ee1094..da4ef79 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 +++ b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 @@ -32,6 +32,8 @@
@@ -2185,7 +2185,42 @@ index 8ee1094..5ad78bf 100644
  #define PROGRAM_ANY_CONST ((1 << PROGRAM_STATE_VAR) |    \
                             (1 << PROGRAM_CONSTANT) |     \
                             (1 << PROGRAM_UNIFORM))
-@@ -2133,6 +2167,14 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
+@@ -1642,27 +1676,15 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
+    case ir_unop_dFdy_coarse:
+    case ir_unop_dFdy_fine:
+    {
+-      /* The X component contains 1 or -1 depending on whether the framebuffer
+-       * is a FBO or the window system buffer, respectively.
+-       * It is then multiplied with the source operand of DDY.
++      /* Ounce2NX change: DDY of the source as it is. Mesa multiplies the
++       * source by STATE_FB_WPOS_Y_TRANSFORM.x (1 for a FBO, -1 for the
++       * window system buffer), a state variable a GL driver fills at draw
++       * time. uam has no draw time: the value stayed 0 in the shader's
++       * constant data, so every dFdy was 0. deko3d renders like a FBO
++       * (no flip), as the gl_FragCoord transform below already assumes.
+        */
+-      static const gl_state_index16 transform_y_state[STATE_LENGTH]
+-         = { STATE_INTERNAL, STATE_FB_WPOS_Y_TRANSFORM };
+-
+-      unsigned transform_y_index =
+-         _mesa_add_state_reference(this->prog->Parameters,
+-                                   transform_y_state);
+-
+-      st_src_reg transform_y = st_src_reg(PROGRAM_STATE_VAR,
+-                                          transform_y_index,
+-                                          glsl_type::vec4_type);
+-      transform_y.swizzle = SWIZZLE_XXXX;
+-
+-      st_src_reg temp = get_temp(glsl_type::vec4_type);
+-
+-      emit_asm(ir, TGSI_OPCODE_MUL, st_dst_reg(temp), transform_y, op[0]);
+       emit_asm(ir, ir->operation == ir_unop_dFdy_fine ?
+-           TGSI_OPCODE_DDY_FINE : TGSI_OPCODE_DDY, result_dst, temp);
++           TGSI_OPCODE_DDY_FINE : TGSI_OPCODE_DDY, result_dst, op[0]);
+       break;
+    }
+ 
+@@ -2133,6 +2155,14 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
           ir_constant *const_offset_ir = ir->operands[1]->as_constant();
           unsigned const_offset = const_offset_ir ?
              const_offset_ir->value.u[0] : 0;
@@ -2200,7 +2235,7 @@ index 8ee1094..5ad78bf 100644
           unsigned const_block = const_uniform_block ?
              const_uniform_block->value.u[0] + 1 : 1;
           st_src_reg index_reg = get_temp(glsl_type::uint_type);
-@@ -2198,6 +2240,21 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
+@@ -2198,6 +2228,21 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
           }
           cbuf.has_index2 = true;
  
@@ -2222,7 +2257,43 @@ index 8ee1094..5ad78bf 100644
           cbuf.swizzle = swizzle_for_size(ir->type->vector_elements);
           if (glsl_base_type_is_64bit(cbuf.type))
              cbuf.swizzle += MAKE_SWIZZLE4(const_offset % 16 / 8,
-@@ -5147,6 +5204,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -2262,29 +2307,13 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
+    case ir_unop_interpolate_at_centroid:
+       emit_asm(ir, TGSI_OPCODE_INTERP_CENTROID, result_dst, op[0]);
+       break;
+-   case ir_binop_interpolate_at_offset: {
+-      /* The y coordinate needs to be flipped for the default fb */
+-      static const gl_state_index16 transform_y_state[STATE_LENGTH]
+-         = { STATE_INTERNAL, STATE_FB_WPOS_Y_TRANSFORM };
+-
+-      unsigned transform_y_index =
+-         _mesa_add_state_reference(this->prog->Parameters,
+-                                   transform_y_state);
+-
+-      st_src_reg transform_y = st_src_reg(PROGRAM_STATE_VAR,
+-                                          transform_y_index,
+-                                          glsl_type::vec4_type);
+-      transform_y.swizzle = SWIZZLE_XXXX;
+-
+-      st_src_reg temp = get_temp(glsl_type::vec2_type);
+-      st_dst_reg temp_dst = st_dst_reg(temp);
+-
+-      emit_asm(ir, TGSI_OPCODE_MOV, temp_dst, op[1]);
+-      temp_dst.writemask = WRITEMASK_Y;
+-      emit_asm(ir, TGSI_OPCODE_MUL, temp_dst, transform_y, op[1]);
+-      emit_asm(ir, TGSI_OPCODE_INTERP_OFFSET, result_dst, op[0], temp);
++   case ir_binop_interpolate_at_offset:
++      /* Ounce2NX change: the offset as it is, for the reason given at
++       * ir_unop_dFdy (Mesa multiplied its y by a state variable that uam
++       * leaves 0).
++       */
++      emit_asm(ir, TGSI_OPCODE_INTERP_OFFSET, result_dst, op[0], op[1]);
+       break;
+-   }
+    case ir_binop_interpolate_at_sample:
+       emit_asm(ir, TGSI_OPCODE_INTERP_SAMPLE, result_dst, op[0], op[1]);
+       break;
+@@ -5147,6 +5176,33 @@ glsl_to_tgsi_visitor::copy_propagate(void)
     int *acp_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
  
@@ -2256,7 +2327,7 @@ index 8ee1094..5ad78bf 100644
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
               || inst->dst[0].index < this->next_temp);
-@@ -5215,7 +5299,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5215,7 +5271,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
        case TGSI_OPCODE_BGNLOOP:
        case TGSI_OPCODE_ENDLOOP:
           /* End of a basic block, clear the ACP entirely. */
@@ -2265,7 +2336,7 @@ index 8ee1094..5ad78bf 100644
           break;
  
        case TGSI_OPCODE_IF:
-@@ -5228,14 +5312,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5228,14 +5284,12 @@ glsl_to_tgsi_visitor::copy_propagate(void)
           /* Clear all channels written inside the block from the ACP, but
            * leaving those that were not touched.
            */
@@ -2285,7 +2356,7 @@ index 8ee1094..5ad78bf 100644
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
              --level;
-@@ -5250,7 +5332,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5250,7 +5304,7 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 /* Any temporary might be written, so no copy propagation
                  * across this instruction.
                  */
@@ -2294,7 +2365,7 @@ index 8ee1094..5ad78bf 100644
              } else if (inst->dst[d].file == PROGRAM_OUTPUT &&
                         inst->dst[d].reladdr) {
                 /* Any output might be written, so no copy propagation
-@@ -5276,19 +5358,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5276,19 +5330,23 @@ glsl_to_tgsi_visitor::copy_propagate(void)
                 }
  
                 /* Clear where it's used as src. */
@@ -2328,7 +2399,7 @@ index 8ee1094..5ad78bf 100644
                 }
              }
           }
-@@ -5310,10 +5396,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
+@@ -5310,10 +5368,16 @@ glsl_to_tgsi_visitor::copy_propagate(void)
            !inst->src[0].reladdr2 &&
            !inst->src[0].negate &&
            !inst->src[0].abs) {
@@ -2345,7 +2416,7 @@ index 8ee1094..5ad78bf 100644
              }
           }
        }
-@@ -5358,6 +5450,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5358,6 +5422,11 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
     int *write_level = rzalloc_array(mem_ctx, int, this->next_temp * 4);
     int level = 0;
     int removed = 0;
@@ -2357,7 +2428,7 @@ index 8ee1094..5ad78bf 100644
  
     foreach_in_list(glsl_to_tgsi_instruction, inst, &this->instructions) {
        assert(inst->dst[0].file != PROGRAM_TEMPORARY
-@@ -5384,13 +5481,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5384,13 +5453,25 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
           /* Promote the recorded level of all channels written inside the
            * preceding if or else block to the level above the if/else block.
            */
@@ -2389,7 +2460,7 @@ index 8ee1094..5ad78bf 100644
              }
           }
           if (inst->op == TGSI_OPCODE_ENDIF)
-@@ -5400,6 +5509,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5400,6 +5481,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
        case TGSI_OPCODE_IF:
        case TGSI_OPCODE_UIF:
           ++level;
@@ -2398,7 +2469,7 @@ index 8ee1094..5ad78bf 100644
           /* fallthrough to default case to mark the condition as read */
        default:
           /* Continuing the block, clear any channels from the write array that
-@@ -5488,6 +5599,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
+@@ -5488,6 +5571,8 @@ glsl_to_tgsi_visitor::eliminate_dead_code(void)
                    }
                    writes[4 * inst->dst[i].index + c] = inst;
                    write_level[4 * inst->dst[i].index + c] = level;
@@ -2407,7 +2478,7 @@ index 8ee1094..5ad78bf 100644
                 }
              }
           }
-@@ -7258,6 +7371,19 @@ get_mesa_program_tgsi(struct gl_context *ctx,
+@@ -7258,6 +7343,19 @@ get_mesa_program_tgsi(struct gl_context *ctx,
  
     v->renumber_registers();
  
@@ -2458,7 +2529,7 @@ index 1486cbc..f33f7be 100644
  	install: true,
  )
 diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
-index 5e940ca..45613e0 100644
+index 5e940ca..ecd260c 100644
 --- a/source/glsl_frontend.cpp
 +++ b/source/glsl_frontend.cpp
 @@ -263,7 +263,13 @@ initialize_context(struct gl_context *ctx, gl_api api)
@@ -2476,3 +2547,79 @@ index 5e940ca..45613e0 100644
  		options->EmitNoIndirectOutput = sh == PIPE_SHADER_FRAGMENT ? GL_TRUE : GL_FALSE;
  		options->MaxUnrollIterations = 16384;
  		options->LowerCombinedClipCullDistance = GL_TRUE;
+@@ -511,6 +517,20 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ 				has_uniforms_in_driver_cbuf = true;
+ 			}
+ 		}
++		// Ounce2NX change: a state variable is a value a GL driver fills at
++		// draw time. uam has no draw time, so it would stay 0 in the shader's
++		// constant data (dFdy multiplied by such a 0 until it was removed in
++		// st_glsl_to_tgsi.cpp): refuse it instead of compiling a wrong shader.
++		for (unsigned i = 0; i < pl->NumParameters; i ++)
++		{
++			if (pl->Parameters[i].Type != PROGRAM_STATE_VAR)
++				continue;
++			fprintf(stderr, "error: state variable '%s' (Mesa state %d %d) in driver constbuf (c[0x1][0x%03x]) not supported\n",
++				pl->Parameters[i].Name ? pl->Parameters[i].Name : "",
++				pl->Parameters[i].StateIndexes[0], pl->Parameters[i].StateIndexes[1],
++				4*pl->ParameterValueOffset[i]);
++			has_uniforms_in_driver_cbuf = true;
++		}
+ 		if (has_uniforms_in_driver_cbuf)
+ 			goto _fail;
+ 	}
+diff --git a/source/main.cpp b/source/main.cpp
+index 146e065..480f508 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -1,6 +1,22 @@
+ #include "compiler_iface.h"
+ #include <getopt.h>
+ 
++// Ounce2NX change: --o2n-id prints the source this binary was built from:
++// scripts/build-shader-tools.sh writes source/o2n_id.h with uam's commit and
++// the hash of tools/shaders/uam/o2n-uam.patch (its stamp). Shader pack builds
++// keep each compiled shader with it (tools/shaders/o2n_shbuild.py), so a new
++// uam compiles again only the shaders its changes reach
++// (tools/shaders/uam/changes.json). A build without the header prints
++// nothing and exits with 1.
++#if defined(__has_include)
++#if __has_include("o2n_id.h")
++#include "o2n_id.h"
++#endif
++#endif
++#ifndef O2N_UAM_ID
++#define O2N_UAM_ID ""
++#endif
++
+ static int usage(const char* prog)
+ {
+ 	fprintf(stderr,
+@@ -12,6 +28,7 @@ static int usage(const char* prog)
+ 		"  -s, --stage=<name> Specifies the pipeline stage of the shader\n"
+ 		"                     (vert, tess_ctrl, tess_eval, geom, frag, comp)\n"
+ 		"  -v, --version      Displays version information\n"
++		"  --o2n-id           Displays the source identity (Ounce2NX)\n"
+ 		, prog);
+ 	return EXIT_FAILURE;
+ }
+@@ -28,6 +45,7 @@ int main(int argc, char* argv[])
+ 		{ "stage",   required_argument, NULL, 's' },
+ 		{ "help",    no_argument,       NULL, '?' },
+ 		{ "version", no_argument,       NULL, 'v' },
++		{ "o2n-id",  no_argument,       NULL, 'I' },
+ 		{ NULL, 0, NULL, 0 }
+ 	};
+ 
+@@ -42,6 +60,11 @@ int main(int argc, char* argv[])
+ 			case 's': stageName = optarg; break;
+ 			case '?': usage(argv[0]); return EXIT_SUCCESS;
+ 			case 'v': printf("%s - Built on %s %s\n", PACKAGE_STRING, __DATE__, __TIME__); return EXIT_SUCCESS;
++			case 'I':
++				if (!O2N_UAM_ID[0])
++					return EXIT_FAILURE;
++				printf("%s\n", O2N_UAM_ID);
++				return EXIT_SUCCESS;
+ 			default:  return usage(argv[0]);
+ 		}
+ 	}

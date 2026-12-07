@@ -33,6 +33,11 @@ options:
                   OUT names its first part (e.g. <folder>/shaders.pack, or
                   shaders.fix.pack for a fix pack of the --keys shaders)
   --part-mib N    pack part size (o2n_shpack.py's default otherwise)
+  --fix-pack      with --pack naming a pack that is there already, write
+                  only the shaders that differ from it, to shaders.fix.pack
+                  beside it, and leave its parts as they are (o2n_shpack.py
+                  --fix-pack says when the parts are written whole instead).
+                  Without it the parts are written and that fix pack removed
   -j N            translator and uam processes at once (default: every CPU
                   thread but two, at least one)
   --timeout S     seconds per uam compile (default 3600)
@@ -60,7 +65,12 @@ options:
 
 A work dir remembers which uam and translator built it (tools.json, by
 their files' hashes and the --host file's): after a rebuild of the translator every shader is
-translated again, and after a rebuild of uam every source is compiled again.
+translated again. Each compile's record (comp/<key>.json) names the uam that
+made it, by its binary's hash and its source id (o2n-uam --o2n-id). A newer
+uam compiles again only the sources its changes reach (UamChanges,
+tools/shaders/uam/changes.json), and every failed one or one built without
+'precise'; a change without a rule or a uam of no listed version compiles
+everything again (docs/usage.md, "Shader pack").
 
 Steps, in batches: the code and constant segment of each shader go to in/;
 the translator (tools/shaders/xlate) writes glsl/<key>.glsl and
@@ -118,6 +128,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SHPACK = os.path.join(ROOT, "tools", "host", "o2n_shpack.py")
+UAM_CHANGES = os.path.join(ROOT, "tools", "shaders", "uam", "changes.json")
 UAM_STAGE = {"vs": "vert", "ps": "frag", "cs": "comp", "gs": "geom", "hs": "tess_ctrl",
              "ds": "tess_eval"}
 NVN2_STAGE_INDEX = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4}
@@ -191,12 +202,129 @@ def file_hash(paths):
     return h.hexdigest()[:16]
 
 
+def uam_source_id(uam):
+    """The source id the uam binary prints (o2n-uam --o2n-id, the stamp
+    scripts/build-shader-tools.sh built it from); "" for a uam built before
+    it printed one."""
+    try:
+        r = subprocess.run([uam, "--o2n-id"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    v = r.stdout.strip()
+    return v if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{16}", v) else ""
+
+
 def tool_hashes(opts):
-    """The uam binary, and every assembly next to the translator's."""
+    """The uam binary and the source it was built from, and every assembly
+    next to the translator's."""
     xd = os.path.dirname(os.path.abspath(opts.xlate))
     dlls = [os.path.join(xd, f) for f in os.listdir(xd) if f.endswith(".dll")]
-    return {"uam": file_hash([opts.uam]),
+    return {"uam": file_hash([opts.uam]), "uam_id": uam_source_id(opts.uam),
             "xlate": file_hash(dlls + ([opts.host] if opts.host else []))}
+
+
+def uam_reaches(uam, old_hash, old_id=None):
+    """True if the uam at `uam` would build a pack made by the uam old_hash
+    (source old_id) differently: another binary whose changes since then
+    reach some shader (UamChanges: a rule that is not empty, or none), or
+    one whose version is not known. The front end shows it as a pack to
+    build again (tools/engine/o2n_engine.py)."""
+    if old_hash == file_hash([uam]):
+        return False
+    ch = UamChanges(uam, uam_source_id(uam))
+    steps = ch.steps(ch.id_of(old_hash, old_id))
+    return steps is None or any(steps)
+
+
+def constant_data(path):
+    """True if the single-program uam module at path has constant data (its
+    program's constbuf1), or cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(4096)
+        poff = struct.unpack_from("<I", b, 16)[0]
+        return struct.unpack_from("<I", b, poff + 16)[0] != 0
+    except (OSError, struct.error):
+        return True
+
+
+class UamChanges:
+    """Which compiled shaders of an earlier uam a newer one leaves as they
+    are (tools/shaders/uam/changes.json): a result is kept when every change
+    after the version that made it has a rule and none reaches the shader.
+    Results are never rewritten, so a later uam judges them from the version
+    that really made them."""
+
+    def __init__(self, uam, new_id, path=None):
+        self.new_id = new_id
+        self.order, self.rules, self.binaries = {}, [], {}
+        try:
+            with open(path or UAM_CHANGES) as f:
+                doc = json.load(f)
+            for n, c in enumerate(doc["changes"]):
+                self.order[c["id"]] = n
+                self.rules.append(self.rule(c.get("rule")))
+            self.binaries = {str(k): str(v) for k, v in doc.get("binaries", {}).items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, re.error):
+            self.order, self.rules = {}, []  # nothing is kept
+        # The binaries this computer built (scripts/build-shader-tools.sh).
+        try:
+            with open(uam + ".history") as f:
+                for line in f:
+                    w = line.split()
+                    if len(w) == 2:
+                        self.binaries.setdefault(w[0], w[1])
+        except OSError:
+            pass
+
+    @staticmethod
+    def rule(tests):
+        """[(kind, regex or None)] of a rule; None (every shader) for a
+        missing rule or one with a test this code does not know."""
+        if not isinstance(tests, list):
+            return None
+        out = []
+        for t in tests:
+            if isinstance(t, dict) and set(t) == {"glsl"}:
+                out.append(("glsl", re.compile(t["glsl"])))
+            elif t == {"constant_data": True}:
+                out.append(("constant_data", None))
+            else:
+                return None
+        return out
+
+    def steps(self, old_id):
+        """The rules of the changes from old_id to the new uam; None when one
+        of them has none, an id is not known, or the new uam is older."""
+        a, b = self.order.get(old_id), self.order.get(self.new_id)
+        if a is None or b is None or a > b:
+            return None
+        rules = self.rules[a + 1:b + 1]
+        return None if any(r is None for r in rules) else rules
+
+    def id_of(self, binary, source_id=None):
+        return source_id or self.binaries.get(binary)
+
+    def keeps(self, memo, glsl, dksh):
+        """True if the module at dksh, made from glsl by the uam of memo, is
+        what the new uam would make too. A failure and a module built without
+        'precise' are compiled again: the new uam may do better."""
+        if memo.get("rc") != 0 or memo.get("note"):
+            return False
+        steps = self.steps(self.id_of(memo.get("uam"), memo.get("uam_id")))
+        if steps is None:
+            return False
+        text = None
+        for rule in steps:
+            for kind, rx in rule:
+                if kind == "glsl":
+                    if text is None:
+                        text = glsl.decode(errors="replace")
+                    if rx.search(text):
+                        return False
+                elif constant_data(dksh):
+                    return False
+        return True
 
 
 def read_maxregs(path):
@@ -242,6 +370,7 @@ class Opts:
     def __init__(self, argv):
         self.keys, self.images = [], []
         self.pack = self.part_mib = self.host = self.profile = None
+        self.fix_pack = False
         self.no_profile = False
         self.second = False
         self.label = ""  # in the progress lines: "second version: " for that build
@@ -259,6 +388,8 @@ class Opts:
                 self.second = True
             elif a == "--one-version":
                 self.second = False
+            elif a == "--fix-pack":
+                self.fix_pack = True
             elif a in ("--keys", "--images", "--pack", "--part-mib", "-j", "--timeout",
                        "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile"):
                 v = next(it, None)
@@ -886,6 +1017,10 @@ class Compiler:
     def __init__(self, opts):
         self.opts = opts
         self.uam_hash = opts.tools["uam"]
+        self.uam_id = opts.tools.get("uam_id", "")
+        self.changes = UamChanges(opts.uam, self.uam_id)
+        self.kept = 0  # results of an earlier uam its changes do not reach
+        self.kept_lock = threading.Lock()
         self.env = dict(os.environ)
         self.env.setdefault("UAM_RA_RETRIES", "16")
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
@@ -918,8 +1053,9 @@ class Compiler:
 
     def compile(self, job):
         """(key, rc, error, seconds, note) for one job; the result is kept in
-        comp/<key>.json with the GLSL's hash, and reused while that matches.
-        uam reads the source unpacked to tmp/, deleted after."""
+        comp/<key>.json with the GLSL's hash, and reused while that matches
+        and uam is the same, or the changes of a newer uam do not reach it
+        (UamChanges). uam reads the source unpacked to tmp/, deleted after."""
         key, st = job["key"], job["stage"]
         w = self.opts.work
         data = read_glsl(self.opts, key)
@@ -931,10 +1067,14 @@ class Compiler:
         # A result that cannot be read, or a shader file left empty, is
         # compiled again: a machine that stopped before they reached the
         # disk (WSL shutting down) leaves such files.
-        if isinstance(m, dict) and m.get("glsl") == h and m.get("uam") == self.uam_hash and \
-                m.get("maxreg", 0) == cap and "rc" in m and \
-                (m["rc"] != 0 or nonempty(dst)):
-            return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
+        if isinstance(m, dict) and m.get("glsl") == h and m.get("maxreg", 0) == cap and \
+                "rc" in m and (m["rc"] != 0 or nonempty(dst)):
+            same = m.get("uam") == self.uam_hash
+            if same or self.changes.keeps(m, data, dst):
+                if not same:
+                    with self.kept_lock:
+                        self.kept += 1
+                return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
             f.write(data)
@@ -964,6 +1104,8 @@ class Compiler:
             os.unlink(dst)
         out = {"glsl": h, "uam": self.uam_hash, "rc": rc, "err": err[:2000],
                "secs": round(time.time() - t0, 2), "note": note}
+        if self.uam_id:
+            out["uam_id"] = self.uam_id
         if cap:
             out["maxreg"] = cap
         with open(memo + ".tmp", "w") as f:
@@ -1003,6 +1145,10 @@ def compile_all(opts, comp, todo):
             if done == len(reps) or now - shown >= 2:
                 shown = now
                 print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
+    if c.kept:
+        print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
+              "reach them (tools/shaders/uam/changes.json)" % (lab, c.kept, len(reps)),
+              flush=True)
     dk = os.path.join(opts.work, "dksh")
     for g in groups.values():
         rep = g[0]["key"]
@@ -1222,8 +1368,14 @@ def main():
         new = [j for j in jobs if not os.path.exists(os.path.join(gd, j["key"] + ".json"))
                and j["key"] not in fails]
     if before and before.get("uam") != opts.tools["uam"]:
-        print("o2n_shbuild: uam changed since this work dir was built: every source is "
-              "compiled again", flush=True)
+        ch = UamChanges(opts.uam, opts.tools["uam_id"])
+        if ch.steps(ch.id_of(before.get("uam"), before.get("uam_id"))) is None:
+            print("o2n_shbuild: uam changed since this work dir was built: every source is "
+                  "compiled again", flush=True)
+        else:
+            print("o2n_shbuild: uam changed since this work dir was built: a source is "
+                  "compiled again where its changes reach it (tools/shaders/uam/changes.json)",
+                  flush=True)
     print("o2n_shbuild: %d shaders, %d to translate" % (len(jobs), len(new)), flush=True)
     translate(opts, new, fails)
     redo = {j["key"] for j in new}
@@ -1329,6 +1481,8 @@ def main():
         cmd = [sys.executable, "-I", "-X", "utf8", SHPACK]
         if opts.part_mib:
             cmd += ["--part-mib", opts.part_mib]
+        if opts.fix_pack:
+            cmd.append("--fix-pack")
         cmd.append(opts.pack)
         if picked:  # the second version's modules taken, ahead of the first version's
             cmd.append("%s:%s" % (os.path.join(opts.work, "b", "pick"),

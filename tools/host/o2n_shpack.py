@@ -1,6 +1,6 @@
 """Builds a shader pack (include/o2n/nvn_pack.h) from translated shaders.
 
-usage: python3 -I tools/host/o2n_shpack.py [--part-mib N] [--base PACK] <out.pack> <dksh dir>:<meta dir> [...]
+usage: python3 -I tools/host/o2n_shpack.py [--part-mib N] [--base PACK | --fix-pack] <out.pack> <dksh dir>:<meta dir> [...]
        python3 -I tools/host/o2n_shpack.py --sbuf-table <out.sbuf> <pack> <meta dir> [...]
 
 Each input pair names a folder of DKSH modules (<key>.dksh, one program each,
@@ -10,6 +10,19 @@ When a key is in several inputs, the first input that has a valid module
 wins, so list reruns first. --base PACK (it and its parts) adds every entry
 of an existing pack whose key no input has, unchanged: a fix pack is updated
 with a few rebuilt modules without the folders it was made from.
+
+shaders.fix.pack beside a pack belongs to the pack writer: the runtime
+searches it first, so one left from an earlier build would replace newer
+entries. Writing a pack's parts removes it. With --fix-pack and the pack
+already at <out.pack>, only the entries that differ from it (new or changed
+modules) are written, to shaders.fix.pack beside it, and the parts are left
+as they are: a copy to the card then sends that file alone. The fix pack is
+made again from the inputs each time, so it holds every change since the
+parts were written. The parts are written whole instead when a shader in
+them is no longer built, when the changes come to more than a quarter of the
+pack's bytes, or when the first queue's scratch would differ from a whole
+pack's; with no change, the fix pack is removed. An <out.pack> that is
+itself named shaders.fix.pack is written as any pack.
 
 A pack larger than --part-mib (default 3584: below FAT32's 4 GiB file limit
 and the format's 32-bit offsets) is written as several parts, each a complete
@@ -60,6 +73,8 @@ import struct
 import sys
 
 MAGIC = b"O2NSHPK1"
+FIX_NAME = "shaders.fix.pack"  # include/o2n/nvn_pack.h O2N_PACK_FIX_NAME
+FIX_SHARE = 4  # a fix pack holds at most 1/FIX_SHARE of the pack's bytes
 DKSH_MAGIC = 0x48534B44
 DK_STAGE = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4, "cs": 5}
 MAX_TEX, MAX_IMG, MAX_BUF = 32, 8, 16
@@ -262,12 +277,31 @@ def write_part(path, keys, blobs):
         off += len(b)
     if off >= 1 << 32:
         sys.exit("pack part over 4 GiB")
-    with open(path + ".tmp", "wb") as f:
-        f.write(MAGIC + struct.pack("<II", len(keys), PACK_SCRATCH_SET | gfx_scratch(blobs)))
-        f.write(b"".join(index))
-        f.write(b"".join(data))
-    os.replace(path + ".tmp", path)
+    chunks = [MAGIC + struct.pack("<II", len(keys), PACK_SCRATCH_SET | gfx_scratch(blobs)),
+              b"".join(index)] + data
+    if not same_file(path, chunks, off):
+        with open(path + ".tmp", "wb") as f:
+            for c in chunks:
+                f.write(c)
+        os.replace(path + ".tmp", path)
     return off
+
+
+def same_file(path, chunks, size):
+    """True if the file at path holds exactly the chunks (size bytes in all).
+    Such a file is left as it is: its date stays, so a copy record that
+    compares sizes and dates (tools/engine/o2n_engine.py) does not see a
+    change."""
+    try:
+        if os.path.getsize(path) != size:
+            return False
+        with open(path, "rb") as f:
+            for c in chunks:
+                if f.read(len(c)) != c:
+                    return False
+        return True
+    except OSError:
+        return False
 
 
 def pack_entries(path):
@@ -329,24 +363,93 @@ def sbuf_table(out, pack, metas):
           "file" % (out, len(rows), right, unmatched))
 
 
-def base_entries(path):
-    """{key: raw entry} of a pack and its later parts."""
-    out = {}
+def read_pack(path):
+    """({key: raw entry}, [header scratch word of each part]) of a pack and
+    its later parts; ValueError when it is missing or not a pack."""
+    out, words = {}, []
     for n in range(MAX_PARTS):
         p = path if n == 0 else part_name(path, n)
         if not os.path.exists(p):
             if n == 0:
-                sys.exit("%s: no such pack" % p)
+                raise ValueError("%s: no such pack" % p)
             break
         with open(p, "rb") as f:
-            magic, count = f.read(8), struct.unpack("<I", f.read(8)[:4])[0]
-            if magic != MAGIC:
-                sys.exit("%s: not a shader pack" % p)
+            head = f.read(16)
+            if len(head) != 16 or head[:8] != MAGIC:
+                raise ValueError("%s: not a shader pack" % p)
+            count, word = struct.unpack_from("<II", head, 8)
+            words.append(word)
             index = [struct.unpack_from("<QII", f.read(16)) for _ in range(count)]
             for key, off, size in index:
                 f.seek(off)
-                out.setdefault("%016x" % key, f.read(size))
-    return out
+                b = f.read(size)
+                if len(b) != size:
+                    raise ValueError("%s: cut short" % p)
+                out.setdefault("%016x" % key, b)
+    return out, words
+
+
+def base_entries(path):
+    """{key: raw entry} of a pack and its later parts."""
+    try:
+        return read_pack(path)[0]
+    except ValueError as e:
+        sys.exit(str(e))
+
+
+def fix_plan(out, keys, blobs):
+    """The indexes of the entries a fix pack beside the pack at out needs to
+    hold (see --fix-pack), or why the parts are written whole instead. The
+    pack is compared entry by entry as it is read: a large pack is not held
+    in memory a second time."""
+    at = {k: i for i, k in enumerate(keys)}
+    same, words = set(), []
+    try:
+        for n in range(MAX_PARTS):
+            p = out if n == 0 else part_name(out, n)
+            if not os.path.exists(p):
+                break
+            with open(p, "rb") as f:
+                head = f.read(16)
+                if len(head) != 16 or head[:8] != MAGIC:
+                    return "%s is not a shader pack" % p
+                count, word = struct.unpack_from("<II", head, 8)
+                if not word & PACK_SCRATCH_SET:
+                    return "the pack there was written before its scratch was recorded"
+                words.append(word)
+                index = [struct.unpack_from("<QII", f.read(16)) for _ in range(count)]
+                for key, off, size in index:
+                    k = "%016x" % key
+                    i = at.get(k)
+                    if i is None:
+                        return "a shader in the pack is no longer built (%s)" % k
+                    if len(blobs[i]) == size:
+                        f.seek(off)
+                        if f.read(size) == blobs[i]:
+                            same.add(i)
+    except (OSError, struct.error) as e:
+        return "the pack there cannot be read (%s)" % e
+    if not words:
+        return "no pack there"
+    diff = [i for i in range(len(keys)) if i not in same]
+    size = sum(24 + len(blobs[i]) for i in diff)
+    total = sum(24 + len(b) for b in blobs)
+    if size * FIX_SHARE > total:
+        return "%d of %d shaders changed, %.1f of %.1f MiB: more than a quarter of the pack" % (
+            len(diff), len(keys), size / 2**20, total / 2**20)
+    before = max(w & ~PACK_SCRATCH_SET for w in words)
+    fix = gfx_scratch([blobs[i] for i in diff])
+    if queue_scratch(max(before, fix)) != queue_scratch(gfx_scratch(blobs)):
+        return "the first queue's scratch would differ from a whole pack's"
+    return diff
+
+
+def remove_fix(out, why):
+    """Removes the fix pack beside the pack at out (see --fix-pack)."""
+    fix = os.path.join(os.path.dirname(os.path.abspath(out)), FIX_NAME)
+    if os.path.exists(fix):
+        os.remove(fix)
+        print("%s removed: %s" % (fix, why))
 
 
 def entry_dksh(blob):
@@ -375,15 +478,22 @@ def main():
         return
     part_bytes = 3584 << 20
     base = None
-    while args[:1] in (["--part-mib"], ["--base"]) and len(args) > 1:
+    fix_mode = False
+    while args[:1] in (["--part-mib"], ["--base"], ["--fix-pack"]):
+        if args[0] == "--fix-pack":
+            fix_mode, args = True, args[1:]
+            continue
+        if len(args) < 2:
+            break
         if args[0] == "--part-mib":
             part_bytes = int(args[1]) << 20
         else:
             base = args[1]
         args = args[2:]
-    if len(args) < 2 or part_bytes <= 0:
+    if len(args) < 2 or part_bytes <= 0 or (base and fix_mode):
         sys.exit(__doc__)
     out, pairs = args[0], args[1:]
+    main_pack = os.path.basename(out) != FIX_NAME
     chosen = {}
     for p in pairs:
         dk, meta = split_pair(p)
@@ -429,6 +539,24 @@ def main():
                 big.append(k)
             else:
                 refused.append(k)
+    if fix_mode and main_pack and os.path.exists(out):
+        plan = fix_plan(out, keys, blobs)
+        if isinstance(plan, list) and 16 + sum(24 + len(blobs[i]) for i in plan) > part_bytes:
+            plan = "the changes do not fit in one file"
+        if isinstance(plan, list):
+            if not plan:
+                print("%s: all %d shaders as they are in the pack" % (out, len(keys)))
+                remove_fix(out, "no shader differs from the pack's")
+                return
+            fix = os.path.join(os.path.dirname(os.path.abspath(out)), FIX_NAME)
+            fsize = write_part(fix, [keys[i] for i in plan], [blobs[i] for i in plan])
+            print("%s: %d of %d shaders differ from %s (%.1f MiB); its parts are left as they "
+                  "are" % (fix, len(plan), len(keys), out, fsize / 2**20))
+            if refused:
+                print("%d shader(s) need more scratch than the runtime allows: refused at load "
+                      "(%s)" % (len(refused), " ".join(refused)))
+            return
+        print("%s: the whole pack is written: %s" % (out, plan))
     # Consecutive keys per part; each part stays under part_bytes.
     parts, cur, size = [], [], 16
     for i, b in enumerate(blobs):
@@ -451,6 +579,8 @@ def main():
     for n in range(len(parts), MAX_PARTS):
         if os.path.exists(part_name(out, n)):
             os.remove(part_name(out, n))
+    if main_pack:
+        remove_fix(out, "the pack holds its shaders")
     by = {}
     for k in keys:
         by[stages[k]] = by.get(stages[k], 0) + 1

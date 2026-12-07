@@ -30,10 +30,13 @@ struct Settings
     std::string output; // titles and shader packs (O2N_OUTPUT); empty: the defaults
     // Shader pack builds (Settings): processes at once and memory for
     // compiles in GiB (empty: the builder's defaults), and "on" for the
-    // better of two versions of each shader (empty or "off": one version).
+    // better of two versions of each shader (empty or "off": one version),
+    // and "on" for rebuilds that write only the changed shaders to a fix
+    // pack beside the pack (empty: the whole pack is written again).
     std::string threads;
     std::string memory;
     std::string bestOfTwo;
+    std::string fixPack;
     // Downloaded checkouts whose code was confirmed: "<path>|<commit>".
     std::vector<std::string> trusted;
 };

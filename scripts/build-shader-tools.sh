@@ -79,6 +79,9 @@ if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
     git -C "$UAM_SRC" checkout --quiet --force "$UAM_COMMIT"
     git -C "$UAM_SRC" clean --quiet -fdx -e build
     git -C "$UAM_SRC" apply "$PATCH"
+    # uam --o2n-id prints this source identity (not tracked: git clean
+    # removes it with every build, and git diff of the patch leaves it out).
+    printf '#define O2N_UAM_ID "%s"\n' "$UAM_STAMP" > "$UAM_SRC/source/o2n_id.h"
     if [ ! -f "$UAM_SRC/build/build.ninja" ]; then
         # meson writes its errors to stdout: shown only when it fails.
         if ! out="$(meson setup --buildtype=release "$UAM_SRC/build" "$UAM_SRC" 2>&1)"; then
@@ -86,10 +89,22 @@ if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
             fail "meson could not set up uam's build"
         fi
     fi
-    # The same binary from the same source at any time: shader packs remember
-    # uam by its hash and compile everything again for another one (a new
-    # app version's toolkit, for one). GCC's __DATE__ and __TIME__ take this.
+    # The same binary from the same source at any time on this computer: a
+    # shader pack build takes a uam of the same binary as the same, without
+    # looking at changes.json. GCC's __DATE__ and __TIME__ take this. (Other
+    # computers and compilers make other binaries of the same source.)
     SOURCE_DATE_EPOCH="$(git -C "$UAM_SRC" show -s --format=%ct HEAD)" ninja -C "$UAM_SRC/build"
+    # The binary being replaced, by the hash shader pack builds keep it under
+    # (o2n_shbuild.py file_hash) and the source it was built from: compile
+    # records written before uam printed its source (--o2n-id) name only the
+    # binary, and through this list a later uam still knows which of them its
+    # changes leave as they are (tools/shaders/uam/changes.json).
+    if [ -f "$UAM_BIN" ] && [ -s "$UAM_BIN.stamp" ]; then
+        line="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1])
+from o2n_shbuild import file_hash
+print(file_hash([sys.argv[2]]))' "$ROOT/tools/shaders" "$UAM_BIN") $(cat "$UAM_BIN.stamp")"
+        grep -qxF "$line" "$UAM_BIN.history" 2>/dev/null || echo "$line" >> "$UAM_BIN.history"
+    fi
     # Renamed into place: a running compile keeps the old file.
     cp "$UAM_SRC/build/uam" "$UAM_BIN.tmp"
     mv -f "$UAM_BIN.tmp" "$UAM_BIN"

@@ -106,6 +106,14 @@ EOF
 "$CO/external/bin/o2n-uam" -s comp -o "$T/t.dksh" "$T/t.comp" >/dev/null ||
     fail "the compiler does not compile a compute shader"
 [ -s "$T/t.dksh" ] || fail "the compiler wrote nothing"
+# Shader pack builds keep the shaders a new uam does not change by its source
+# id (tools/shaders/uam/changes.json): the bundled uam must print the newest.
+want="$("$PY" -I -c 'import json, sys
+print(json.load(open(sys.argv[1]))["changes"][-1]["id"])' "$CO/tools/shaders/uam/changes.json")" ||
+    fail "the installed checkout has no tools/shaders/uam/changes.json"
+got="$("$CO/external/bin/o2n-uam" --o2n-id)" || true
+[ "$got" = "$want" ] ||
+    fail "the compiler prints source id '$got', changes.json's newest is $want"
 for f in "$CO"/external/bin/* "$CO"/external/xlate/o2n_xlate "$CO"/external/xlate/*.so; do
     if ldd "$f" 2>/dev/null | grep -q "not found"; then
         ldd "$f" >&2

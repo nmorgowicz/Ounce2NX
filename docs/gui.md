@@ -53,7 +53,9 @@ To run a build from source instead: `make gui`, then
      game, install the title, let it run for a minute (without a shader pack
      the screen stays black), then **Fetch the modules**.
   4. **Shader pack**: extracts, translates and compiles the game's shaders.
-     **Stop** and **Continue** pick up where it stopped.
+     **Stop** and **Continue** pick up where it stopped. After an app update
+     whose shader compiler changes some of the pack's shaders, the step
+     opens again: the new build compiles only those.
   5. **Copy to the console**: what was copied, and what changed since.
      **Copy what changed** sends only that.
 
@@ -69,7 +71,11 @@ To run a build from source instead: `make gui`, then
   every CPU thread but two). **Memory**: GiB the compiles may use (default:
   the free memory minus 2 GiB). **Best of two**: also builds each shader a
   second way and keeps the better one; much slower, for a very small gain,
-  off by default.
+  off by default. **Rebuilds**: what a new build of a pack writes. **Full
+  pack** (default) writes the whole pack again: less space on the SD card,
+  a longer copy. **Fix pack** writes only the changed shaders to
+  `shaders.fix.pack` next to the pack, and only that file is copied: more
+  space on the card, a shorter copy.
 
 After copying, install `sdmc:/switch/ounce2nx/install/<Name>.nsp` with an
 NSP installer. A title with a new icon or name may keep the old one on the

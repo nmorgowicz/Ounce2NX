@@ -435,6 +435,8 @@ void loadSettings()
             g_settings.memory = v;
         } else if (k == "best_of_two") {
             g_settings.bestOfTwo = v;
+        } else if (k == "fix_pack") {
+            g_settings.fixPack = v;
         } else if (k == "trusted" && !v.empty()) {
             g_settings.trusted.push_back(v);
         }
@@ -470,6 +472,7 @@ bool saveSettings(std::string* error)
         f << "threads = " << g_settings.threads << "\n";
         f << "memory = " << g_settings.memory << "\n";
         f << "best_of_two = " << g_settings.bestOfTwo << "\n";
+        f << "fix_pack = " << g_settings.fixPack << "\n";
         for (const auto& t : g_settings.trusted) {
             f << "trusted = " << t << "\n";
         }
@@ -675,6 +678,9 @@ int run(const std::vector<std::string>& args, Call call)
     }
     if (g_settings.bestOfTwo == "on") {
         envs.emplace_back("O2N_SHADER_BEST_OF_TWO", "1");
+    }
+    if (g_settings.fixPack == "on") {
+        envs.emplace_back("O2N_SHADER_FIX_PACK", "1");
     }
     for (const auto& kv : {std::make_pair("O2N_FTP_HOST", &g_settings.host),
                            std::make_pair("O2N_FTP_PORT", &g_settings.port),
