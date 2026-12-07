@@ -172,13 +172,30 @@ std::string problem(const std::vector<unsigned char>& data)
                 return std::string("not a baseline JPEG (frame type 0x") + hex +
                        (progressive ? ", progressive" : "") + ")";
             }
-            if (i + 9 > data.size()) {
+            if (i + 10 > data.size()) {
                 return "a broken JPEG (frame header cut off)";
             }
-            unsigned h = (unsigned)data[i + 5] << 8 | data[i + 6];
-            unsigned w = (unsigned)data[i + 7] << 8 | data[i + 8];
+            unsigned bits  = data[i + 4];
+            unsigned h     = (unsigned)data[i + 5] << 8 | data[i + 6];
+            unsigned w     = (unsigned)data[i + 7] << 8 | data[i + 8];
+            unsigned comps = data[i + 9];
             if (w != (unsigned)kSide || h != (unsigned)kSide) {
                 return std::to_string(w) + "x" + std::to_string(h) + ", not 256x256";
+            }
+            if (bits != 8) {
+                return "a " + std::to_string(bits) + "-bit JPEG, not 8-bit";
+            }
+            if (comps != 3) {
+                return comps == 1 ? "grayscale, not colour (YCbCr)"
+                                  : std::to_string(comps) + " colour components, not colour (YCbCr)";
+            }
+            if (i + 19 > data.size()) {
+                return "a broken JPEG (frame header cut off)";
+            }
+            unsigned y = data[i + 11];
+            if (data[i + 14] != 0x11 || data[i + 17] != 0x11 ||
+                (y != 0x11 && y != 0x21 && y != 0x12 && y != 0x22)) {
+                return "a JPEG with unusual colour sampling";
             }
             return "";
         }
@@ -219,6 +236,30 @@ int orientation(const std::vector<unsigned char>& d)
         i += 2 + n;
     }
     return 1;
+}
+
+bool hasMetadata(const std::vector<unsigned char>& d)
+{
+    size_t i = 2;
+    while (i + 4 <= d.size()) {
+        unsigned m = d[i + 1];
+        if (d[i] != 0xFF || m == 0xD9 || m == 0xDA) {
+            return false;
+        }
+        if (m == 0xFF) {
+            i += 1;
+            continue;
+        }
+        if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {
+            i += 2;
+            continue;
+        }
+        if ((m >= 0xE1 && m <= 0xEF) || m == 0xFE) {
+            return true;
+        }
+        i += 2 + ((size_t)d[i + 2] << 8 | d[i + 3]);
+    }
+    return false;
 }
 
 std::vector<unsigned char> convert(const std::vector<unsigned char>& in, std::string& why)
@@ -363,7 +404,11 @@ std::string fileFor(const std::string& path, const std::string& dir, const std::
         why = "cannot read " + path;
         return "";
     }
-    if (problem(data).empty() && orientation(data) == 1) {
+    // Kept as it is only when it is already built like Nintendo's own icons,
+    // metadata included: EXIF (which also carries the orientation), XMP or
+    // an ICC profile can make the console show a placeholder (hacBrewPack's
+    // README), so such a file is converted, which writes plain JFIF.
+    if (problem(data).empty() && !hasMetadata(data)) {
         return path;
     }
     std::string reason;

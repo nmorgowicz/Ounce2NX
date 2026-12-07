@@ -86,10 +86,11 @@ def dump_icon(exefs):
 
 
 def icon_problem(data):
-    """None if data is a JPEG the home screen is known to show: baseline,
-    256x256 and at most 128 KiB, as Nintendo's own titles carry and as
-    switchbrew documents the control icon (unverified on this console: a
-    progressive or larger JPEG may or may not show). Else what is wrong."""
+    """None if data is a JPEG built the way Nintendo's own icons are, which
+    the home screen is known to show: baseline, 8 bits, three components
+    (YCbCr) with only the luma subsampled, 256x256 and at most 128 KiB.
+    Metadata segments are not judged here: strip_icon removes them. Else
+    what is wrong."""
     if len(data) > ICON_MAX:
         return "%d bytes, more than the %d an icon may have" % (len(data), ICON_MAX)
     if data[:2] != b"\xff\xd8":
@@ -112,14 +113,49 @@ def icon_problem(data):
             if m != 0xC0:
                 return "not a baseline JPEG (frame type 0x%02x%s)" % (
                     m, ", progressive" if m in (0xC2, 0xC6, 0xCA, 0xCE) else "")
-            if i + 9 > len(data):
+            if i + 10 > len(data):
                 return "a broken JPEG (frame header cut off)"
+            bits = data[i + 4]
             h, w = struct.unpack(">HH", data[i + 5:i + 9])
+            comps = data[i + 9]
             if (w, h) != (256, 256):
                 return "%dx%d, not 256x256" % (w, h)
+            if bits != 8:
+                return "a %d-bit JPEG, not 8-bit" % bits
+            if comps != 3:
+                return "%s, not colour (YCbCr)" % (
+                    "grayscale" if comps == 1 else "%d colour components" % comps)
+            if i + 10 + 3 * comps > len(data):
+                return "a broken JPEG (frame header cut off)"
+            samp = [data[i + 11 + 3 * k] for k in range(comps)]
+            if samp[1:] != [0x11, 0x11] or samp[0] not in (0x11, 0x21, 0x12, 0x22):
+                return "a JPEG with unusual colour sampling"
             return None
         i += 2 + n
     return "a JPEG without a frame header"
+
+
+def strip_icon(data):
+    """data without its metadata segments (EXIF, XMP, ICC profiles and
+    comments: APP1 to APP15 except Adobe's APP14, which says how the colours
+    are stored, and COM). Losslessly: the image itself is untouched.
+    hacBrewPack's README warns that EXIF data in an icon shows a placeholder
+    instead; Nintendo's own icons carry only the JFIF APP0 segment. data
+    must have passed icon_problem."""
+    out, i = bytearray(data[:2]), 2
+    while i + 4 <= len(data):
+        m = data[i + 1]
+        if m == 0xFF:
+            i += 1
+            continue
+        if m == 0xDA:
+            out += data[i:]  # the scan and everything after it
+            return bytes(out)
+        n = struct.unpack(">H", data[i + 2:i + 4])[0]
+        if not ((0xE1 <= m <= 0xEF and m != 0xEE) or m == 0xFE):
+            out += data[i:i + 2 + n]
+        i += 2 + n
+    return bytes(data)  # no scan found: icon_problem would have refused it
 
 
 def read_profile(path):
@@ -380,11 +416,16 @@ def cmd_pack(args):
         if not os.path.isfile(icon):
             die("icon %s not found" % icon)
         with open(icon, "rb") as f:
-            why = icon_problem(f.read())
+            data = f.read()
+        why = icon_problem(data)
         if why:
             die("icon %s is %s; convert it, for example: magick <in> -resize 256x256^ -gravity "
                 "center -extent 256x256 -strip -interlace none -quality 92 <out>.jpg" % (icon, why))
-        shutil.copyfile(icon, os.path.join(work, "control", "icon_AmericanEnglish.dat"))
+        clean = strip_icon(data)
+        if len(clean) != len(data):
+            print("pack-game: icon metadata removed (%d bytes)" % (len(data) - len(clean)))
+        with open(os.path.join(work, "control", "icon_AmericanEnglish.dat"), "wb") as f:
+            f.write(clean)
 
     print("pack-game: packing %s (title %016x)" % (prof["name"], tid))
     run([hac, "-k", keys, "--titleid", "%016x" % tid,
