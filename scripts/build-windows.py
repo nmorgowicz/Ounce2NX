@@ -373,6 +373,9 @@ def build_uam(force=False):
     run(["git", "-C", src, "checkout", "--quiet", "--force", UAM_COMMIT])
     run(["git", "-C", src, "clean", "--quiet", "-fdx", "-e", "build"])
     run(["git", "-C", src, "apply", patch])
+    # uam --o2n-id prints this source identity (not tracked: git clean removes it).
+    with open(os.path.join(src, "source", "o2n_id.h"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(f'#define O2N_UAM_ID "{stamp}"\n')
 
     e = base_env()
     e["PATH"] = os.pathsep.join([w64, wfb, vscripts, r"C:\Windows\System32", r"C:\Windows"])
@@ -399,12 +402,33 @@ def build_uam(force=False):
     if not os.path.isfile(built):
         die("uam.exe was not produced by ninja")
     os.makedirs(os.path.dirname(out_bin), exist_ok=True)
+    # Record the outgoing binary's shbuild file_hash + stamp in .history so
+    # earlier work dirs built on this machine keep unaffected shaders.
+    if os.path.isfile(out_bin) and os.path.isfile(out_bin + ".stamp"):
+        old_stamp = open(out_bin + ".stamp", encoding="utf-8").read().strip()
+        if old_stamp:
+            h = hashlib.sha256()
+            h.update(os.path.basename(out_bin).encode() + b"\0")
+            with open(out_bin, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    h.update(block)
+            line = f"{h.hexdigest()[:16]} {old_stamp}"
+            hist = out_bin + ".history"
+            existing = set()
+            if os.path.isfile(hist):
+                existing = {ln.strip() for ln in open(hist, encoding="utf-8")}
+            if line not in existing:
+                with open(hist, "a", encoding="utf-8", newline="\n") as f:
+                    f.write(line + "\n")
     shutil.copy2(built, out_bin + ".tmp")
     os.replace(out_bin + ".tmp", out_bin)
-    with open(out_bin + ".stamp", "w", encoding="utf-8") as f:
+    with open(out_bin + ".stamp", "w", encoding="utf-8", newline="\n") as f:
         f.write(stamp + "\n")
+    got_id = run([out_bin, "--o2n-id"], capture=True).stdout.strip()
+    if got_id != stamp:
+        die(f"built {out_bin} printed --o2n-id '{got_id}', expected '{stamp}'")
     check_pe(out_bin)
-    print(f"build-windows: built {out_bin}", flush=True)
+    print(f"build-windows: built {out_bin} (id {got_id})", flush=True)
 
 
 def build_hacbrewpack(force=False):

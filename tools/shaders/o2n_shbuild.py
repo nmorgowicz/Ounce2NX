@@ -207,7 +207,8 @@ def uam_source_id(uam):
     scripts/build-shader-tools.sh built it from); "" for a uam built before
     it printed one."""
     try:
-        r = subprocess.run([uam, "--o2n-id"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([uam, "--o2n-id"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=60, **popen_kwargs())
     except (OSError, subprocess.SubprocessError):
         return ""
     v = r.stdout.strip()
@@ -259,7 +260,7 @@ class UamChanges:
         self.new_id = new_id
         self.order, self.rules, self.binaries = {}, [], {}
         try:
-            with open(path or UAM_CHANGES) as f:
+            with open(path or UAM_CHANGES, encoding="utf-8") as f:
                 doc = json.load(f)
             for n, c in enumerate(doc["changes"]):
                 self.order[c["id"]] = n
@@ -269,7 +270,7 @@ class UamChanges:
             self.order, self.rules = {}, []  # nothing is kept
         # The binaries this computer built (scripts/build-shader-tools.sh).
         try:
-            with open(uam + ".history") as f:
+            with open(uam + ".history", encoding="utf-8") as f:
                 for line in f:
                     w = line.split()
                     if len(w) == 2:

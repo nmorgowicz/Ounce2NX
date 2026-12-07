@@ -141,6 +141,52 @@ class TestWindowsCompat(unittest.TestCase):
             sh_src = f.read()
         self.assertNotIn('[sys.executable, "-I", SHPACK]', sh_src)
 
+    def test_engine_uam_changed_resolves_windows_exe(self):
+        import importlib.util
+        import types
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("o2n_engine", os.path.join(ROOT, "tools", "engine", "o2n_engine.py"))
+        eng = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(eng)
+        with tempfile.TemporaryDirectory() as td:
+            uam_exe = os.path.join(td, "external", "bin", "o2n-uam.exe")
+            os.makedirs(os.path.dirname(uam_exe), exist_ok=True)
+            with open(uam_exe, "wb") as f:
+                f.write(b"MZ")
+            seen = []
+            fake_sb = types.SimpleNamespace(
+                uam_reaches=lambda uam, old, old_id: (seen.append((uam, old, old_id)), True)[1]
+            )
+            with mock.patch.object(eng, "REPO", td), \
+                    mock.patch.object(eng, "shbuild_mod", return_value=fake_sb):
+                self.assertTrue(eng.uam_changed("pokopia", {"uam": "0123456789abcdef"}))
+            self.assertEqual(seen, [(uam_exe, "0123456789abcdef", None)])
+
+    def test_uam_stamp_matches_changes_json_newest_id(self):
+        import importlib.util
+        import json
+        spec = importlib.util.spec_from_file_location("build_windows", os.path.join(ROOT, "scripts", "build-windows.py"))
+        bw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bw)
+        patch = os.path.join(ROOT, "tools", "shaders", "uam", "o2n-uam.patch")
+        got = bw.stamp_of(bw.UAM_COMMIT, [patch])
+        with open(os.path.join(ROOT, "tools", "shaders", "uam", "changes.json"), encoding="utf-8") as f:
+            want = json.load(f)["changes"][-1]["id"]
+        self.assertEqual(got, want)
+
+    def test_shbuild_uam_source_id_uses_popen_kwargs(self):
+        import types
+        captured = {}
+        def fake_run(cmd, **kw):
+            captured["cmd"] = cmd
+            captured["kw"] = kw
+            return types.SimpleNamespace(returncode=0, stdout="6f5c8745a605bd60\n")
+        with mock.patch.object(o2n_shbuild.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(o2n_shbuild.uam_source_id("o2n-uam.exe"), "6f5c8745a605bd60")
+        self.assertEqual(captured["kw"].get("encoding"), "utf-8")
+        if os.name == "nt":
+            self.assertEqual(captured["kw"].get("creationflags"), o2n_shbuild.subprocess.CREATE_NO_WINDOW)
+
 
 if __name__ == "__main__":
     unittest.main()

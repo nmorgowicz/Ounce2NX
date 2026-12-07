@@ -2278,6 +2278,8 @@ def uam_changed(folder, built):
     the uam was recorded goes by the work dir's tools.json, which names the
     uam of its last build."""
     uam = os.path.join(REPO, "external", "bin", "o2n-uam")
+    if not os.path.isfile(uam) and os.path.isfile(uam + ".exe"):
+        uam += ".exe"
     old, old_id = built.get("uam"), built.get("uam_id")
     if not old:
         old, old_id = read_tools_stamp(os.path.join(job_dir(folder), "build"))
@@ -2293,7 +2295,7 @@ def read_tools_stamp(build_dir):
     """(uam hash, uam source id) of the work dir's last build, by its
     tools.json (o2n_shbuild.py); (None, None) without one."""
     try:
-        with open(os.path.join(build_dir, "tools.json")) as f:
+        with open(os.path.join(build_dir, "tools.json"), encoding="utf-8") as f:
             tools = json.load(f)
         return tools.get("uam") or None, tools.get("uam_id") or None
     except (OSError, ValueError, AttributeError):

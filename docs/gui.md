@@ -31,7 +31,7 @@ gvfs-mtp (USB copies), and zenity or kdialog for file dialogs (without one,
 paths are typed).
 
 On Windows it runs in WSL2 with Ubuntu. See the
-[README](../README.md#windows-wsl2) for the packages and memory settings.
+[README](../README.md#windows-native-and-wsl2) for the packages and memory settings.
 
 To run a build from source instead: `make gui`, then
 `build/gui/ounce2nx-gui` ([building.md](building.md)).

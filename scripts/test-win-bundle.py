@@ -171,7 +171,18 @@ def main():
         )
         if r.returncode != 0 or not os.path.isfile(comp_out) or os.path.getsize(comp_out) == 0:
             fail("o2n-uam.exe failed: " + r.stdout + r.stderr)
-        print("  uam:       compute shader compiled (%d bytes)" % os.path.getsize(comp_out))
+        changes_path = os.path.join(co, "tools", "shaders", "uam", "changes.json")
+        if not os.path.isfile(changes_path):
+            fail("bundled checkout is missing tools/shaders/uam/changes.json")
+        want_id = json.load(open(changes_path, encoding="utf-8"))["changes"][-1]["id"]
+        r_id = subprocess.run(
+            [os.path.join(co, "external", "bin", "o2n-uam.exe"), "--o2n-id"],
+            env=iso_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        got_id = r_id.stdout.strip() if r_id.returncode == 0 else ""
+        if got_id != want_id:
+            fail(f"o2n-uam.exe --o2n-id printed '{got_id}', changes.json newest is '{want_id}'")
+        print("  uam:       compute shader compiled (%d bytes, id %s)" % (os.path.getsize(comp_out), got_id))
 
         r = subprocess.run([os.path.join(co, "external", "bin", "o2n-mtp.exe"), "storages"],
                            env=iso_env, capture_output=True, text=True)
