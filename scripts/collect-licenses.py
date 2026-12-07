@@ -230,8 +230,8 @@ XLATE_OWN = {"o2n_xlate", "o2n_xlate.exe", "o2n_xlate.dll", "o2n_xlate.deps.json
              "Spv.Generator.dll", "Gommon.dll", "Humanizer.dll", "Humanizer.resources.dll",
              "MsgPack.dll", "dotnet-LICENSE.txt", "dotnet-ThirdPartyNotices.txt"}
 XLATE_DOTNET = re.compile(r"^(lib)?(System\.|Microsoft\.|mscorlib\.|netstandard\.|WindowsBase\.|"
-                          r"coreclr\.|clrjit\.|clrgc|clretwrc\.|hostfxr\.|hostpolicy\.|mscordaccore|mscordbi\.|"
-                          r"createdump|api-ms-win-|ucrtbase\.|vcruntime|msvcp)", re.IGNORECASE)
+                          r"coreclr\.|clrjit\.|clrgc|clretwrc\.|hostfxr\.|hostpolicy\.|mscordaccore|mscordbi\.|mscorrc\.|"
+                          r"createdump|msquic\.|api-ms-win-|ucrtbase\.|vcruntime|msvcp)", re.IGNORECASE)
 
 
 # Texts in third_party/licenses cut from lines of a file the build has
