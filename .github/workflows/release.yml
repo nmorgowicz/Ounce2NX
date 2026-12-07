@@ -202,15 +202,20 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+      # Every system's toolkit zip straight into parts/. Without
+      # merge-multiple, v8 puts a single match there too, but several in
+      # subfolders (v4 always used subfolders), so the path would depend on
+      # how many systems there are.
       - uses: actions/download-artifact@v8
         with:
           pattern: toolkit-*
           path: parts
+          merge-multiple: true
       - uses: actions/download-artifact@v8
         with:
           name: bundle-windows-x86_64
           path: bundle
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: appimage-linux-x86_64
           path: appimage
@@ -219,7 +224,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir dist
-          for d in parts/*/; do cp "$d"*.zip dist/; done
+          cp parts/*.zip dist/
           cp bundle/*.zip dist/
           cp appimage/*.AppImage dist/
           # The sums of exactly these files (each system's job wrote its own).
