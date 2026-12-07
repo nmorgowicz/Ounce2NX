@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Linux x86-64.
+- Linux x86-64, or Windows x86-64 (see [Building on Windows](#building-on-windows)).
 - [devkitPro](https://devkitpro.org/) at `/opt/devkitpro` with devkitA64,
   libnx, deko3d, uam and switch-tools.
 - `make`, `git`, `patch`, `curl`, `sha256sum`, `python3` (with `venv`), a C
@@ -74,6 +74,25 @@ Release builds need a git checkout (a clone, not a downloaded archive):
 the toolkit and the AppImage are made for the commit checked out. Without
 a GitHub `origin` remote, set `O2N_APPIMAGE_REPO=<owner>/<repo>` first: the
 AppImage records it as the repository its source comes from.
+
+## Building on Windows
+
+With Visual Studio 2022 (C++ x64 workload), Python 3.10+, Git, and devkitPro
+(`devkitA64`, `libnx`, `deko3d`, `uam`, `switch-tools`) installed:
+
+```powershell
+python scripts/build-windows.py --all
+python scripts/test-win-bundle.py dist/Ounce2NX-windows-x86_64.zip
+```
+
+`scripts/build-windows.py` keeps all downloads, portable build-only tools
+(`w64devkit`, `winflexbison`, portable `.NET 10 SDK` if needed, and a local
+`mako`/`meson` venv), caches, and temporary files strictly inside the checkout
+(`.tools/` and `.tmp/`). It outputs the runnable portable folder
+`dist/Ounce2NX-windows-x86_64/`, `dist/Ounce2NX-windows-x86_64.zip`,
+`dist/ounce2nx-toolkit-windows-x86_64.zip`, and `dist/SHA256SUMS`. Pass
+`--skip-switch-runtime` if `build/o2n-game.nso` and `build/Ounce2NX.nro` are
+already built.
 
 ## Troubleshooting
 

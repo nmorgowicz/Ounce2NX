@@ -20,14 +20,18 @@ Other games are untested.
 - Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
   file
 - Your console's keys (`prod.keys`)
-- A PC with Linux, or Windows with WSL2
+- A PC with Windows (x86-64) or Linux (x86-64)
 - A way to copy files to the SD card: an FTP app on the Switch, USB, or a
   card reader
 - ffmpeg, if you want to re-encode a game's movies
 
 ## Getting started
 
-1. Download `Ounce2NX-x86_64.AppImage` from [Releases](../../releases) and
+1. **Windows**: Download `Ounce2NX-windows-x86_64.zip` from [Releases](../../releases),
+   unzip it to any folder with enough free space, and double-click `Ounce2NX.exe`.
+   (Portable mode keeps settings, shader work files, and outputs in `data/` next to `Ounce2NX.exe`.)
+
+   **Linux**: Download `Ounce2NX-x86_64.AppImage` from [Releases](../../releases) and
    start it:
 
    ```bash
@@ -49,9 +53,22 @@ menu.
 To copy the files yourself, see
 [docs/usage.md](docs/usage.md#copying-by-hand).
 
-## Windows (WSL2)
+## Windows (native and WSL2)
 
-Run the AppImage in WSL2 with Ubuntu.
+The recommended way on Windows 10/11 (x86-64) is the native portable zip
+(`Ounce2NX-windows-x86_64.zip`): unzip it and run `Ounce2NX.exe`. It bundles
+Python, the .NET runtime, all shader and NSP tools, and native USB (MTP)
+copying via Windows Portable Devices—no WSL2, Python, or .NET install needed.
+Keep `portable.txt` next to `Ounce2NX.exe` to store all settings, outputs, and
+shader work files in `data/` inside the unzipped folder.
+
+To build natively on Windows from source:
+
+```powershell
+python scripts/build-windows.py --all
+```
+
+If you prefer the Linux AppImage under WSL2 with Ubuntu:
 
 - The window needs the OpenGL drivers:
   `sudo apt install libgl1-mesa-dri`
