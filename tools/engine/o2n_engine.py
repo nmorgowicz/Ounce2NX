@@ -271,6 +271,22 @@ def runtime_version():
     return m.group(1) if m else None
 
 
+def popen_kwargs():
+    """On Windows, keep helper subprocesses from flashing console windows."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+def card_tmpdir():
+    """Temp folder for card transfers: under O2N_WORK when set so big USB splits stay off C:."""
+    if os.environ.get("O2N_WORK"):
+        d = os.path.join(work_root(), ".tmp")
+        os.makedirs(d, exist_ok=True)
+        return d
+    return tempfile.gettempdir()
+
+
 def platform_name():
     if sys.platform.startswith("linux"):
         return "linux"
@@ -546,7 +562,7 @@ def doctor_checks():
     if dotnet:
         try:
             r = subprocess.run([dotnet, "--list-runtimes"], capture_output=True, text=True,
-                               timeout=20)
+                               timeout=20, **popen_kwargs())
             vers = re.findall(r"Microsoft\.NETCore\.App (\d+)\.", r.stdout)
             dver = max(vers, key=int) if vers else ""
         except (OSError, subprocess.SubprocessError):
@@ -566,7 +582,7 @@ def doctor_checks():
         # What the extractor imports (o2n_shextract.py): lz4, and zstd.
         try:
             r = subprocess.run([py, "-I", "-c", SHADER_PYTHON_PROBE], capture_output=True,
-                               text=True, timeout=60)
+                               text=True, timeout=60, **popen_kwargs())
             if r.returncode != 0:
                 py_ok = False
                 last = (r.stderr.strip().splitlines() or ["no output"])[-1]
@@ -1362,7 +1378,7 @@ def ffmpeg_check():
         return None, "not found" if not ffmpeg else "ffprobe not found"
     try:
         r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True,
-                           timeout=20)
+                           timeout=20, **popen_kwargs())
     except (OSError, subprocess.SubprocessError) as e:
         return None, "%s does not run (%s)" % (ffmpeg, e)
     if "libvpx-vp9" not in r.stdout:
@@ -1422,7 +1438,7 @@ def cmd_movies(args):
     total, done, first, found = 0, 0, None, None
     emit("progress", task="movies", done=0, total=0, unit="movies", text="Looking for movies")
     p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace")
+                         stderr=subprocess.STDOUT, text=True, errors="replace", **popen_kwargs())
     for line in p.stdout:
         line = redact(line.rstrip())
         if not line:
@@ -1517,7 +1533,7 @@ def nup_python(need_zstd=True):
     if py != sys.executable and os.path.isfile(py):
         try:
             if subprocess.run([py, "-I", "-c", ZSTD_PROBE], capture_output=True,
-                              stdin=subprocess.DEVNULL, timeout=60).returncode == 0:
+                              stdin=subprocess.DEVNULL, timeout=60, **popen_kwargs()).returncode == 0:
                 return py
         except (OSError, subprocess.SubprocessError):
             pass
@@ -1534,7 +1550,7 @@ def nup_tool(argv, progress=None, need_zstd=True):
     tool = os.environ.get("O2N_NUP") or os.path.join(OWN_REPO, "tools", "host", "o2n_nup.py")
     p = subprocess.Popen([py, "-I", "-u", tool] + argv + ["--json"], cwd=REPO,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace")
+                         stderr=subprocess.STDOUT, text=True, errors="replace", **popen_kwargs())
     result, error = None, None
     for line in p.stdout:
         line = line.rstrip()
@@ -1742,7 +1758,7 @@ def cmd_setup_python(args):
             emit("log", level="info", text="%s: %s" % (name, " ".join(
                 os.path.basename(a) if os.path.isabs(a) else a for a in argv)))
             r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                               errors="replace", cwd=REPO)
+                               errors="replace", cwd=REPO, **popen_kwargs())
             out = (r.stdout + r.stderr).splitlines()
             for line in out:
                 if line.strip():
@@ -1986,7 +2002,14 @@ def write_job(folder, version=None, **fields):
     tmp = path + ".%d.tmp" % os.getpid()
     with open(tmp, "w") as f:
         json.dump(job, f, indent=1)
-    os.replace(tmp, path)
+    for attempt in range(10):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.02)
     return job
 
 
@@ -2490,7 +2513,8 @@ def run_tool(folder, step, argv):
     emit("log", level="info", text=redact("%s: %s" % (step, " ".join(
         os.path.basename(a) if os.path.isabs(a) and a.endswith(".py") else a for a in argv))))
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace", cwd=REPO)
+                         stderr=subprocess.STDOUT, text=True, errors="replace", cwd=REPO,
+                         **popen_kwargs())
     last = ""
     for line in p.stdout:
         line = line.rstrip()
@@ -2773,7 +2797,7 @@ def open_card(via):
     oc.Progress = CardProgress
     via = via or os.environ.get("O2N_VIA")
     try:
-        return sd, oc.open_card(via)
+        return sd, oc.open_card(via, card_tmpdir())
     except oc.CardError as e:
         # What helps depends on the way: FTP, USB or a card folder.
         way = (via or "ftp").strip()
