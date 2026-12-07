@@ -107,7 +107,8 @@ check_patterns() { # <message> <pattern file> <files...>
     shift 2
     [ -s "$pf" ] && [ $# -gt 0 ] || return 0
     local rc=0
-    grep -qE -f "$pf" /dev/null || rc=$?
+    # An empty file, not /dev/null: Windows greps cannot open the latter.
+    grep -qE -f "$pf" "$TMP/empty" || rc=$?
     if [ "$rc" -eq 2 ]; then
         fail "a ${pf##*/} pattern in private/denylist.txt does not compile as a regex; nothing was checked against that list"
         return 0
@@ -121,6 +122,7 @@ check_patterns() { # <message> <pattern file> <files...>
     done < <(cd "$ROOT" && printf '%s\0' "$@" | xargs -0 grep -IlZE -f "$pf" -- || true)
 }
 printf '%s\n' "${patterns[@]}" > "$TMP/path"
+: > "$TMP/empty"
 : > "$TMP/title"
 for p in ${title_patterns[@]+"${title_patterns[@]}"}; do
     printf '%s\n' "$p" >> "$TMP/title"

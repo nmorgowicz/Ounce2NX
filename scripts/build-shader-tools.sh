@@ -47,6 +47,52 @@ need() {
     command -v "$1" >/dev/null 2>&1 || fail "$1 is required ($2)"
 }
 
+# --- the host ----------------------------------------------------------------
+# Linux builds with the system's meson, bison and flex. Windows (a git-bash
+# shell) brings its own: meson and mako from a Python (the checkout's .venv
+# when it is there), bison and flex from a fetched WinFlexBison, and a
+# MinGW gcc (uam's Windows build expects one: its meson.build turns on
+# MinGW's printf and bitfield compatibility). uam becomes o2n-uam.exe.
+case "$(uname -s)" in
+    *MINGW*|*MSYS*|CYGWIN*) NT=1 ;;
+    *) NT=0 ;;
+esac
+PY3="$(command -v python3 || command -v python || true)"
+if [ "$NT" = 1 ]; then
+    UAM_BIN="$UAM_BIN.exe"
+    WFB_DIR="$ROOT/external/winflexbison"
+    WFB_ZIP="$ROOT/external/win_flex_bison-2.5.25.zip"
+    WFB_URL=https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip
+    WFB_SHA256=8d324b62be33604b2c45ad1dd34ab93d722534448f55a16ca7292de32b6ac135
+    if [ ! -x "$WFB_DIR/bison.exe" ] || [ ! -x "$WFB_DIR/flex.exe" ]; then
+        need curl "to fetch WinFlexBison"
+        mkdir -p "$WFB_DIR"
+        curl -sSfL -o "$WFB_ZIP.tmp" "$WFB_URL"
+        [ "$(sha256sum "$WFB_ZIP.tmp" | cut -d' ' -f1)" = "$WFB_SHA256" ] ||
+            fail "the WinFlexBison archive does not have the pinned SHA-256"
+        mv -f "$WFB_ZIP.tmp" "$WFB_ZIP"
+        rm -rf "${WFB_DIR:?}"/*
+        unzip -q "$WFB_ZIP" -d "$WFB_DIR"
+        cp "$WFB_DIR/win_bison.exe" "$WFB_DIR/bison.exe"
+        cp "$WFB_DIR/win_flex.exe" "$WFB_DIR/flex.exe"
+    fi
+    # A python3 for meson (it looks up that name): the checkout's .venv when
+    # it exists, its Scripts folder also carrying meson.
+    for p in "$ROOT/.venv/Scripts/python.exe" "$ROOT/external/shader-venv/Scripts/python.exe"; do
+        if [ -x "$p" ]; then
+            PY3="$p"
+            PY3BIN="$(dirname "$p")"
+            [ -x "$PY3BIN/python3.exe" ] || cp "$p" "$PY3BIN/python3.exe"
+            PATH="$PY3BIN:$PATH"
+            break
+        fi
+    done
+    [ -n "$PY3" ] || fail "no Python: create a venv at .venv (python -m venv .venv)"
+    export PATH="$WFB_DIR:$PATH"
+    # uam's meson.build takes MinGW's flags on Windows: pick gcc over cl.
+    CC=gcc CXX=g++ export CC CXX
+fi
+
 mkdir -p "$ROOT/external/bin"
 
 # A hash of the files a part is built from.
@@ -67,10 +113,10 @@ if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
     need git "to fetch uam"
     need meson "to build uam"
     need ninja "to build uam"
-    need c++ "to build uam"
+    if [ "$NT" = 1 ]; then need g++ "to build uam"; else need c++ "to build uam"; fi
     need bison "to build uam"
     need flex "to build uam"
-    python3 -c 'import mako' 2>/dev/null || fail "Python's mako module is required to build uam"
+    "$PY3" -c 'import mako' 2>/dev/null || fail "Python's mako module is required to build uam"
     if [ ! -d "$UAM_SRC/.git" ]; then
         echo "shader-tools: cloning uam into external/uam-src"
         git clone --quiet "$UAM_URL" "$UAM_SRC"
@@ -100,13 +146,13 @@ if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
     # binary, and through this list a later uam still knows which of them its
     # changes leave as they are (tools/shaders/uam/changes.json).
     if [ -f "$UAM_BIN" ] && [ -s "$UAM_BIN.stamp" ]; then
-        line="$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1])
+        line="$("$PY3" -I -c 'import sys; sys.path.insert(0, sys.argv[1])
 from o2n_shbuild import file_hash
 print(file_hash([sys.argv[2]]))' "$ROOT/tools/shaders" "$UAM_BIN") $(cat "$UAM_BIN.stamp")"
         grep -qxF "$line" "$UAM_BIN.history" 2>/dev/null || echo "$line" >> "$UAM_BIN.history"
     fi
     # Renamed into place: a running compile keeps the old file.
-    cp "$UAM_SRC/build/uam" "$UAM_BIN.tmp"
+    cp "$UAM_SRC/build/uam.exe" "$UAM_BIN.tmp" 2>/dev/null || cp "$UAM_SRC/build/uam" "$UAM_BIN.tmp"
     mv -f "$UAM_BIN.tmp" "$UAM_BIN"
     echo "$UAM_STAMP" > "$UAM_BIN.stamp"
     echo "shader-tools: built $UAM_BIN"
@@ -120,11 +166,19 @@ if stale "$XLATE_OUT/o2n_xlate.dll" "$XLATE_OUT/.o2n-stamp" "$XLATE_STAMP"; then
     need dotnet "the .NET 10 SDK, to build the translator"
     sc=()
     if [ "$XLATE_SC" = 1 ]; then
-        case "$(uname -m)" in
-            x86_64) rid=linux-x64 ;;
-            aarch64) rid=linux-arm64 ;;
-            *) fail "no .NET runtime for $(uname -m)" ;;
-        esac
+        if [ "$NT" = 1 ]; then
+            case "$(uname -m)" in
+                x86_64) rid=win-x64 ;;
+                aarch64|arm64) rid=win-arm64 ;;
+                *) fail "no .NET runtime for $(uname -m)" ;;
+            esac
+        else
+            case "$(uname -m)" in
+                x86_64) rid=linux-x64 ;;
+                aarch64) rid=linux-arm64 ;;
+                *) fail "no .NET runtime for $(uname -m)" ;;
+            esac
+        fi
         # No ICU on the user's system needed: the translator formats no text
         # by culture.
         sc=(-r "$rid" --self-contained true -p:InvariantGlobalization=true)
@@ -160,10 +214,15 @@ else
 fi
 
 # --- extractor's Python ------------------------------------------------------
-if [ "$FORCE" = 1 ] || [ ! -x "$VENV/bin/python3" ]; then
-    python3 -m venv "$VENV"
+if [ "$NT" = 1 ]; then
+    VPY="$VENV/Scripts/python.exe"
+else
+    VPY="$VENV/bin/python3"
+fi
+if [ "$FORCE" = 1 ] || [ ! -x "$VPY" ]; then
+    "$PY3" -m venv "$VENV"
     # lz4, and backports.zstd before Python 3.14, at pinned versions.
-    "$VENV/bin/python3" -m pip install --quiet -r "$ROOT/tools/shaders/requirements.txt" ||
+    "$VPY" -m pip install --quiet -r "$ROOT/tools/shaders/requirements.txt" ||
         echo "shader-tools: warning: tools/shaders/requirements.txt was not installed; the extractor falls back to a slow pure-Python LZ4 and skips zstd-compressed files (and lists them)" >&2
     echo "shader-tools: Python for the extractor in $VENV"
 else

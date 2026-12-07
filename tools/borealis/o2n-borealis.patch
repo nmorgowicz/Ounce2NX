@@ -1,0 +1,108 @@
+diff --git a/library/CMakeLists.txt b/library/CMakeLists.txt
+index c0c46c47..51bdfdce 100644
+--- a/library/CMakeLists.txt
++++ b/library/CMakeLists.txt
+@@ -313,8 +313,15 @@ message(STATUS "borealis driver ${BOREALIS_DRIVER}")
+ 
+ # borealis Library
+ add_library(borealis STATIC ${BOREALIS_SRC})
++if (MSVC)
++    # borealis's headers use designated initializers, which MSVC only takes
++    # as C++20 (GCC and Clang take them in C++17 as an extension).
++    set(BOREALIS_CXX_STANDARD 20)
++else ()
++    set(BOREALIS_CXX_STANDARD 17)
++endif ()
+ set_target_properties(borealis PROPERTIES
+-        CXX_STANDARD 17
++        CXX_STANDARD ${BOREALIS_CXX_STANDARD}
+         UNITY_BUILD ${BRLS_UNITY_BUILD}
+ )
+ set_source_files_properties(${BOREALIS_PATH}/lib/platforms/desktop/desktop_darwin.mm PROPERTIES
+diff --git a/library/include/borealis/core/thread.hpp b/library/include/borealis/core/thread.hpp
+index c300576d..14164939 100644
+--- a/library/include/borealis/core/thread.hpp
++++ b/library/include/borealis/core/thread.hpp
+@@ -16,7 +16,9 @@
+ 
+ #pragma once
+ 
++#ifndef _WIN32
+ #include <unistd.h>
++#endif
+ 
+ #include <chrono>
+ #include <functional>
+diff --git a/library/lib/core/font.cpp b/library/lib/core/font.cpp
+index 7fd27ed8..adb891e1 100644
+--- a/library/lib/core/font.cpp
++++ b/library/lib/core/font.cpp
+@@ -14,7 +14,14 @@
+     limitations under the License.
+ */
+ 
++#ifdef _WIN32
++#include <io.h>
++#ifndef F_OK
++#define F_OK 0
++#endif
++#else
+ #include <unistd.h>
++#endif
+ 
+ #include <borealis/core/application.hpp>
+ #include <borealis/core/assets.hpp>
+diff --git a/library/lib/platforms/desktop/desktop_font.cpp b/library/lib/platforms/desktop/desktop_font.cpp
+index b6f2d729..4853e166 100644
+--- a/library/lib/platforms/desktop/desktop_font.cpp
++++ b/library/lib/platforms/desktop/desktop_font.cpp
+@@ -15,7 +15,14 @@
+     limitations under the License.
+ */
+ 
++#ifdef _WIN32
++#include <io.h>
++#ifndef F_OK
++#define F_OK 0
++#endif
++#else
+ #include <unistd.h>
++#endif
+ 
+ #include <borealis/core/application.hpp>
+ #include <borealis/core/assets.hpp>
+diff --git a/library/lib/platforms/desktop/desktop_platform.cpp b/library/lib/platforms/desktop/desktop_platform.cpp
+index 15c7125c..69bdb181 100644
+--- a/library/lib/platforms/desktop/desktop_platform.cpp
++++ b/library/lib/platforms/desktop/desktop_platform.cpp
+@@ -15,7 +15,12 @@
+     limitations under the License.
+ */
+ 
++#ifdef _WIN32
++#include <string.h>
++#define strcasecmp _stricmp
++#else
+ #include <strings.h>
++#endif
+ 
+ #include <borealis/core/i18n.hpp>
+ #include <borealis/core/logger.hpp>
+diff --git a/library/lib/platforms/sdl/sdl_platform.cpp b/library/lib/platforms/sdl/sdl_platform.cpp
+index b858d0e0..3c076bb3 100644
+--- a/library/lib/platforms/sdl/sdl_platform.cpp
++++ b/library/lib/platforms/sdl/sdl_platform.cpp
+@@ -14,8 +14,13 @@
+     limitations under the License.
+ */
+ 
++#ifdef _WIN32
++#include <direct.h> /* _chdir */
++#define chdir _chdir
++#else
+ #include <strings.h>
+ #include <unistd.h> /* chdir */
++#endif
+ 
+ #include <borealis/core/application.hpp>
+ #include <borealis/core/i18n.hpp>

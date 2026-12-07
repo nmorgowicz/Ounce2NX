@@ -51,7 +51,9 @@ from the home screen as its own title.
 
 ### Does it run on Windows?
 
-In WSL2 with Ubuntu: see the [README](../README.md#windows-wsl2).
+Yes, natively: build the desktop app from source with
+`scripts\bootstrap.cmd` (see the
+[README](../README.md#windows)). The AppImage is Linux only.
 
 ### How do I report a problem?
 

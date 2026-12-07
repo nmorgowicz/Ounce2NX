@@ -259,7 +259,9 @@ def check_extracts():
                 lines = f.read().splitlines(keepends=True)
             with open(os.path.join(ROOT, *LIC.split("/"), name), "rb") as f:
                 text = f.read()
-            if b"".join(lines[first - 1:last]) != text:
+            # A Windows clone of a checked-out source may have CRLF lines;
+            # compare their content, not their endings.
+            if b"".join(line.replace(b"\r\n", b"\n") for line in lines[first - 1:last]) != text:
                 die("third_party/licenses/%s is no longer lines %d-%d of %s: copy them again"
                     % (name, first, last, src))
             seen = True

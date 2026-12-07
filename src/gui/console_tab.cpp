@@ -158,7 +158,7 @@ class ConsoleTab : public brls::Box
         // window.
         auto cols = new Columns(1100);
         p.column->addView(cols);
-        brls::Box* col = cols->main;
+        brls::Box* col = cols->mainCol;
 
         auto t1 = sectionTitle("Connection");
         t1->setMarginTop(0);

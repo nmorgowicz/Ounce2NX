@@ -1852,10 +1852,10 @@ Columns::Columns(float bp, float sw, float sg)
     , stackGap(sg)
 {
     setAlignItems(brls::AlignItems::STRETCH);
-    main = vbox();
-    main->setMinWidth(0);
-    main->setShrink(1);
-    addView(main);
+    mainCol = vbox();
+    mainCol->setMinWidth(0);
+    mainCol->setShrink(1);
+    addView(mainCol);
     side = vbox();
     side->setMinWidth(0);
     side->setShrink(0);
@@ -1869,7 +1869,7 @@ void Columns::arrange(bool w)
     if (w) {
         setAxis(brls::Axis::ROW);
         setAlignItems(brls::AlignItems::FLEX_START);
-        main->setGrow(1);
+        mainCol->setGrow(1);
         side->setMarginTop(0);
         side->setMarginLeft(gap::xl);
         if (sideWidth > 0) {
@@ -1877,15 +1877,15 @@ void Columns::arrange(bool w)
             side->setWidth(sideWidth);
         } else {
             // Two equal halves.
-            main->setWidth(0);
+            mainCol->setWidth(0);
             side->setWidth(0);
             side->setGrow(1);
         }
     } else {
         setAxis(brls::Axis::COLUMN);
         setAlignItems(brls::AlignItems::STRETCH);
-        main->setGrow(0);
-        main->setWidth(brls::View::AUTO);
+        mainCol->setGrow(0);
+        mainCol->setWidth(brls::View::AUTO);
         side->setGrow(0);
         side->setWidth(brls::View::AUTO);
         side->setMarginLeft(0);

@@ -1,7 +1,7 @@
 # The desktop app
 
 The desktop app takes a game from your dump to a title on the console and
-copies everything to the SD card. It runs on Linux, and on Windows in WSL2.
+copies everything to the SD card. It runs on Linux and Windows.
 
 ## AppImage
 
@@ -16,11 +16,14 @@ and later) and FUSE. Without FUSE, start it with
 gvfs-mtp (USB copies), and zenity or kdialog for file dialogs (without one,
 paths are typed).
 
-On Windows it runs in WSL2 with Ubuntu. See the
-[README](../README.md#windows-wsl2) for the packages and memory settings.
+On Windows it is a native app: build it with `scripts\bootstrap.cmd`
+([README](../README.md#windows)); the page's features are the same. Wi-Fi
+and card-folder copies work; USB copying is Linux only.
 
-To run a build from source instead: `make gui`, then
-`build/gui/ounce2nx-gui` ([building.md](building.md)).
+To run a build from source instead: `make gui` on Linux or
+`scripts\build-gui.cmd` on Windows, then
+`build/gui/ounce2nx-gui` or `build\gui-win\ounce2nx-gui.exe`
+([building.md](building.md)).
 
 ## The pages
 
@@ -74,7 +77,9 @@ The app's settings are kept in `~/.config/ounce2nx/desktop.ini`.
 A release carries the AppImage and the prebuilt tools it contains: the
 runtime, the settings app, hacBrewPack, npdmtool, nacptool, uam and the
 shader translator with its own .NET runtime. The release workflow
-(`.github/workflows/release.yml`) builds them on Ubuntu 22.04 and tests the
-AppImage there and on Debian, Fedora and Arch Linux. It runs for a pushed
-`v*` tag (a draft release) and by hand. See
+(`.github/workflows/release.yml`) builds them on Ubuntu 22.04 — and, with
+`scripts/build-windows.py`, the same set as Windows executables — and tests
+the AppImage there and on Debian, Fedora and Arch Linux. It runs for a
+pushed `v*` tag (a draft release) and by hand. The desktop app installs
+its system's toolkit on first start. See
 [building.md](building.md#release-builds).

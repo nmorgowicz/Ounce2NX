@@ -14,4 +14,12 @@ if [ "$(git -C "$DIR" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
     git -C "$DIR" fetch --quiet origin "$COMMIT" 2>/dev/null || git -C "$DIR" fetch --quiet origin
     git -C "$DIR" checkout --quiet --force "$COMMIT"
 fi
-echo "  borealis:  $(git -C "$DIR" rev-parse --short HEAD) (external/borealis)"
+# Ounce2NX's MSVC fixes (tools/borealis/o2n-borealis.patch): upstream builds
+# Windows with MinGW only; without them cl has no unistd.h/strings.h and its
+# C++17 rejects borealis's designated initializers. A checkout that resets
+# (above) loses the patch, so it goes back on after every checkout.
+PATCH="$ROOT/tools/borealis/o2n-borealis.patch"
+if ! git -C "$DIR" apply --reverse --check "$PATCH" >/dev/null 2>&1; then
+    git -C "$DIR" apply --whitespace=nowarn "$PATCH"
+fi
+echo "  borealis:  $(git -C "$DIR" rev-parse --short HEAD) +o2n (external/borealis)"

@@ -30,7 +30,11 @@ void o2n_ui_running_app(O2nUiApp *out)
 uint32_t o2n_ui_end_app(uint64_t pid)
 {
     (void)pid;
+#ifdef _WIN32
+    _putenv("O2N_UI_APP_TID="); /* an empty value removes it */
+#else
     unsetenv("O2N_UI_APP_TID");
+#endif
     return 0;
 }
 

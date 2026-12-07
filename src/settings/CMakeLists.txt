@@ -72,7 +72,11 @@ add_library(o2n_common STATIC
     ${O2N_ROOT}/src/common/npdm.c)
 target_include_directories(o2n_common PUBLIC ${O2N_ROOT}/include)
 target_compile_definitions(o2n_common PRIVATE _GNU_SOURCE _FILE_OFFSET_BITS=64)
-target_compile_options(o2n_common PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+if(MSVC)
+    target_compile_options(o2n_common PRIVATE /O2 /W3 /utf-8)
+else()
+    target_compile_options(o2n_common PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+endif()
 
 # --- resources: romfs on the console, build/resources on the desktop -------
 if(PLATFORM_SWITCH)
@@ -127,8 +131,12 @@ endif()
 add_executable(o2n-settings ${O2N_UI_SOURCES})
 add_dependencies(o2n-settings o2n_settings_resources)
 target_compile_definitions(o2n-settings PRIVATE O2N_UI_VERSION="${O2N_VERSION}")
-target_compile_options(o2n-settings PRIVATE -ffunction-sections -fdata-sections -Wall
-    -Wno-unused-parameter)
+if(MSVC)
+    target_compile_options(o2n-settings PRIVATE /W3 /utf-8)
+else()
+    target_compile_options(o2n-settings PRIVATE -ffunction-sections -fdata-sections -Wall
+        -Wno-unused-parameter)
+endif()
 target_link_libraries(o2n-settings PRIVATE borealis o2n_common)
 if(PLATFORM_DESKTOP)
     target_compile_definitions(o2n-settings PRIVATE O2N_UI_DESKTOP=1)

@@ -487,7 +487,15 @@ std::vector<std::string> pythonCommand()
         return {g_settings.python};
     }
 #ifdef _WIN32
-    return {"py", "-3"};
+    // The py launcher when it works; a stale registration (a Python since
+    // uninstalled) makes it fail to start every process, so it falls back
+    // to the PATH's python.
+    static int pyok = -1;
+    if (pyok == -1) {
+        pyok = std::system("py -3 -c pass >nul 2>nul") == 0 ? 1 : 0;
+    }
+    return pyok == 1 ? std::vector<std::string>{"py", "-3"}
+                     : std::vector<std::string>{"python"};
 #else
     return {"python3"};
 #endif

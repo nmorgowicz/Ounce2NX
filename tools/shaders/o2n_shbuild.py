@@ -358,7 +358,10 @@ class Opts:
         self.maxregs = {}
         self.j = default_jobs()
         self.timeout, self.mem = 3600, None
-        self.uam = os.path.join(ROOT, "external", "bin", "o2n-uam")
+        uam = os.path.join(ROOT, "external", "bin", "o2n-uam")
+        if os.name == "nt" and not os.path.exists(uam) and os.path.exists(uam + ".exe"):
+            uam += ".exe"
+        self.uam = uam
         self.xlate = os.path.join(ROOT, "external", "xlate", "o2n_xlate.dll")
         pos = []
         it = iter(argv)
@@ -943,11 +946,25 @@ def compile_memory(size):
 def free_memory():
     """MemAvailable in bytes, or 0 when unknown."""
     try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
+        if os.name == "nt":
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                            ("total", ctypes.c_ulonglong), ("avail", ctypes.c_ulonglong),
+                            ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
+                            ("tv", ctypes.c_ulonglong), ("av", ctypes.c_ulonglong),
+                            ("ae", ctypes.c_ulonglong)]
+            m = MS()
+            m.len = ctypes.sizeof(MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return m.avail
+        else:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+    except (OSError, ValueError, AttributeError):
         pass
     return 0
 
@@ -1456,7 +1473,8 @@ def main():
     # Everything written to the disk now: a machine that stops soon after
     # (WSL shutting down when its last program ends) would otherwise lose
     # the newest files and leave them empty.
-    os.sync()
+    if os.name != "nt":  # os.sync is Unix-only; WSL is the reason it exists
+        os.sync()
     return 0 if tot["ok"] == sum(tot.values()) else 1
 
 

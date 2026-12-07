@@ -1,6 +1,13 @@
 #include "games.hpp"
 
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#define o2n_mkdir(path) _mkdir(path)
+#else
+#include <unistd.h>
+#define o2n_mkdir(path) mkdir((path), 0777)
+#endif
 
 #include <cstdio>
 
@@ -44,9 +51,9 @@ std::string logDir()
 
 void loadGames()
 {
-    mkdir(root().c_str(), 0777);
+    o2n_mkdir(root().c_str());
     std::string games = root() + "/games";
-    mkdir(games.c_str(), 0777);
+    o2n_mkdir(games.c_str());
     static char names[32][O2N_NAME_MAX];
     int n = o2n_dump_list(games.c_str(), names, 32);
     g_games.clear();

@@ -106,7 +106,7 @@ def local_exefs(path):
     """The exefs path local.ini names, or ""."""
     folder = profile_folder(path)
     try:
-        with open(os.path.join(folder, LOCAL_NAME)) as f:
+        with open(os.path.join(folder, LOCAL_NAME), encoding="utf-8") as f:
             for line in f:
                 k, _, v = line.partition("=")
                 if k.strip() == "exefs":
@@ -222,7 +222,7 @@ def lines(path, version=None):
             if not os.path.exists(fpath):
                 continue  # a version may have no keys of its own
         try:
-            with open(fpath) as f:
+            with open(fpath, encoding="utf-8") as f:
                 text = f.read().splitlines()
         except OSError as e:
             raise ProfileError("cannot read profile %s (%s)" % (fpath, e))
@@ -267,7 +267,7 @@ def lines(path, version=None):
 
 def local_from_template(exefs):
     """local.ini's text: the template with its exefs line filled in."""
-    with open(TEMPLATE) as f:
+    with open(TEMPLATE, encoding="utf-8") as f:
         lines = f.read().splitlines(keepends=True)
     hits = [i for i, l in enumerate(lines) if l.startswith("# exefs = ")]
     if len(hits) != 1:

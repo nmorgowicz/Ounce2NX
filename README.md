@@ -20,7 +20,7 @@ Other games are untested.
 - Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
   file
 - Your console's keys (`prod.keys`)
-- A PC with Linux, or Windows with WSL2
+- A PC with Linux or Windows
 - A way to copy files to the SD card: an FTP app on the Switch, USB, or a
   card reader
 - ffmpeg, if you want to re-encode a game's movies
@@ -49,19 +49,43 @@ menu.
 To copy the files yourself, see
 [docs/usage.md](docs/usage.md#copying-by-hand).
 
-## Windows (WSL2)
+## Windows
 
-Run the AppImage in WSL2 with Ubuntu.
+The desktop app runs natively. Build it from source:
 
-- The window needs the OpenGL drivers:
-  `sudo apt install libgl1-mesa-dri`
-- Movie re-encoding needs ffmpeg: `sudo apt install ffmpeg`
-- WSL2 gets half of your PC's memory. If a shader pack build runs out of
-  memory, give WSL2 more in WSL Settings and restart it with
-  `wsl --shutdown`.
-- Keep your dump in the Linux file system, for example in your home folder.
-  Reading from `/mnt/c` is slow.
-- USB copying is tested on Linux, not in WSL2.
+- What the PATH needs: [Python 3.10 or newer](https://www.python.org/),
+  [git](https://git-scm.com), [CMake](https://cmake.org) and
+  [Ninja](https://ninja-build.org), a MinGW gcc (the
+  [Strawberry Perl](https://strawberryperl.com) C toolchain has one), and
+  the [.NET 10 SDK](https://dot.net) for the shader translator.
+- Visual Studio 2022 Build Tools with the C++ workload.
+
+```
+git clone https://github.com/nmorgowicz/Ounce2NX
+cd Ounce2NX
+scripts\bootstrap.cmd
+```
+
+That fetches the dependencies and builds the app
+(`build\gui-win\ounce2nx-gui.exe`), the shader tools and hacBrewPack, all
+into `external\`. Then start the app and follow
+[Getting started](#getting-started) above; it writes its settings to
+`%APPDATA%\Ounce2NX\desktop.ini`.
+
+One step at a time: `scripts\build-gui.cmd`,
+`scripts\build-shader-tools.cmd`, `scripts\build-hacbrewpack.cmd`.
+
+- The runtime and the settings app (built with devkitPro on Linux) come
+  with a release's prebuilt tools; the app offers to install them. To build
+  them yourself: [devkitPro for Windows](https://devkitpro.org/wiki/Getting_Started)
+  and the `make` targets in [docs/building.md](docs/building.md#build-targets)
+  (those run in a bash shell, for example git-bash).
+- Movie re-encoding needs ffmpeg on the PATH
+  (`winget install ffmpeg`).
+- USB copying is Linux only. Wi-Fi (an FTP app on the Switch) and a card
+  folder work everywhere.
+- A shader pack build wants memory and disk: as much RAM as you can spare
+  and about 30 GB free on the work drive (Setup chooses it).
 
 ## Building from source
 

@@ -1,6 +1,40 @@
 # Building
 
-## Prerequisites
+## Windows
+
+The desktop app, the shader tools and hacBrewPack build natively, without
+a bash shell:
+
+- On the PATH: Python 3.10 or newer, git, cmake, ninja, a MinGW gcc and a
+  make (`mingw32-make`, or Strawberry Perl's `gmake`), and the .NET 10 SDK.
+- Visual Studio 2022 (Build Tools) with the C++ workload.
+
+Each `scripts\*.cmd` runs `scripts/build-windows.py`:
+
+| Command | Result |
+|---|---|
+| `scripts\bootstrap.cmd` | everything below, and `.env` from `.env.example` |
+| `scripts\build-gui.cmd` | `build/gui-win/ounce2nx-gui.exe` and its `resources\` |
+| `scripts\build-shader-tools.cmd` | `external/bin/o2n-uam.exe`, `external/xlate/` (with its own .NET runtime), `external/shader-venv/` |
+| `scripts\build-hacbrewpack.cmd` | `external/bin/hacbrewpack.exe` |
+
+`python scripts/build-windows.py <command>` runs the same steps one at a
+time (`deps`, `gui`, `uam`, `xlate`, `venv`, `hacbrewpack`); `--force`
+rebuilds what is up to date. The pinned downloads (borealis with
+[tools/borealis/o2n-borealis.patch](../tools/borealis/o2n-borealis.patch),
+WinFlexBison, Mbed TLS, the fonts) are fetched into `external\` and checked
+against their hashes. The GUI builds with the Visual Studio 2022 generator;
+borealis carries a small MSVC patch (upstream builds Windows with MinGW
+only), applied by the fetch.
+
+The Switch-side builds (the runtime, the settings app, the cave checks)
+still need devkitPro: install [devkitPro for
+Windows](https://devkitpro.org/wiki/Getting_Started) with devkitA64,
+libnx, deko3d, uam and switch-tools, and run the `make` targets in a bash
+shell such as git-bash (`make`, `make game PROFILE=…`, `make check-cave`).
+A release's prebuilt tools carry the runtime and the settings app already.
+
+## Prerequisites (Linux)
 
 - Linux x86-64.
 - [devkitPro](https://devkitpro.org/) at `/opt/devkitpro` with devkitA64,
@@ -12,7 +46,7 @@
 - For the desktop app: a C++17 compiler and SDL2 with its development files.
 - For `make game`: your own console's keyset.
 
-## First setup
+## First setup (Linux)
 
 ```bash
 ./scripts/bootstrap.sh

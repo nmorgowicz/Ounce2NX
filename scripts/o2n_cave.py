@@ -40,9 +40,13 @@ R_AARCH64_CALL26 = 283
 
 
 def assembler():
-    base = os.environ.get("DEVKITPRO", "/opt/devkitpro")
-    path = os.path.join(base, "devkitA64", "bin", "aarch64-none-elf-as")
-    return path if os.access(path, os.X_OK) else None
+    default = "C:\\devkitPro" if os.name == "nt" else "/opt/devkitpro"
+    base = os.environ.get("DEVKITPRO", default)
+    for name in ("aarch64-none-elf-as", "aarch64-none-elf-as.exe"):
+        path = os.path.join(base, "devkitA64", "bin", name)
+        if os.access(path, os.X_OK):
+            return path
+    return None
 
 
 class Fail(Exception):

@@ -45,7 +45,11 @@ include(${BOREALIS_LIBRARY}/cmake/commonOption.cmake)
 include(${BOREALIS_LIBRARY}/cmake/toolchain.cmake)
 
 project(o2n_gui C CXX)
-set(CMAKE_CXX_STANDARD 17)
+if(MSVC)
+    set(CMAKE_CXX_STANDARD 20) # borealis's headers need designated initializers
+else()
+    set(CMAKE_CXX_STANDARD 17)
+endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 file(STRINGS "${O2N_ROOT}/include/o2n/version.h" O2N_VERSION_LINE REGEX "O2N_VERSION")
@@ -55,6 +59,18 @@ set(O2N_VERSION "${CMAKE_MATCH_1}")
 # Resources are read from ./resources/; the app changes to its own folder.
 set(BRLS_RESOURCES_DIR ".")
 add_subdirectory("${BOREALIS_LIBRARY}" borealis EXCLUDE_FROM_ALL)
+if(MSVC)
+    # borealis's headers use designated initializers (C++20 under MSVC; the
+    # target's standard is set in the o2n patch), and its pthread code has
+    # no MSVC build: std::thread instead, the same choice borealis's own
+    # USE_STD_THREAD option makes (its option() runs before project(), where
+    # the compiler is still unknown).
+    target_compile_definitions(borealis PRIVATE BOREALIS_USE_STD_THREAD)
+    # With the o2n patch the CRT's POSIX-name access() stays: no deprecation
+    # error for the POSIX names.
+    target_compile_definitions(borealis PRIVATE _CRT_NONSTDC_NO_WARNINGS)
+    target_compile_options(borealis PRIVATE /utf-8)
+endif()
 # Our notification manager in place of borealis's GPL-3.0 one.
 include("${O2N_ROOT}/src/borealis_notify/notification_manager.cmake")
 
@@ -112,6 +128,14 @@ add_executable(ounce2nx-gui
     ${O2N_SETTINGS_SRC}/kit.cpp
     ${O2N_SETTINGS_SRC}/script.cpp)
 add_dependencies(ounce2nx-gui o2n_gui_resources)
+# The exe next to resources/ and engine/: every configuration, since the
+# Visual Studio generator adds a per-config folder otherwise.
+set_target_properties(ounce2nx-gui PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_BINARY_DIR}")
 target_include_directories(ounce2nx-gui PRIVATE ${O2N_SETTINGS_SRC} ${PFD_DIR}
     ${O2N_ROOT}/third_party/stb)
 target_compile_definitions(ounce2nx-gui PRIVATE O2N_UI_DESKTOP=1 O2N_UI_VERSION="${O2N_VERSION}")

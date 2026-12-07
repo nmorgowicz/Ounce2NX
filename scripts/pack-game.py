@@ -245,10 +245,10 @@ def cmd_new(args):
         tid = 0x0100000000000000 | (secrets.randbits(35) << 13)
         if tid >= APP_MIN and tid != gid:
             break
-    m = re.search(r"/updates/(\d+)/exefs/?$", exefs)
+    m = re.search(r"[/\\]updates[/\\](\d+)[/\\]exefs[/\\]?$", exefs)
     version = int(m.group(1)) if m else 0
     os.makedirs(os.path.join(pdir, o2n_profile.PATCH_DIR), exist_ok=True)
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write("# Ounce2NX game profile (docs/profile.md). Patches go in patches/*.ini,\n"
                 "# the paths on this machine in local.ini (git-ignored).\n")
         f.write("name = %s\nfolder = %s\n" % (name, folder))
@@ -262,7 +262,7 @@ def cmd_new(args):
             text = o2n_profile.local_from_template(exefs)
         except (OSError, o2n_profile.ProfileError) as e:
             die("cannot write %s from the template (%s)" % (local, e))
-        with open(local, "w") as f:
+        with open(local, "w", encoding="utf-8") as f:
             f.write(text)
     print("pack-game: wrote %s and %s (title_id %016x)" % (path, local, tid))
 

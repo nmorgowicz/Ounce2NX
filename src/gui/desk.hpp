@@ -413,7 +413,7 @@ class Columns : public brls::Box
 {
   public:
     Columns(float breakpoint, float sideWidth = 0, float stackGap = 24);
-    brls::Box* main;
+    brls::Box* mainCol;
     brls::Box* side;
     void draw(NVGcontext* vg, float x, float y, float width, float height, brls::Style style,
               brls::FrameContext* ctx) override;

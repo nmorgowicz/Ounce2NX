@@ -669,7 +669,7 @@ class SetupTab : public brls::Box
             if (title == "Build Ounce2NX itself" && protocolMinor() >= 3) {
                 p->addView(buildBox());
             }
-            (placed++ < (shown + 1) / 2 ? cols->main : cols->side)->addView(p);
+            (placed++ < (shown + 1) / 2 ? cols->mainCol : cols->side)->addView(p);
         }
         fillBuild();
     }

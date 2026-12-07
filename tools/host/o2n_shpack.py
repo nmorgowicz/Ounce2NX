@@ -485,7 +485,8 @@ def main():
     main_pack = os.path.basename(out) != FIX_NAME
     chosen = {}
     for p in pairs:
-        dk, meta = p.split(":", 1)
+        # The last colon: on Windows the folders are absolute (C:\...).
+        dk, meta = p.rsplit(":", 1)
         for name in sorted(os.listdir(dk)):
             if not name.endswith(".dksh"):
                 continue
