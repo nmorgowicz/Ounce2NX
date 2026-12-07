@@ -1,42 +1,8 @@
 # Building
 
-## Windows
+## Prerequisites
 
-The desktop app, the shader tools and hacBrewPack build natively, without
-a bash shell:
-
-- On the PATH: Python 3.10 or newer, git, cmake, ninja, a MinGW gcc and a
-  make (`mingw32-make`, or Strawberry Perl's `gmake`), and the .NET 10 SDK.
-- Visual Studio 2022 (Build Tools) with the C++ workload.
-
-Each `scripts\*.cmd` runs `scripts/build-windows.py`:
-
-| Command | Result |
-|---|---|
-| `scripts\bootstrap.cmd` | everything below, and `.env` from `.env.example` |
-| `scripts\build-gui.cmd` | `build/gui-win/ounce2nx-gui.exe` and its `resources\` |
-| `scripts\build-shader-tools.cmd` | `external/bin/o2n-uam.exe`, `external/xlate/` (with its own .NET runtime), `external/shader-venv/` |
-| `scripts\build-hacbrewpack.cmd` | `external/bin/hacbrewpack.exe` |
-
-`python scripts/build-windows.py <command>` runs the same steps one at a
-time (`deps`, `gui`, `uam`, `xlate`, `venv`, `hacbrewpack`); `--force`
-rebuilds what is up to date. The pinned downloads (borealis with
-[tools/borealis/o2n-borealis.patch](../tools/borealis/o2n-borealis.patch),
-WinFlexBison, Mbed TLS, the fonts) are fetched into `external\` and checked
-against their hashes. The GUI builds with the Visual Studio 2022 generator;
-borealis carries a small MSVC patch (upstream builds Windows with MinGW
-only), applied by the fetch.
-
-The Switch-side builds (the runtime, the settings app, the cave checks)
-still need devkitPro: install [devkitPro for
-Windows](https://devkitpro.org/wiki/Getting_Started) with devkitA64,
-libnx, deko3d, uam and switch-tools, and run the `make` targets in a bash
-shell such as git-bash (`make`, `make game PROFILE=…`, `make check-cave`).
-A release's prebuilt tools carry the runtime and the settings app already.
-
-## Prerequisites (Linux)
-
-- Linux x86-64.
+- Linux x86-64, or Windows x86-64 (see [Building on Windows](#building-on-windows)).
 - [devkitPro](https://devkitpro.org/) at `/opt/devkitpro` with devkitA64,
   libnx, deko3d, uam and switch-tools.
 - `make`, `git`, `patch`, `curl`, `sha256sum`, `python3` (with `venv`), a C
@@ -108,6 +74,41 @@ Release builds need a git checkout (a clone, not a downloaded archive):
 the toolkit and the AppImage are made for the commit checked out. Without
 a GitHub `origin` remote, set `O2N_APPIMAGE_REPO=<owner>/<repo>` first: the
 AppImage records it as the repository its source comes from.
+
+## Building on Windows
+
+The `scripts\*.cmd` wrappers run the driver step by step (each fetches
+everything it needs into the checkout; only git and Python 3 must be on the
+PATH):
+
+| Command | Result |
+|---|---|
+| `scripts\bootstrap.cmd` | the app, the shader tools, hacBrewPack, the USB helper, and `.env` from `.env.example` |
+| `scripts\build-gui.cmd` | `build/gui/Ounce2NX.exe` and its `resources\` |
+| `scripts\build-shader-tools.cmd` | `external/bin/o2n-uam.exe`, `external/xlate/` (with its own .NET runtime), `external/shader-venv/` |
+| `scripts\build-hacbrewpack.cmd` | `external/bin/hacbrewpack.exe` |
+
+With Visual Studio 2022 (C++ x64 workload), Python 3.10+, Git, and devkitPro
+(`devkitA64`, `libnx`, `deko3d`, `uam`, `switch-tools`) installed, the
+driver does everything, including the Switch-side binaries:
+
+```powershell
+python scripts/build-windows.py --all
+python scripts/test-win-bundle.py dist/Ounce2NX-windows-x86_64.zip
+```
+
+Without devkitPro, pass `--skip-switch-runtime`: the runtime and the
+settings app then come from a release's prebuilt tools, which the app
+offers to install.
+
+`scripts/build-windows.py` keeps all downloads, portable build-only tools
+(`w64devkit`, `winflexbison`, portable `.NET 10 SDK` if needed, and a local
+`mako`/`meson` venv), caches, and temporary files strictly inside the checkout
+(`.tools/` and `.tmp/`). It outputs the runnable portable folder
+`dist/Ounce2NX-windows-x86_64/`, `dist/Ounce2NX-windows-x86_64.zip`,
+`dist/ounce2nx-toolkit-windows-x86_64.zip`, and `dist/SHA256SUMS`. Pass
+`--skip-switch-runtime` if `build/o2n-game.nso` and `build/Ounce2NX.nro` are
+already built.
 
 ## Troubleshooting
 

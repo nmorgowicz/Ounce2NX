@@ -207,7 +207,8 @@ def uam_source_id(uam):
     scripts/build-shader-tools.sh built it from); "" for a uam built before
     it printed one."""
     try:
-        r = subprocess.run([uam, "--o2n-id"], capture_output=True, text=True, timeout=60)
+        r = subprocess.run([uam, "--o2n-id"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=60, **popen_kwargs())
     except (OSError, subprocess.SubprocessError):
         return ""
     v = r.stdout.strip()
@@ -259,7 +260,7 @@ class UamChanges:
         self.new_id = new_id
         self.order, self.rules, self.binaries = {}, [], {}
         try:
-            with open(path or UAM_CHANGES) as f:
+            with open(path or UAM_CHANGES, encoding="utf-8") as f:
                 doc = json.load(f)
             for n, c in enumerate(doc["changes"]):
                 self.order[c["id"]] = n
@@ -269,7 +270,7 @@ class UamChanges:
             self.order, self.rules = {}, []  # nothing is kept
         # The binaries this computer built (scripts/build-shader-tools.sh).
         try:
-            with open(uam + ".history") as f:
+            with open(uam + ".history", encoding="utf-8") as f:
                 for line in f:
                     w = line.split()
                     if len(w) == 2:
@@ -347,6 +348,25 @@ def default_jobs():
     return max(1, (os.cpu_count() or 1) - 2)
 
 
+def default_uam_path(is_nt=None):
+    nt = (os.name == "nt") if is_nt is None else is_nt
+    base = os.path.join(ROOT, "external", "bin", "o2n-uam")
+    if nt:
+        return base + ".exe"
+    return base
+
+
+def is_crash_returncode(rc, is_nt=None):
+    nt = (os.name == "nt") if is_nt is None else is_nt
+    return rc < 0 or (nt and rc >= 0x80000000)
+
+
+def popen_kwargs():
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
 class Opts:
     def __init__(self, argv):
         self.keys, self.images = [], []
@@ -358,10 +378,7 @@ class Opts:
         self.maxregs = {}
         self.j = default_jobs()
         self.timeout, self.mem = 3600, None
-        uam = os.path.join(ROOT, "external", "bin", "o2n-uam")
-        if os.name == "nt" and not os.path.exists(uam) and os.path.exists(uam + ".exe"):
-            uam += ".exe"
-        self.uam = uam
+        self.uam = default_uam_path()
         self.xlate = os.path.join(ROOT, "external", "xlate", "o2n_xlate.dll")
         pos = []
         it = iter(argv)
@@ -734,7 +751,8 @@ def translate_batch(opts, jobs, fails):
         with open(jp, "w") as f:
             json.dump(chunk, f)
         r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
-                           ([opts.host] if opts.host else []), capture_output=True, text=True)
+                           ([opts.host] if opts.host else []), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", **popen_kwargs())
         os.unlink(jp)
         out = {}
         for line in r.stderr.splitlines():
@@ -944,7 +962,25 @@ def compile_memory(size):
 
 
 def free_memory():
-    """MemAvailable in bytes, or 0 when unknown."""
+    """Available physical RAM in bytes, or 0 when unknown."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong),
+                            ("total", ctypes.c_ulonglong), ("avail", ctypes.c_ulonglong),
+                            ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
+                            ("tv", ctypes.c_ulonglong), ("av", ctypes.c_ulonglong),
+                            ("ae", ctypes.c_ulonglong)]
+
+            m = MS()
+            m.len = ctypes.sizeof(MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return int(m.avail)
+        except (OSError, AttributeError):
+            pass
+        return 0
     try:
         if os.name == "nt":
             import ctypes
@@ -1025,7 +1061,7 @@ class Compiler:
             with self.slot(src):
                 r = subprocess.run(self.prefix + [self.opts.uam, "-s", UAM_STAGE[st], "-o", dst,
                                                   src], capture_output=True, text=True,
-                                   timeout=self.opts.timeout, env=env)
+                                   timeout=self.opts.timeout, env=env, **popen_kwargs())
             return r.returncode, (r.stderr + r.stdout).strip()
         except subprocess.TimeoutExpired:
             return -1, "error: uam timeout after %d s" % self.opts.timeout
@@ -1066,7 +1102,7 @@ class Compiler:
         t0 = time.time()
         rc, err = self.run(st, dst, src, cap)
         note = ""
-        if rc < 0:
+        if is_crash_returncode(rc):
             npsrc = os.path.join(self.opts.work, "tmp", key + ".np.glsl")
             with open(npsrc, "w") as g:
                 g.write(PRECISE.sub("", data.decode(errors="replace")))
@@ -1457,7 +1493,7 @@ def main():
 
     if opts.pack:
         os.makedirs(os.path.dirname(os.path.abspath(opts.pack)), exist_ok=True)
-        cmd = [sys.executable, "-I", SHPACK]
+        cmd = [sys.executable, "-I", "-X", "utf8", SHPACK]
         if opts.part_mib:
             cmd += ["--part-mib", opts.part_mib]
         if opts.fix_pack:
@@ -1467,13 +1503,13 @@ def main():
             cmd.append("%s:%s" % (os.path.join(opts.work, "b", "pick"),
                                   os.path.join(opts.work, "b", "glsl")))
         cmd.append("%s:%s" % (os.path.join(opts.work, "dksh"), gd))
-        r = subprocess.call(cmd)
+        r = subprocess.call(cmd, **popen_kwargs())
         if r:
             die("o2n_shpack.py failed (%d)" % r)
     # Everything written to the disk now: a machine that stops soon after
     # (WSL shutting down when its last program ends) would otherwise lose
     # the newest files and leave them empty.
-    if os.name != "nt":  # os.sync is Unix-only; WSL is the reason it exists
+    if hasattr(os, "sync"):
         os.sync()
     return 0 if tot["ok"] == sum(tot.values()) else 1
 

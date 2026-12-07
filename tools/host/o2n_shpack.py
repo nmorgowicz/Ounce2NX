@@ -458,6 +458,17 @@ def entry_dksh(blob):
     return blob[(8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7:]
 
 
+def split_pair(arg):
+    """Split '<dksh dir>:<meta dir>', preserving Windows drive letters (e.g. G:\\a:G:\\b)."""
+    for i, ch in enumerate(arg):
+        if ch != ":":
+            continue
+        if i == 1 and arg[0].isalpha() and (len(arg) == 2 or arg[2] in ("\\", "/")):
+            continue
+        return arg[:i], arg[i + 1:]
+    sys.exit("bad input pair (expected <dksh dir>:<meta dir>): %s" % arg)
+
+
 def main():
     args = sys.argv[1:]
     if args[:1] == ["--sbuf-table"]:
@@ -485,8 +496,7 @@ def main():
     main_pack = os.path.basename(out) != FIX_NAME
     chosen = {}
     for p in pairs:
-        # The last colon: on Windows the folders are absolute (C:\...).
-        dk, meta = p.rsplit(":", 1)
+        dk, meta = split_pair(p)
         for name in sorted(os.listdir(dk)):
             if not name.endswith(".dksh"):
                 continue

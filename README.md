@@ -20,14 +20,18 @@ Other games are untested.
 - Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
   file
 - Your console's keys (`prod.keys`)
-- A PC with Linux or Windows
+- A PC with Windows (x86-64) or Linux (x86-64)
 - A way to copy files to the SD card: an FTP app on the Switch, USB, or a
   card reader
 - ffmpeg, if you want to re-encode a game's movies
 
 ## Getting started
 
-1. Download `Ounce2NX-x86_64.AppImage` from [Releases](../../releases) and
+1. **Windows**: Download `Ounce2NX-windows-x86_64.zip` from [Releases](../../releases),
+   unzip it to any folder with enough free space, and double-click `Ounce2NX.exe`.
+   (Portable mode keeps settings, shader work files, and outputs in `data/` next to `Ounce2NX.exe`.)
+
+   **Linux**: Download `Ounce2NX-x86_64.AppImage` from [Releases](../../releases) and
    start it:
 
    ```bash
@@ -51,39 +55,36 @@ To copy the files yourself, see
 
 ## Windows
 
-The desktop app runs natively. Build it from source:
+The recommended way on Windows 10/11 (x86-64) is the native portable zip
+(`Ounce2NX-windows-x86_64.zip`): unzip it and run `Ounce2NX.exe`. It bundles
+Python, the .NET runtime, all shader and NSP tools, and native USB (MTP)
+copying via Windows Portable Devices — no WSL2, Python, or .NET install
+needed. Keep `portable.txt` next to `Ounce2NX.exe` to store all settings,
+outputs, and shader work files in `data/` inside the unzipped folder.
 
-- What the PATH needs: [Python 3.10 or newer](https://www.python.org/),
-  [git](https://git-scm.com), [CMake](https://cmake.org) and
-  [Ninja](https://ninja-build.org), a MinGW gcc (the
-  [Strawberry Perl](https://strawberryperl.com) C toolchain has one), and
-  the [.NET 10 SDK](https://dot.net) for the shader translator.
-- Visual Studio 2022 Build Tools with the C++ workload.
+To build natively on Windows from source:
 
-```
+```powershell
 git clone https://github.com/nmorgowicz/Ounce2NX
 cd Ounce2NX
 scripts\bootstrap.cmd
 ```
 
-That fetches the dependencies and builds the app
-(`build\gui-win\ounce2nx-gui.exe`), the shader tools and hacBrewPack, all
-into `external\`. Then start the app and follow
-[Getting started](#getting-started) above; it writes its settings to
-`%APPDATA%\Ounce2NX\desktop.ini`.
+`scripts\bootstrap.cmd` (which runs `python scripts/build-windows.py --all`)
+fetches everything the build needs into the checkout — a MinGW gcc, meson,
+WinFlexBison, the .NET SDK, a CPython for the bundle — and produces
+`build\gui\Ounce2NX.exe`, the shader tools, hacBrewPack and the USB
+helper. One step at a time: `scripts\build-gui.cmd`,
+`scripts\build-shader-tools.cmd`, `scripts\build-hacbrewpack.cmd`. Only git
+and Python 3 must be on the PATH.
 
-One step at a time: `scripts\build-gui.cmd`,
-`scripts\build-shader-tools.cmd`, `scripts\build-hacbrewpack.cmd`.
-
-- The runtime and the settings app (built with devkitPro on Linux) come
-  with a release's prebuilt tools; the app offers to install them. To build
-  them yourself: [devkitPro for Windows](https://devkitpro.org/wiki/Getting_Started)
-  and the `make` targets in [docs/building.md](docs/building.md#build-targets)
-  (those run in a bash shell, for example git-bash).
-- Movie re-encoding needs ffmpeg on the PATH
-  (`winget install ffmpeg`).
-- USB copying is Linux only. Wi-Fi (an FTP app on the Switch) and a card
-  folder work everywhere.
+- The runtime and the settings app (built with devkitPro) come with a
+  release's prebuilt tools; the app offers to install them. To build them
+  yourself: [devkitPro for Windows](https://devkitpro.org/wiki/Getting_Started)
+  and the `make` targets in
+  [docs/building.md](docs/building.md#build-targets) (those run in a bash
+  shell, for example git-bash).
+- Movie re-encoding needs ffmpeg on the PATH (`winget install ffmpeg`).
 - A shader pack build wants memory and disk: as much RAM as you can spare
   and about 30 GB free on the work drive (Setup chooses it).
 

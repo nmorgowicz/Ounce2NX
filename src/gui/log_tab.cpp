@@ -57,7 +57,7 @@ class LogTab : public brls::Box
                 if (f.empty()) {
                     return;
                 }
-                std::ofstream out(f);
+                std::ofstream out(u8Path(f));
                 for (const auto& l : logLines()) {
                     out << (l.level == LogLevel::Command ? l.when + " " : "") << prefix(l.level)
                         << l.text << "\n";

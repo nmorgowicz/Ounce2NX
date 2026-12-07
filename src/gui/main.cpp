@@ -23,8 +23,17 @@ int main(int argc, char* argv[])
         }
     }
     loadSettings();
+    // Portable relocation: if a saved python path no longer exists, drop it so
+    // pythonCommand() picks up the bundled python next to the moved executable.
+    if (isPortable() && !settings().python.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(u8Path(settings().python), ec)) {
+            settings().python.clear();
+            saveSettings();
+        }
+    }
     // O2N_GUI_REPO: a checkout for this run only (tests, screenshots).
-    if (const char* r = std::getenv("O2N_GUI_REPO")) {
+    if (std::string r = envVar("O2N_GUI_REPO"); !r.empty()) {
         settings().repo = r;
     } else if (enginePath(settings().repo).empty()) {
         std::string found = findRepo();
@@ -37,7 +46,7 @@ int main(int argc, char* argv[])
     std::string dir = appDir();
     if (!dir.empty()) {
         std::error_code ec;
-        std::filesystem::current_path(std::filesystem::u8path(dir), ec);
+        std::filesystem::current_path(u8Path(dir), ec);
     }
 
     brls::Platform::APP_LOCALE_DEFAULT = brls::LOCALE_EN_US;

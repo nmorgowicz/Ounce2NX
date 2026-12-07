@@ -40,13 +40,24 @@ set(USE_SYSTEM_TINYXML2 OFF CACHE BOOL "")
 set(USE_SYSTEM_TWEENY OFF CACHE BOOL "")
 # No console window behind the app on Windows.
 set(WIN32_TERMINAL OFF CACHE BOOL "" FORCE)
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 include(CMakeDependentOption)
 include(${BOREALIS_LIBRARY}/cmake/commonOption.cmake)
 include(${BOREALIS_LIBRARY}/cmake/toolchain.cmake)
+if(MSVC)
+    # borealis's toolchain.cmake sets GCC flags (-O3 -Wall); restore MSVC defaults.
+    set(CMAKE_CXX_FLAGS_RELEASE "/MD /O2 /Ob2 /DNDEBUG")
+    set(CMAKE_CXX_FLAGS_DEBUG "/MDd /Zi /Ob0 /Od /RTC1")
+    string(REPLACE "/MD" "/MT" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+    string(REPLACE "/MDd" "/MTd" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+endif()
 
 project(o2n_gui C CXX)
 if(MSVC)
-    set(CMAKE_CXX_STANDARD 20) # borealis's headers need designated initializers
+    set(CMAKE_CXX_STANDARD 20)
+    add_compile_options(/utf-8)
 else()
     set(CMAKE_CXX_STANDARD 17)
 endif()
@@ -60,16 +71,16 @@ set(O2N_VERSION "${CMAKE_MATCH_1}")
 set(BRLS_RESOURCES_DIR ".")
 add_subdirectory("${BOREALIS_LIBRARY}" borealis EXCLUDE_FROM_ALL)
 if(MSVC)
-    # borealis's headers use designated initializers (C++20 under MSVC; the
-    # target's standard is set in the o2n patch), and its pthread code has
-    # no MSVC build: std::thread instead, the same choice borealis's own
-    # USE_STD_THREAD option makes (its option() runs before project(), where
-    # the compiler is still unknown).
-    target_compile_definitions(borealis PRIVATE BOREALIS_USE_STD_THREAD)
-    # With the o2n patch the CRT's POSIX-name access() stays: no deprecation
-    # error for the POSIX names.
-    target_compile_definitions(borealis PRIVATE _CRT_NONSTDC_NO_WARNINGS)
-    target_compile_options(borealis PRIVATE /utf-8)
+    if(TARGET yogacore)
+        target_compile_options(yogacore PRIVATE /WX- /W0)
+    endif()
+    target_compile_definitions(borealis PUBLIC BOREALIS_USE_STD_THREAD=1)
+    target_compile_options(borealis PRIVATE /std:c++20 /W0)
+    target_include_directories(borealis PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/win_compat")
+endif()
+if(MSVC AND TARGET yogacore)
+    target_compile_options(yogacore PRIVATE /WX-)
+>>>>>>> 0d8552a3ca40fd125f59aee7049b484d8ababfae
 endif()
 # Our notification manager in place of borealis's GPL-3.0 one.
 include("${O2N_ROOT}/src/borealis_notify/notification_manager.cmake")
@@ -109,6 +120,17 @@ add_custom_command(OUTPUT "${O2N_FETCH}"
 add_custom_target(o2n_gui_resources DEPENDS "${O2N_RES_STAMP}" "${O2N_FETCH}")
 
 # --- the app ----------------------------------------------------------------
+set(O2N_GUI_EXTRA_SOURCES "")
+if(WIN32)
+    set(O2N_WIN_ICO "${CMAKE_BINARY_DIR}/ounce2nx.ico")
+    add_custom_command(OUTPUT "${O2N_WIN_ICO}"
+        COMMAND "${Python3_EXECUTABLE}" -I "${O2N_ROOT}/scripts/make-win-icon.py"
+                "${O2N_SETTINGS_SRC}/res/img/o2n_icon.png" "${O2N_WIN_ICO}"
+        DEPENDS "${O2N_SETTINGS_SRC}/res/img/o2n_icon.png" "${O2N_ROOT}/scripts/make-win-icon.py"
+        COMMENT "Generating Windows application icon")
+    add_custom_target(o2n_gui_icon DEPENDS "${O2N_WIN_ICO}")
+    list(APPEND O2N_GUI_EXTRA_SOURCES ounce2nx.rc)
+endif()
 add_executable(ounce2nx-gui
     main.cpp
     app.cpp
@@ -126,8 +148,14 @@ add_executable(ounce2nx-gui
     log_tab.cpp
     settings_tab.cpp
     ${O2N_SETTINGS_SRC}/kit.cpp
-    ${O2N_SETTINGS_SRC}/script.cpp)
+    ${O2N_SETTINGS_SRC}/script.cpp
+    ${O2N_GUI_EXTRA_SOURCES})
 add_dependencies(ounce2nx-gui o2n_gui_resources)
+if(WIN32)
+    add_dependencies(ounce2nx-gui o2n_gui_icon)
+    set_target_properties(ounce2nx-gui PROPERTIES OUTPUT_NAME "Ounce2NX")
+    target_include_directories(ounce2nx-gui PRIVATE "${CMAKE_BINARY_DIR}")
+endif()
 # The exe next to resources/ and engine/: every configuration, since the
 # Visual Studio generator adds a per-config folder otherwise.
 set_target_properties(ounce2nx-gui PROPERTIES

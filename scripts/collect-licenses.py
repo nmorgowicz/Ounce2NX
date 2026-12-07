@@ -40,7 +40,7 @@ PY_SITE = "python/lib/python3.12/site-packages/"
 # checkout's commit, "pacman:PKG" devkitPro's package, "newlib" the
 # toolchain's newlib.
 PARTS = [
-    ("Ounce2NX", "git:.", "MIT", "", ("settings", "runtime", "tools", "gui", "appimage"),
+    ("Ounce2NX", "git:.", "MIT", "", ("settings", "runtime", "tools", "gui", "appimage", "winbundle"),
      {"Ounce2NX.txt": "LICENSE"}, ""),
 
     # --- the settings app and the desktop app: borealis and what it carries
@@ -150,27 +150,27 @@ PARTS = [
      {"dotnet.txt": "external/xlate/licenses/dotnet-LICENSE.txt",
       "dotnet-ThirdPartyNotices.txt": "external/xlate/licenses/dotnet-ThirdPartyNotices.txt"}, ""),
 
-    # --- the AppImage: SDL2 built into the app
-    ("SDL2", "git:" + SDL, "Zlib", "https://github.com/libsdl-org/SDL", ("appimage",),
+    # --- the AppImage and Windows bundle: SDL2 built into the app
+    ("SDL2", "git:" + SDL, "Zlib", "https://github.com/libsdl-org/SDL", ("appimage", "winbundle"),
      {"SDL2.txt": SDL + "LICENSE.txt"}, ""),
     ("HIDAPI (inside SDL2)", "SDL2's copy", "BSD-3-Clause (one of its three licences)",
-     "https://github.com/libusb/hidapi", ("appimage",),
+     "https://github.com/libusb/hidapi", ("appimage", "winbundle"),
      {"SDL2-hidapi.txt": SDL + "src/hidapi/LICENSE.txt",
       "SDL2-hidapi-bsd.txt": SDL + "src/hidapi/LICENSE-bsd.txt"}, ""),
     ("SDL2's math functions (Sun Microsystems' fdlibm)", "SDL2's copy", "fdlibm's notice", "",
-     ("appimage",), {"SDL2-libm.txt": LIC + "SDL2-libm.txt"}, ""),
+     ("appimage", "winbundle"), {"SDL2-libm.txt": LIC + "SDL2-libm.txt"}, ""),
     ("yuv2rgb (inside SDL2)", "SDL2's copy", "BSD-3-Clause", "https://github.com/descampsa/yuv2rgb",
-     ("appimage",), {"SDL2-yuv2rgb.txt": SDL + "src/video/yuv2rgb/LICENSE"}, ""),
-    ("SDL2's qsort (Gareth McCaughan)", "SDL2's copy", "Zlib", "", ("appimage",),
+     ("appimage", "winbundle"), {"SDL2-yuv2rgb.txt": SDL + "src/video/yuv2rgb/LICENSE"}, ""),
+    ("SDL2's qsort (Gareth McCaughan)", "SDL2's copy", "Zlib", "", ("appimage", "winbundle"),
      {"SDL2-qsort.txt": LIC + "SDL2-qsort.txt"}, ""),
-    ("dlmalloc (inside SDL2)", "2.8.3", "public domain", "", ("appimage",), {},
+    ("dlmalloc (inside SDL2)", "2.8.3", "public domain", "", ("appimage", "winbundle"), {},
      "Doug Lea released it to the public domain."),
     ("Wayland protocol code (generated into SDL2)", "SDL2's copies", "MIT", "https://gitlab.freedesktop.org/wayland",
      ("appimage",), {"SDL2-wayland-protocols.txt": "{wayland}"}, ""),
 
-    # --- the AppImage: Python
+    # --- the AppImage and Windows bundle: Python
     ("Python", "3.12.16 (python-build-standalone 20261026)", "PSF-2.0",
-     "https://github.com/astral-sh/python-build-standalone", ("appimage",),
+     "https://github.com/astral-sh/python-build-standalone", ("appimage", "winbundle"),
      {"python/LICENSE.cpython.txt": LIC + "python/LICENSE.cpython.txt"},
      "Without its dbm and tkinter modules (and Tcl/Tk)."),
     ("The libraries built into Python: bzip2, expat, libedit, libffi, liblzma, libuuid, mpdecimal, "
@@ -179,14 +179,22 @@ PARTS = [
      {"python/LICENSE.%s.txt" % n: LIC + "python/LICENSE.%s.txt" % n
       for n in ("bzip2", "expat", "libedit", "libffi", "liblzma", "libuuid", "mpdecimal", "ncurses",
                 "openssl-3", "sqlite", "zlib", "zlib-ng")}, ""),
-    ("pip", "Python's", "MIT, and the notices of its parts", "https://github.com/pypa/pip", ("appimage",),
-     {}, "Its texts: " + PY_SITE + "pip-*.dist-info/licenses in the bundled Python."),
+    ("The libraries built into Python (Windows): bzip2, expat, libffi, liblzma, mpdecimal, "
+     "OpenSSL 3, SQLite, zlib, zlib-ng", "python-build-standalone 20261026's", "see the texts",
+     "https://github.com/astral-sh/python-build-standalone", ("winbundle",),
+     {"python/LICENSE.%s.txt" % n: LIC + "python/LICENSE.%s.txt" % n
+      for n in ("bzip2", "expat", "libffi", "liblzma", "mpdecimal",
+                "openssl-3", "sqlite", "zlib", "zlib-ng")}, ""),
+    ("pip", "Python's", "MIT, and the notices of its parts", "https://github.com/pypa/pip",
+     ("appimage", "winbundle"),
+     {}, "Its texts: pip-*.dist-info/licenses in the bundled Python."),
     ("lz4 for Python, with the LZ4 library", "4.4.5", "BSD-3-Clause (the module), BSD-2-Clause (LZ4)",
-     "https://github.com/python-lz4/python-lz4", ("appimage",), {"lz4-library.txt": LIC + "lz4-library.txt"},
-     "The module's text: " + PY_SITE + "lz4-4.4.5.dist-info/licenses in the bundled Python."),
+     "https://github.com/python-lz4/python-lz4", ("appimage", "winbundle"),
+     {"lz4-library.txt": LIC + "lz4-library.txt"},
+     "The module's text: lz4-4.4.5.dist-info/licenses in the bundled Python."),
     ("backports.zstd, with Zstandard", "1.8.1", "PSF-2.0, BSD-3-Clause (Zstandard)",
-     "https://github.com/rogdham/backports.zstd", ("appimage",), {},
-     "Its texts: " + PY_SITE + "backports_zstd-1.8.1.dist-info/licenses in the bundled Python."),
+     "https://github.com/rogdham/backports.zstd", ("appimage", "winbundle"), {},
+     "Its texts: backports_zstd-1.8.1.dist-info/licenses in the bundled Python."),
 
     # --- the AppImage runtime (the program in front of the AppImage)
     ("AppImage type2-runtime", "20251108", "MIT", "https://github.com/AppImage/type2-runtime",
@@ -204,7 +212,7 @@ PARTS = [
      {"zlib.txt": LIC + "zlib.txt"}, ""),
 ]
 
-BUILDS = ("settings", "runtime", "tools", "gui", "appimage")
+BUILDS = ("settings", "runtime", "tools", "gui", "appimage", "winbundle")
 
 # The libraries the runtime links (app/build/game/o2n-game.map): each one a
 # part above.
@@ -222,8 +230,8 @@ XLATE_OWN = {"o2n_xlate", "o2n_xlate.exe", "o2n_xlate.dll", "o2n_xlate.deps.json
              "Spv.Generator.dll", "Gommon.dll", "Humanizer.dll", "Humanizer.resources.dll",
              "MsgPack.dll", "dotnet-LICENSE.txt", "dotnet-ThirdPartyNotices.txt"}
 XLATE_DOTNET = re.compile(r"^(lib)?(System\.|Microsoft\.|mscorlib\.|netstandard\.|WindowsBase\.|"
-                          r"coreclr\.|clrjit\.|clrgc|hostfxr\.|hostpolicy\.|mscordaccore|mscordbi\.|"
-                          r"createdump)")
+                          r"coreclr\.|clrjit\.|clrgc|clretwrc\.|hostfxr\.|hostpolicy\.|mscordaccore|mscordbi\.|mscorrc\.|"
+                          r"createdump|msquic\.|api-ms-win-|ucrtbase\.|vcruntime|msvcp)", re.IGNORECASE)
 
 
 # Texts in third_party/licenses cut from lines of a file the build has

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -40,9 +41,14 @@ struct Settings
     std::vector<std::string> trusted;
 };
 Settings& settings();
+// True when O2N_DATA_DIR is set or portable.txt exists next to the executable.
+bool isPortable();
+// UTF-8 path conversion and UTF-8 environment lookup (handles non-ASCII on Windows).
+std::filesystem::path u8Path(const std::string& s);
+std::string envVar(const char* name);
 // The app's own data folder (downloaded checkouts go to checkouts/ in it):
 // ~/.local/share/ounce2nx, %LOCALAPPDATA%\Ounce2NX, ~/Library/Application
-// Support/Ounce2NX.
+// Support/Ounce2NX, or <appDir>/data in portable mode.
 std::string dataDir();
 void loadSettings();
 bool saveSettings(std::string* error = nullptr);

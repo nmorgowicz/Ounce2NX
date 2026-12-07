@@ -271,7 +271,7 @@ def git_commit(path):
         return (src.get("commit") or "")[:12] or None if src else None
     try:
         r = subprocess.run([git, "-C", path, "rev-parse", "--short=12", "HEAD"],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=10, **popen_kwargs())
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.strip() or None
@@ -284,6 +284,22 @@ def runtime_version():
         return None
     m = re.search(r'O2N_VERSION\s+"([^"]+)"', text)
     return m.group(1) if m else None
+
+
+def popen_kwargs():
+    """On Windows, keep helper subprocesses from flashing console windows."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+def card_tmpdir():
+    """Temp folder for card transfers: under O2N_WORK when set so big USB splits stay off C:."""
+    if os.environ.get("O2N_WORK"):
+        d = os.path.join(work_root(), ".tmp")
+        os.makedirs(d, exist_ok=True)
+        return d
+    return tempfile.gettempdir()
 
 
 def platform_name():
@@ -308,7 +324,11 @@ def which_any(*names):
 
 def devkitpro_dir():
     d = os.environ.get("DEVKITPRO") or ("/opt/devkitpro" if os.name != "nt" else "C:\\devkitPro")
-    return d if os.path.isdir(d) else None
+    if os.path.isdir(d):
+        return d
+    if os.name == "nt" and os.path.isdir("C:\\devkitPro"):
+        return "C:\\devkitPro"
+    return None
 
 
 def dkp_tool(name):
@@ -446,7 +466,9 @@ FIX = {
     },
     "usb": {
         "linux": "Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
-        "any": "USB copies work only on Linux so far; use FTP or a card reader",
+        "windows": "Part of a release's prebuilt tools (external/bin/o2n-mtp.exe); or build "
+                   "with scripts/build-windows.py --mtp",
+        "any": "USB copies work on Linux and Windows; use FTP or a card reader",
     },
     "console": {
         "any": "Start an FTP app on the console (for example ftpd) and enter the address "
@@ -561,7 +583,7 @@ def doctor_checks():
     if dotnet:
         try:
             r = subprocess.run([dotnet, "--list-runtimes"], capture_output=True, text=True,
-                               timeout=20)
+                               timeout=20, **popen_kwargs())
             vers = re.findall(r"Microsoft\.NETCore\.App (\d+)\.", r.stdout)
             dver = max(vers, key=int) if vers else ""
         except (OSError, subprocess.SubprocessError):
@@ -581,7 +603,7 @@ def doctor_checks():
         # What the extractor imports (o2n_shextract.py): lz4, and zstd.
         try:
             r = subprocess.run([py, "-I", "-c", SHADER_PYTHON_PROBE], capture_output=True,
-                               text=True, timeout=60)
+                               text=True, timeout=60, **popen_kwargs())
             if r.returncode != 0:
                 py_ok = False
                 last = (r.stderr.strip().splitlines() or ["no output"])[-1]
@@ -609,10 +631,19 @@ def doctor_checks():
     ffmpeg, ffmpeg_why = ffmpeg_check()
     out.append(check("ffmpeg", "ffmpeg with VP9", ["movies"], not ffmpeg_why,
                      ffmpeg_why or ffmpeg, optional=True))
-    gio = which_any("gio") if platform_name() == "linux" else None
-    out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
-                     gio or ("not found" if platform_name() == "linux" else
-                             "not available on this system"), optional=True))
+    if platform_name() == "linux":
+        gio = which_any("gio")
+        out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
+                         gio or "not found", optional=True))
+    elif platform_name() == "windows":
+        mtp = os.path.join(REPO, "external", "bin", "o2n-mtp.exe")
+        if not os.path.isfile(mtp):
+            mtp = which_any("o2n-mtp") or ""
+        out.append(check("usb", "USB copies (MTP)", ["usb"], bool(mtp),
+                         mtp or "not built yet (external/bin/o2n-mtp.exe)", optional=True))
+    else:
+        out.append(check("usb", "USB copies", ["usb"], False,
+                         "not available on this system", optional=True))
     via = (os.environ.get("O2N_VIA") or "ftp").strip()
     if via == "ftp":
         host = os.environ.get("O2N_FTP_HOST") or os.environ.get("O2N_DEVICE_IP")
@@ -852,6 +883,11 @@ def scan_dump(info, path):
     elsewhere is its own one candidate (version None)."""
     p = os.path.abspath(os.path.expanduser(path)).rstrip("/\\") or path
     if os.path.isfile(os.path.join(p, "main.npdm")) and not dump_root(p):
+        if info and info["several_versions"]:
+            for sv in reversed(info["versions"]):
+                ok, detail = exefs_check(info, p, sv)
+                if ok:
+                    return p, [{"version": sv, "exefs": p, "ok": True, "detail": detail}], None
         ok, detail = exefs_check(info, p)
         return p, [{"version": None, "exefs": p, "ok": ok, "detail": detail}], None
     root = dump_root(p)
@@ -868,6 +904,11 @@ def scan_dump(info, path):
     own = os.path.join(root, "exefs")
     if os.path.isfile(os.path.join(own, "main.npdm")) and \
             os.path.isdir(os.path.join(root, "romfs")):
+        if info and info["several_versions"]:
+            for sv in reversed(info["versions"]):
+                ok, detail = exefs_check(info, own, sv)
+                if ok:
+                    return root, [{"version": sv, "exefs": own, "ok": True, "detail": detail}], None
         ok, detail = exefs_check(info, own)
         return root, [{"version": None, "exefs": own, "ok": ok, "detail": detail}], None
     places = [(0, os.path.join(root, "base"))]
@@ -888,8 +929,20 @@ def scan_dump(info, path):
                             os.path.isdir(os.path.join(d, "romfs"))):
             continue
         if sup and v not in sup:
-            ok, detail = False, "%s; the profile is made for %s." % (
-                version_name(v)[0].upper() + version_name(v)[1:], made_for(info))
+            # A merged dump (for example update files copied over base/) still
+            # carries the update's own module IDs: accept it when exefs_check passes.
+            matched = None
+            for sv in reversed(sup):
+                ok_m, det_m = exefs_check(info, exefs,
+                                          sv if info and info["several_versions"] else None)
+                if ok_m:
+                    matched = (sv, True, det_m)
+                    break
+            if matched:
+                v, ok, detail = matched
+            else:
+                ok, detail = False, "%s; the profile is made for %s." % (
+                    version_name(v)[0].upper() + version_name(v)[1:], made_for(info))
         else:
             ok, detail = exefs_check(info, exefs,
                                      v if info and info["several_versions"] else None)
@@ -1095,9 +1148,10 @@ def make_new_game(exefs, name):
         raise Failure("exists", "%s in the list is this game." % game_info(same)["name"])
     folder = folder_for(name)
     pdir = os.path.join(games_dir(), folder)
-    r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "pack-game.py"), "new",
-                        exefs, name, folder, pdir],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-I", "-X", "utf8", os.path.join(SCRIPTS, "pack-game.py"),
+                        "new", exefs, name, folder, pdir],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", **popen_kwargs())
     if r.returncode != 0:
         if os.path.isdir(pdir) and not os.path.exists(os.path.join(pdir, "profile.ini")):
             shutil.rmtree(pdir, ignore_errors=True)
@@ -1293,7 +1347,7 @@ def cmd_build_nsp(args):
     with scripts_output():
         pg.cmd_pack([d])
     nsp = nsp_path(game_info(args[0]))
-    if os.name != "nt":  # os.sync is Unix-only; WSL is the reason it exists
+    if hasattr(os, "sync"):
         os.sync()  # on the disk before a push: WSL can stop right after the app closes
     emit("progress", task="nsp", done=1, total=1, unit="steps", text="Packed")
     return {"nsp": nsp, "size": os.path.getsize(nsp)}
@@ -1378,7 +1432,7 @@ def ffmpeg_check():
         return None, "not found" if not ffmpeg else "ffprobe not found"
     try:
         r = subprocess.run([ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True,
-                           timeout=20)
+                           timeout=20, **popen_kwargs())
     except (OSError, subprocess.SubprocessError) as e:
         return None, "%s does not run (%s)" % (ffmpeg, e)
     if "libvpx-vp9" not in r.stdout:
@@ -1432,13 +1486,13 @@ def cmd_movies(args):
     tool = os.environ.get("O2N_MOVIES") or os.path.join(REPO, "tools", "host", "o2n_movies.py")
     jobs = max(1, min(2, (os.cpu_count() or 2) // 4))
     # -u: its lines as they come (the progress), not when it ends.
-    argv = [sys.executable, "-I", "-u", tool, "--jobs", str(jobs),
+    argv = [sys.executable, "-I", "-X", "utf8", "-u", tool, "--jobs", str(jobs),
             "--threads", str(max(1, min(8, (os.cpu_count() or 2) // jobs)))] + opts + \
         ["--pack", out, romfs, work]
     total, done, first, found = 0, 0, None, None
     emit("progress", task="movies", done=0, total=0, unit="movies", text="Looking for movies")
     p = subprocess.Popen(argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace")
+                         stderr=subprocess.STDOUT, text=True, errors="replace", **popen_kwargs())
     for line in p.stdout:
         line = redact(line.rstrip())
         if not line:
@@ -1533,7 +1587,7 @@ def nup_python(need_zstd=True):
     if py != sys.executable and os.path.isfile(py):
         try:
             if subprocess.run([py, "-I", "-c", ZSTD_PROBE], capture_output=True,
-                              stdin=subprocess.DEVNULL, timeout=60).returncode == 0:
+                              stdin=subprocess.DEVNULL, timeout=60, **popen_kwargs()).returncode == 0:
                 return py
         except (OSError, subprocess.SubprocessError):
             pass
@@ -1548,9 +1602,10 @@ def nup_tool(argv, progress=None, need_zstd=True):
                       "Set up the shader extractor's Python under Setup (it has zstd), or "
                       "use Python 3.14.")
     tool = os.environ.get("O2N_NUP") or os.path.join(OWN_REPO, "tools", "host", "o2n_nup.py")
-    p = subprocess.Popen([py, "-I", "-u", tool] + argv + ["--json"], cwd=REPO,
+    p = subprocess.Popen([py, "-I", "-X", "utf8", "-u", tool] + argv + ["--json"], cwd=REPO,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace")
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                         **popen_kwargs())
     result, error = None, None
     for line in p.stdout:
         line = line.rstrip()
@@ -1758,7 +1813,7 @@ def cmd_setup_python(args):
             emit("log", level="info", text="%s: %s" % (name, " ".join(
                 os.path.basename(a) if os.path.isabs(a) else a for a in argv)))
             r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                               errors="replace", cwd=REPO)
+                               errors="replace", cwd=REPO, **popen_kwargs())
             out = (r.stdout + r.stderr).splitlines()
             for line in out:
                 if line.strip():
@@ -2002,7 +2057,14 @@ def write_job(folder, version=None, **fields):
     tmp = path + ".%d.tmp" % os.getpid()
     with open(tmp, "w") as f:
         json.dump(job, f, indent=1)
-    os.replace(tmp, path)
+    for attempt in range(10):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.02)
     return job
 
 
@@ -2216,7 +2278,7 @@ def uam_changed(folder, built):
     the uam was recorded goes by the work dir's tools.json, which names the
     uam of its last build."""
     uam = os.path.join(REPO, "external", "bin", "o2n-uam")
-    if os.name == "nt" and not os.path.isfile(uam) and os.path.isfile(uam + ".exe"):
+    if not os.path.isfile(uam) and os.path.isfile(uam + ".exe"):
         uam += ".exe"
     old, old_id = built.get("uam"), built.get("uam_id")
     if not old:
@@ -2233,7 +2295,7 @@ def read_tools_stamp(build_dir):
     """(uam hash, uam source id) of the work dir's last build, by its
     tools.json (o2n_shbuild.py); (None, None) without one."""
     try:
-        with open(os.path.join(build_dir, "tools.json")) as f:
+        with open(os.path.join(build_dir, "tools.json"), encoding="utf-8") as f:
             tools = json.load(f)
         return tools.get("uam") or None, tools.get("uam_id") or None
     except (OSError, ValueError, AttributeError):
@@ -2554,7 +2616,8 @@ def run_tool(folder, step, argv):
     emit("log", level="info", text=redact("%s: %s" % (step, " ".join(
         os.path.basename(a) if os.path.isabs(a) and a.endswith(".py") else a for a in argv))))
     p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True, errors="replace", cwd=REPO)
+                         stderr=subprocess.STDOUT, text=True, errors="replace", cwd=REPO,
+                         **popen_kwargs())
     last = ""
     for line in p.stdout:
         line = line.rstrip()
@@ -2671,7 +2734,7 @@ def cmd_job_run(args):
         else:
             if os.path.isfile(stamp_file):
                 os.unlink(stamp_file)
-            run_tool(folder, "extract", [vpy, "-I", extract, exefs, romfs, extract_dir])
+            run_tool(folder, "extract", [vpy, "-I", "-X", "utf8", extract, exefs, romfs, extract_dir])
             with open(stamp_file + ".tmp", "w") as f:
                 json.dump(want, f)
             os.replace(stamp_file + ".tmp", stamp_file)
@@ -2687,7 +2750,7 @@ def cmd_job_run(args):
         if found <= 0:
             raise Failure("no_shaders", "The extractor found no shaders in the dump.",
                           "It does not read this game's shader files yet.")
-        run_tool(folder, "build", [sys.executable, "-I", build, "--profile",
+        run_tool(folder, "build", [sys.executable, "-I", "-X", "utf8", build, "--profile",
                                    profile_dir(folder), "--pack", pack] + build_options() +
                  [extract_dir, build_dir])
         failed = 0
@@ -2788,7 +2851,8 @@ def cmd_job_stop(args):
     if not pid or not job_running(folder):
         return {"stopped": False}
     if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True,
+                       **popen_kwargs())
     else:
         import signal
         try:
@@ -2843,7 +2907,7 @@ def open_card(via):
     oc.Progress = CardProgress
     via = via or os.environ.get("O2N_VIA")
     try:
-        return sd, oc.open_card(via)
+        return sd, oc.open_card(via, card_tmpdir())
     except oc.CardError as e:
         # What helps depends on the way: FTP, USB or a card folder.
         way = (via or "ftp").strip()

@@ -56,6 +56,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -67,6 +68,16 @@ EXE = ".exe" if os.name == "nt" else ""
 PLAIN_LIBS = re.compile(r"^(linux-vdso\.so\.1|linux-gate\.so\.1|ld-linux[-\w.]*\.so\.\d|"
                         r"libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|"
                         r"libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$")
+# Standard DLLs present on every Windows 10/11 system.
+WIN_SYSTEM_DLLS = re.compile(
+    r"^(kernel32|kernelbase|ntdll|user32|gdi32|shell32|ole32|oleaut32|advapi32|ws2_32|"
+    r"bcrypt|bcryptprimitives|crypt32|comdlg32|comctl32|shlwapi|version|winmm|imm32|"
+    r"setupapi|opengl32|uxtheme|dwmapi|rpcrt4|secur32|iphlpapi|netapi32|userenv|"
+    r"powrprof|cfgmgr32|propsys|winhttp|wininet|psapi|dbghelp|cabinet|ncrypt|wintrust|wlanapi|"
+    r"mscoree|sspicli|"
+    r"msvcrt|ucrtbase|api-ms-win-[-\w.]+|ext-ms-win-[-\w.]+)\.dll$",
+    re.IGNORECASE,
+)
 
 
 def die(msg):
@@ -225,12 +236,17 @@ def hacbrewpack_source(out):
                        capture_output=True, text=True)
     when = time.gmtime(int(r.stdout.strip() or 0))[:6]
     readme = HBP_SOURCE_README.format(commit=commit, commit12=commit[:12], url=url, mbed=mbed)
+    extras = [("README.txt", readme.encode()),
+              ("build-hacbrewpack.sh",
+               open(os.path.join(ROOT, "scripts", "build-hacbrewpack.sh"), "rb").read()),
+              (os.path.basename(tar), open(tar, "rb").read())]
+    win_script = os.path.join(ROOT, "scripts", "build-windows.py")
+    if os.path.isfile(win_script):
+        extras.append(("build-windows.py", open(win_script, "rb").read()))
     with zipfile.ZipFile(path + ".tmp", "a", zipfile.ZIP_DEFLATED) as z:
-        for arc, data in (("README.txt", readme.encode()),
-                          ("build-hacbrewpack.sh",
-                           open(os.path.join(ROOT, "scripts", "build-hacbrewpack.sh"), "rb").read()),
-                          (os.path.basename(tar), open(tar, "rb").read())):
+        for arc, data in extras:
             zi = zipfile.ZipInfo(arc, when)
+            zi.create_system = 3
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o644 << 16
             z.writestr(zi, data)
@@ -264,6 +280,9 @@ def collect():
         need("external/bin/" + t + EXE, devkitpro_tool(t), "devkitPro's switch-tools")
     need("external/bin/o2n-uam" + EXE, os.path.join(ROOT, "external", "bin", "o2n-uam" + EXE),
          "make shader-tools")
+    if os.name == "nt":
+        need("external/bin/o2n-mtp.exe", os.path.join(ROOT, "external", "bin", "o2n-mtp.exe"),
+             "scripts/build-windows.py --mtp")
     xlate = os.path.join(ROOT, "external", "xlate")
     if not os.path.isfile(os.path.join(xlate, "o2n_xlate.dll")):
         die("external/xlate/o2n_xlate.dll is missing (make shader-tools)")
@@ -329,6 +348,81 @@ def check_libs(files):
             "\n(build on an older system without them, or --allow-libs for a local test)")
 
 
+def pe_imports(path):
+    """DLL names imported by a Windows PE32/PE32+ binary, or [] for non-PE files."""
+    try:
+        with open(path, "rb") as f:
+            d = f.read()
+    except OSError:
+        return []
+    if len(d) < 0x40 or d[:2] != b"MZ":
+        return []
+    pe = struct.unpack_from("<I", d, 0x3C)[0]
+    if pe + 24 > len(d) or d[pe:pe + 4] != b"PE\0\0":
+        return []
+    nsect = struct.unpack_from("<H", d, pe + 6)[0]
+    optsz = struct.unpack_from("<H", d, pe + 20)[0]
+    if pe + 24 + optsz > len(d) or optsz < 104:
+        return []
+    magic = struct.unpack_from("<H", d, pe + 24)[0]
+    dd_off = pe + 24 + (112 if magic == 0x20B else 96)
+    if dd_off + 16 > len(d):
+        return []
+    imp_rva, imp_size = struct.unpack_from("<II", d, dd_off + 8)
+    if not imp_rva or not imp_size:
+        return []
+    sects = []
+    soff = pe + 24 + optsz
+    for i in range(nsect):
+        if soff + i * 40 + 40 > len(d):
+            break
+        vsize, vrva, rsz, rptr = struct.unpack_from("<IIII", d, soff + i * 40 + 8)
+        sects.append((vrva, max(vsize, rsz), rptr))
+
+    def rva2off(rva):
+        for vrva, vsz, rptr in sects:
+            if vrva <= rva < vrva + vsz:
+                return rptr + (rva - vrva)
+        return None
+
+    ioff = rva2off(imp_rva)
+    if ioff is None:
+        return []
+    out = []
+    while ioff + 20 <= len(d):
+        orig, ts, fwd, name_rva, ft = struct.unpack_from("<IIIII", d, ioff)
+        if not orig and not ts and not fwd and not name_rva and not ft:
+            break
+        if name_rva:
+            no = rva2off(name_rva)
+            if no is not None:
+                end = d.find(b"\0", no)
+                if end > no:
+                    out.append(d[no:end].decode("ascii", "replace"))
+        ioff += 20
+    return out
+
+
+def check_win_libs(files):
+    """Windows: each PE binary links only WIN_SYSTEM_DLLS or DLLs beside it."""
+    bad = []
+    for rel, src in files:
+        imps = pe_imports(src)
+        if not imps:
+            continue
+        folder = os.path.dirname(os.path.abspath(src))
+        try:
+            beside = {n.lower() for n in os.listdir(folder)}
+        except OSError:
+            beside = set()
+        for dll in imps:
+            if not WIN_SYSTEM_DLLS.match(dll) and dll.lower() not in beside:
+                bad.append("%s links %s" % (rel, dll))
+    if bad:
+        die("not every Windows system has these:\n  " + "\n  ".join(bad) +
+            "\n(link statically or bundle the DLL beside it, or --allow-libs for a local test)")
+
+
 def licences(files):
     """Adds build/licenses/: the licence texts of what the toolkit holds,
     with their index (scripts/collect-licenses.py)."""
@@ -353,8 +447,12 @@ def main():
     ap.add_argument("--check", nargs="+", metavar="FILE")
     a = ap.parse_args()
     if a.check:
-        check_libs([(f, f) for f in a.check])
-        print("build-toolkit: %d file(s) run on Ubuntu 22.04 and newer" % len(a.check))
+        if os.name == "nt":
+            check_win_libs([(f, f) for f in a.check])
+            print("build-toolkit: %d file(s) link only Windows system or bundled DLLs" % len(a.check))
+        else:
+            check_libs([(f, f) for f in a.check])
+            print("build-toolkit: %d file(s) run on Ubuntu 22.04 and newer" % len(a.check))
         return
     a.out = os.path.abspath(a.out)  # git -C runs elsewhere
     commit = a.commit
@@ -368,6 +466,8 @@ def main():
     files = collect()
     if osn == "linux" and not a.allow_libs:
         check_libs(files)
+    elif osn == "windows" and not a.allow_libs:
+        check_win_libs(files)
     licences(files)
     os.makedirs(a.out, exist_ok=True)
     hbp_name, hbp = hacbrewpack_source(a.out)

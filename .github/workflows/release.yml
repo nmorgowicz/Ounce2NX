@@ -138,16 +138,8 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          export PATH="/c/Strawberry/c/bin:$PATH"
-          python scripts/build-windows.py deps
-          python scripts/build-windows.py uam
-          python scripts/build-windows.py xlate
-          python scripts/build-windows.py hacbrewpack
-          python scripts/build-toolkit.py --out dist
-      - name: Check the translator of the toolkit
-        shell: bash
-        run: |
-          export PATH="/c/Strawberry/c/bin:$PATH"
+          python scripts/build-windows.py --uam --hacbrewpack --mtp --xlate \
+            --toolkit --skip-switch-runtime
           external/xlate/o2n_xlate.exe selftest
       - uses: actions/upload-artifact@v4
         with:

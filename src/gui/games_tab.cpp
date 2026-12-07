@@ -610,8 +610,9 @@ void loadIcon(brls::Image* img, const std::string& path, std::string& stamp)
     std::string now;
     std::error_code ec;
     if (!path.empty()) {
-        auto sz = std::filesystem::file_size(path, ec);
-        auto mt = std::filesystem::last_write_time(path, ec);
+        auto fp = u8Path(path);
+        auto sz = std::filesystem::file_size(fp, ec);
+        auto mt = std::filesystem::last_write_time(fp, ec);
         if (!ec) {
             now = path + ":" + std::to_string(sz) + ":" +
                   std::to_string((long long)mt.time_since_epoch().count());
@@ -620,7 +621,7 @@ void loadIcon(brls::Image* img, const std::string& path, std::string& stamp)
     if (now != stamp) {
         stamp = now;
         if (!now.empty()) {
-            std::ifstream f(path, std::ios::binary);
+            std::ifstream f(u8Path(path), std::ios::binary);
             std::vector<unsigned char> data((std::istreambuf_iterator<char>(f)),
                                             std::istreambuf_iterator<char>());
             img->setImageFromMem(data.data(), (int)data.size());

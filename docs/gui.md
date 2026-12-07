@@ -1,7 +1,21 @@
 # The desktop app
 
 The desktop app takes a game from your dump to a title on the console and
-copies everything to the SD card. It runs on Linux and Windows.
+copies everything to the SD card. It runs natively on Windows (x86-64) and Linux.
+
+## Windows portable bundle
+
+`Ounce2NX-windows-x86_64.zip` is self-contained: unzip it anywhere and open
+`Ounce2NX.exe`. It carries the checkout, prebuilt Windows tools (`o2n-uam.exe`,
+`hacbrewpack.exe`, `npdmtool.exe`, `nacptool.exe`, `o2n-mtp.exe`, `o2n_xlate.exe`
+with its .NET runtime), the Switch runtime/settings app, and an embedded Python
+with `lz4` and `backports.zstd`.
+
+While `portable.txt` sits next to `Ounce2NX.exe`, all settings (`desktop.ini`),
+outputs, shader work files, and temporary files stay under `data/` beside the
+executable rather than `%APPDATA%` / `%LOCALAPPDATA%`. USB cable copying works
+natively via Windows Portable Devices (MTP). Optional: `ffmpeg` on `PATH` for
+re-encoding movies.
 
 ## AppImage
 
@@ -16,9 +30,10 @@ and later) and FUSE. Without FUSE, start it with
 gvfs-mtp (USB copies), and zenity or kdialog for file dialogs (without one,
 paths are typed).
 
-On Windows it is a native app: build it with `scripts\bootstrap.cmd`
-([README](../README.md#windows)); the page's features are the same. Wi-Fi
-and card-folder copies work; USB copying is Linux only.
+On Windows it is a native app: build it with `scripts\bootstrap.cmd`, or
+unzip the portable bundle from a release
+([README](../README.md#windows)); the page's features are the same, USB
+copying included.
 
 To run a build from source instead: `make gui` on Linux or
 `scripts\build-gui.cmd` on Windows, then
