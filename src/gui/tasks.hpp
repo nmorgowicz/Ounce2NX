@@ -76,6 +76,9 @@ class TaskListener
 void refreshDoctor();
 void refreshGames(); // also each game's state
 void refreshGame(const std::string& folder);
+// What the game's next shader build would reuse, before it starts or goes
+// on: its resolved work folder and the records' verdicts (protocol 1.12).
+void refreshPreflight(const std::string& folder);
 // The game's shader pack: built in the background by the engine; it goes on
 // when the app closes, and the app follows it again when it starts.
 void buildShaders(const std::string& folder);

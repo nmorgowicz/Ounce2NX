@@ -1166,7 +1166,7 @@ index 5dcbf3c..3715423 100644
     "FACE",
     "POINT_SIZE",
 diff --git a/mesa-imported/codegen/nv50_ir_ra.cpp b/mesa-imported/codegen/nv50_ir_ra.cpp
-index 6df2664..cfc4727 100644
+index 6df2664..0bca47a 100644
 --- a/mesa-imported/codegen/nv50_ir_ra.cpp
 +++ b/mesa-imported/codegen/nv50_ir_ra.cpp
 @@ -20,6 +20,7 @@
@@ -1177,7 +1177,18 @@ index 6df2664..cfc4727 100644
  #include "codegen/nv50_ir.h"
  #include "codegen/nv50_ir_target.h"
  
-@@ -118,12 +119,34 @@ RegisterSet::reset(DataFile f, bool resetMax)
+@@ -44,6 +45,10 @@ using std::tr1::unordered_map;
+ 
+ #define MAX_REGISTER_FILE_SIZE 256
+ 
++// Ounce2NX change: spill-and-retry rounds this compile has entered, over
++// every function (execFunc); --batch resets and reports it (source/main.cpp).
++unsigned long o2nRARounds = 0;
++
+ class RegisterSet
+ {
+ public:
+@@ -118,12 +123,34 @@ RegisterSet::reset(DataFile f, bool resetMax)
        fill[f] = -1;
  }
  
@@ -1212,7 +1223,7 @@ index 6df2664..cfc4727 100644
        unit[rf] = targ->getFileUnit(f);
        fill[rf] = -1;
        assert(last[rf] < MAX_REGISTER_FILE_SIZE);
-@@ -277,6 +300,9 @@ private:
+@@ -277,6 +304,9 @@ private:
        void handleScalarTexGM107(TexInstruction *);
  
        std::list<Instruction *> constrList;
@@ -1222,7 +1233,7 @@ index 6df2664..cfc4727 100644
  
        const Target *targ;
     };
-@@ -305,6 +331,9 @@ public:
+@@ -305,6 +335,9 @@ public:
     Symbol *assignSlot(const Interval&, const unsigned int size);
     Value *offsetSlot(Value *, const LValue *);
     inline int32_t getStackSize() const { return stackSize; }
@@ -1232,7 +1243,7 @@ index 6df2664..cfc4727 100644
  
  private:
     Function *func;
-@@ -666,9 +695,11 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
+@@ -666,9 +699,11 @@ RegAlloc::BuildIntervalsPass::visit(BasicBlock *bb)
  
     // remaining live-outs are live until end
     if (bb->getExit()) {
@@ -1247,7 +1258,7 @@ index 6df2664..cfc4727 100644
     }
  
     for (Instruction *i = bb->getExit(); i && i->op != OP_PHI; i = i->prev) {
-@@ -713,6 +744,10 @@ public:
+@@ -713,6 +748,10 @@ public:
  
     bool allocateRegisters(ArrayList& insns);
  
@@ -1258,7 +1269,7 @@ index 6df2664..cfc4727 100644
     void printNodeInfo() const;
  
  private:
-@@ -770,6 +805,7 @@ private:
+@@ -770,6 +809,7 @@ private:
     void buildRIG(ArrayList&);
     bool coalesce(ArrayList&);
     bool doCoalesce(ArrayList&, unsigned int mask);
@@ -1266,7 +1277,7 @@ index 6df2664..cfc4727 100644
     void calculateSpillWeights();
     bool simplify();
     bool selectRegisters();
-@@ -801,6 +837,11 @@ private:
+@@ -801,6 +841,11 @@ private:
     Function *func;
     Program *prog;
  
@@ -1278,7 +1289,7 @@ index 6df2664..cfc4727 100644
     struct RelDegree {
        uint8_t data[17][17];
  
-@@ -1163,12 +1204,56 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
+@@ -1163,12 +1208,56 @@ GCRA::RIG_Node::addRegPreference(RIG_Node *node)
  
  GCRA::GCRA(Function *fn, SpillCodeInserter& spill) :
     func(fn),
@@ -1335,7 +1346,7 @@ index 6df2664..cfc4727 100644
  GCRA::~GCRA()
  {
     if (nodes)
-@@ -1243,9 +1328,23 @@ GCRA::buildRIG(ArrayList& insns)
+@@ -1243,9 +1332,23 @@ GCRA::buildRIG(ArrayList& insns)
     }
  }
  
@@ -1359,7 +1370,7 @@ index 6df2664..cfc4727 100644
     for (unsigned int i = 0; i < nodeCount; ++i) {
        RIG_Node *const n = &nodes[i];
        if (!nodes[i].colors || nodes[i].livei.isEmpty())
-@@ -1257,7 +1356,23 @@ GCRA::calculateSpillWeights()
+@@ -1257,7 +1360,23 @@ GCRA::calculateSpillWeights()
        }
        LValue *val = nodes[i].getValue();
  
@@ -1384,7 +1395,7 @@ index 6df2664..cfc4727 100644
           int rc = 0;
           for (Value::DefIterator it = val->defs.begin();
                it != val->defs.end();
-@@ -1346,8 +1461,30 @@ GCRA::simplify()
+@@ -1346,8 +1465,30 @@ GCRA::simplify()
              }
           }
           if (isinf(bestScore)) {
@@ -1417,7 +1428,7 @@ index 6df2664..cfc4727 100644
           }
           simplifyNode(best);
        } else {
-@@ -1534,6 +1671,25 @@ GCRA::allocateRegisters(ArrayList& insns)
+@@ -1534,6 +1675,25 @@ GCRA::allocateRegisters(ArrayList& insns)
        goto out;
  
     ret = selectRegisters();
@@ -1443,7 +1454,7 @@ index 6df2664..cfc4727 100644
     if (!ret) {
        INFO_DBG(prog->dbgFlags, REG_ALLOC,
                 "selectRegisters failed, inserting spill code ...\n");
-@@ -1567,13 +1723,25 @@ GCRA::cleanup(const bool success)
+@@ -1567,13 +1727,25 @@ GCRA::cleanup(const bool success)
        if (lval->join == lval)
           continue;
  
@@ -1474,7 +1485,7 @@ index 6df2664..cfc4727 100644
        }
     }
  
-@@ -1593,6 +1761,38 @@ Symbol *
+@@ -1593,6 +1765,38 @@ Symbol *
  SpillCodeInserter::assignSlot(const Interval &livei, const unsigned int size)
  {
     SpillSlot slot;
@@ -1513,7 +1524,7 @@ index 6df2664..cfc4727 100644
     int32_t offsetBase = stackSize;
     int32_t offset;
     std::list<SpillSlot>::iterator pos = slots.end(), it = slots.begin();
-@@ -1757,6 +1957,17 @@ value_cmp(ValueRef *a, ValueRef *b) {
+@@ -1757,6 +1961,17 @@ value_cmp(ValueRef *a, ValueRef *b) {
  bool
  SpillCodeInserter::run(const std::list<ValuePair>& lst)
  {
@@ -1531,7 +1542,7 @@ index 6df2664..cfc4727 100644
     for (std::list<ValuePair>::const_iterator it = lst.begin(); it != lst.end();
          ++it) {
        LValue *lval = it->first->asLValue();
-@@ -1815,8 +2026,30 @@ SpillCodeInserter::run(const std::list<ValuePair>& lst)
+@@ -1815,8 +2030,30 @@ SpillCodeInserter::run(const std::list<ValuePair>& lst)
        }
  
        for (unordered_set<Instruction *>::const_iterator it = to_del.begin();
@@ -1564,7 +1575,7 @@ index 6df2664..cfc4727 100644
     }
  
     // TODO: We're not trying to reuse old slots in a potential next iteration.
-@@ -1854,6 +2087,12 @@ RegAlloc::execFunc()
+@@ -1854,6 +2091,12 @@ RegAlloc::execFunc()
  
     unsigned int i, retries;
     bool ret;
@@ -1577,7 +1588,7 @@ index 6df2664..cfc4727 100644
  
     if (!func->ins.empty()) {
        // Insert a nop at the entry so inputs only used by the first instruction
-@@ -1875,7 +2114,10 @@ RegAlloc::execFunc()
+@@ -1875,7 +2118,11 @@ RegAlloc::execFunc()
        goto out;
  
     // TODO: need to fix up spill slot usage ranges to support > 1 retry
@@ -1586,10 +1597,11 @@ index 6df2664..cfc4727 100644
 +   // spill-and-retry rounds. Each round spills to new slots (see the TODO
 +   // above), so more rounds cost local memory; not reviewed beyond that.
 +   for (retries = 0; retries < max_retries; ++retries) {
++      ++o2nRARounds;
        if (retries && (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC))
           INFO("Retry: %i\n", retries);
        if (prog->dbgFlags & NV50_IR_DEBUG_REG_ALLOC)
-@@ -1901,6 +2143,10 @@ RegAlloc::execFunc()
+@@ -1901,6 +2148,10 @@ RegAlloc::execFunc()
        ret = gcra.allocateRegisters(insns);
        if (ret)
           break; // success
@@ -1600,7 +1612,7 @@ index 6df2664..cfc4727 100644
     }
     INFO_DBG(prog->dbgFlags, REG_ALLOC, "RegAlloc done: %i\n", ret);
  
-@@ -1962,6 +2208,7 @@ bool
+@@ -1962,6 +2213,7 @@ bool
  RegAlloc::InsertConstraintsPass::exec(Function *ir)
  {
     constrList.clear();
@@ -1608,7 +1620,7 @@ index 6df2664..cfc4727 100644
  
     bool ret = run(ir, true, true);
     if (ret)
-@@ -2105,6 +2352,32 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
+@@ -2105,6 +2357,32 @@ RegAlloc::InsertConstraintsPass::condenseDefs(Instruction *insn,
     constrList.push_back(split);
  }
  
@@ -1641,7 +1653,7 @@ index 6df2664..cfc4727 100644
  void
  RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
                                                const int a, const int b)
-@@ -2116,6 +2389,40 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2116,6 +2394,40 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
        size += insn->getSrc(s)->reg.size;
     if (!size)
        return;
@@ -1682,7 +1694,7 @@ index 6df2664..cfc4727 100644
     LValue *lval = new_LValue(func, FILE_GPR);
     lval->reg.size = size;
  
-@@ -2134,6 +2441,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
+@@ -2134,6 +2446,8 @@ RegAlloc::InsertConstraintsPass::condenseSrcs(Instruction *insn,
     insn->putExtraSources(0, save);
  
     constrList.push_back(merge);
@@ -2133,6 +2145,115 @@ index ff4be26..a83eb46 100644
        case ir_binop_equal:   new_op = ir_binop_nequal;  break;
        case ir_binop_nequal:  new_op = ir_binop_equal;   break;
        case ir_binop_all_equal:   new_op = ir_binop_any_nequal;  break;
+diff --git a/mesa-imported/glsl/opt_copy_propagation_elements.cpp b/mesa-imported/glsl/opt_copy_propagation_elements.cpp
+index 0819099..000bab5 100644
+--- a/mesa-imported/glsl/opt_copy_propagation_elements.cpp
++++ b/mesa-imported/glsl/opt_copy_propagation_elements.cpp
+@@ -110,17 +110,22 @@ public:
+ 
+       /* TODO: Check write mask, and possibly not clear everything. */
+ 
+-      /* For any usage of our variable on the RHS, clear it out. */
+-      set_foreach(entry->dsts, set_entry) {
+-         ir_variable *dst_var = (ir_variable *)set_entry->key;
+-         acp_entry *dst_entry = pull_acp(dst_var);
+-         for (int i = 0; i < 4; i++) {
+-            if (dst_entry->rhs_element[i] == var)
+-               dst_entry->rhs_element[i] = NULL;
++      /* For any usage of our variable on the RHS, clear it out.
++       * Ounce2NX change: dsts is NULL while nothing uses the variable
++       * (see pull_acp), so an entry that never was an RHS carries none.
++       */
++      if (entry->dsts) {
++         set_foreach(entry->dsts, set_entry) {
++            ir_variable *dst_var = (ir_variable *)set_entry->key;
++            acp_entry *dst_entry = pull_acp(dst_var);
++            for (int i = 0; i < 4; i++) {
++               if (dst_entry->rhs_element[i] == var)
++                  dst_entry->rhs_element[i] = NULL;
++            }
++            if (dst_entry->rhs_full == var)
++               dst_entry->rhs_full = NULL;
++            _mesa_set_remove(entry->dsts, set_entry);
+          }
+-         if (dst_entry->rhs_full == var)
+-            dst_entry->rhs_full = NULL;
+-         _mesa_set_remove(entry->dsts, set_entry);
+       }
+    }
+ 
+@@ -150,7 +155,7 @@ public:
+       }
+ 
+       acp_entry *rhs_entry = pull_acp(rhs);
+-      _mesa_set_add(rhs_entry->dsts, lhs);
++      add_dst(rhs_entry, lhs);
+    }
+ 
+    void write_full(ir_variable *lhs, ir_variable *rhs)
+@@ -170,7 +175,7 @@ public:
+ 
+       lhs_entry->rhs_full = rhs;
+       acp_entry *rhs_entry = pull_acp(rhs);
+-      _mesa_set_add(rhs_entry->dsts, lhs);
++      add_dst(rhs_entry, lhs);
+ 
+       if (lhs->type->is_vector()) {
+          for (int i = 0; i < 4; i++) {
+@@ -193,7 +198,8 @@ public:
+ 
+       acp_entry *element = pull_acp(var);
+       assert(element);
+-      _mesa_set_remove_key(element->dsts, lhs);
++      if (element->dsts)
++         _mesa_set_remove_key(element->dsts, lhs);
+    }
+ 
+ private:
+@@ -223,25 +229,40 @@ private:
+          if (fallback_ht_entry) {
+             acp_entry *fallback_entry = (acp_entry *) fallback_ht_entry->data;
+             *entry = *fallback_entry;
+-            entry->dsts = _mesa_set_clone(fallback_entry->dsts, this);
++            entry->dsts = fallback_entry->dsts ?
++               _mesa_set_clone(fallback_entry->dsts, this) : NULL;
+             found = true;
+             break;
+          }
+       }
+ 
+       if (!found) {
+-         entry->dsts = _mesa_pointer_set_create(this);
++         entry->dsts = NULL;
+       }
+ 
+       return entry;
+    }
+ 
++   /* Ounce2NX change: most entries are never an RHS, so their dsts set
++    * stayed empty. Keeping it NULL until something is added saves the
++    * table allocation and destruction of every empty set: the copy
++    * propagation pass of a large shader created millions of them (a
++    * quarter of its time) whose only content was nothing.
++    */
++   void add_dst(acp_entry *entry, ir_variable *dst)
++   {
++      if (!entry->dsts)
++         entry->dsts = _mesa_pointer_set_create(this);
++      _mesa_set_add(entry->dsts, dst);
++   }
++
+    void
+    remove_from_dsts(ir_variable *var, ir_variable *to_remove)
+    {
+       acp_entry *entry = pull_acp(var);
+       assert(entry);
+-      _mesa_set_remove_key(entry->dsts, to_remove);
++      if (entry->dsts)
++         _mesa_set_remove_key(entry->dsts, to_remove);
+    }
+ 
+    /** Available Copy to Propagate table, from variable to the entry
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 index 8ee1094..da4ef79 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
@@ -2569,13 +2690,14 @@ index 5e940ca..ecd260c 100644
  			goto _fail;
  	}
 diff --git a/source/main.cpp b/source/main.cpp
-index 146e065..e695664 100644
+index 146e065..d448fe9 100644
 --- a/source/main.cpp
 +++ b/source/main.cpp
-@@ -1,6 +1,22 @@
+@@ -1,5 +1,28 @@
  #include "compiler_iface.h"
  #include <getopt.h>
- 
++#include <chrono>
++
 +// Ounce2NX change: --o2n-id prints the source this binary was built from:
 +// scripts/build-shader-tools.sh writes source/o2n_id.h with uam's commit and
 +// the hash of tools/shaders/uam/o2n-uam.patch (its stamp). Shader pack builds
@@ -2592,10 +2714,15 @@ index 146e065..e695664 100644
 +#define O2N_UAM_ID ""
 +#endif
 +
++// Ounce2NX change: the register allocator's rounds of the last compile, over
++// every function it allocated (nv50_ir_ra.cpp). --batch resets it before each
++// entry and prints it, with the entry's monotonic elapsed microseconds, in
++// the ==O2N-STATS line before ==O2N-END.
++namespace nv50_ir { extern unsigned long o2nRARounds; }
+ 
  static int usage(const char* prog)
  {
- 	fprintf(stderr,
-@@ -12,13 +28,145 @@ static int usage(const char* prog)
+@@ -12,13 +35,151 @@ static int usage(const char* prog)
  		"  -s, --stage=<name> Specifies the pipeline stage of the shader\n"
  		"                     (vert, tess_ctrl, tess_eval, geom, frag, comp)\n"
  		"  -v, --version      Displays version information\n"
@@ -2612,6 +2739,7 @@ index 146e065..e695664 100644
 +	static bool compile_one(const char* aStage, const char* aIn, const char* aOut,
 +				const char* aRaw, const char* aTgsi)
 +	{
++		nv50_ir::o2nRARounds = 0;
 +		if (!aStage)
 +		{
 +			fprintf(stderr, "Missing pipeline stage argument (--stage)\n");
@@ -2723,7 +2851,12 @@ index 146e065..e695664 100644
 +			}
 +			printf("==O2N-BEGIN %s\n", src);
 +			fflush(stdout);
++			const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 +			bool rc = compile_one(stage, src, dst, nullptr, nullptr);
++			const unsigned long long usec = (unsigned long long)
++				std::chrono::duration_cast<std::chrono::microseconds>(
++					std::chrono::steady_clock::now() - t0).count();
++			printf("==O2N-STATS %llu %lu\n", usec, nv50_ir::o2nRARounds);
 +			printf("==O2N-END %s %d\n", src, rc ? 0 : 1);
 +			fflush(stdout);
 +			n++;
@@ -2742,7 +2875,7 @@ index 146e065..e695664 100644
  
  	static struct option long_options[] =
  	{
-@@ -28,6 +176,8 @@ int main(int argc, char* argv[])
+@@ -28,6 +189,8 @@ int main(int argc, char* argv[])
  		{ "stage",   required_argument, NULL, 's' },
  		{ "help",    no_argument,       NULL, '?' },
  		{ "version", no_argument,       NULL, 'v' },
@@ -2751,7 +2884,7 @@ index 146e065..e695664 100644
  		{ NULL, 0, NULL, 0 }
  	};
  
-@@ -42,73 +192,23 @@ int main(int argc, char* argv[])
+@@ -42,73 +205,23 @@ int main(int argc, char* argv[])
  			case 's': stageName = optarg; break;
  			case '?': usage(argv[0]); return EXIT_SUCCESS;
  			case 'v': printf("%s - Built on %s %s\n", PACKAGE_STRING, __DATE__, __TIME__); return EXIT_SUCCESS;

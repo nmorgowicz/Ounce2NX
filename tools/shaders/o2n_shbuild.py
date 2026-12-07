@@ -76,12 +76,19 @@ tools/shaders/uam/changes.json), and every failed one or one built without
 'precise'; a change without a rule or a uam of no listed version compiles
 everything again (docs/usage.md, "Shader pack").
 
-Steps, in batches: the code and constant segment of each shader go to in/;
-the translator (tools/shaders/xlate) writes glsl/<key>.glsl and
-glsl/<key>.json; the GLSL is then kept gzip-compressed (glsl/<key>.glsl.gz,
-about a seventh of the size; read it with zcat) and the batch's in/ files
-are deleted. uam compiles each distinct GLSL source, unpacked to tmp/ for the
-compile, to dksh/<key>.dksh. uam runs without
+Steps, in chunks: the code and constant segments of a chunk's shaders go to
+one blob, in/<n>.bin (the translator reads each shader's segment at its
+offset: one file, not two per shader); the translator (tools/shaders/xlate)
+writes glsl/<key>.glsl and glsl/<key>.json; the GLSL is then kept
+gzip-compressed (glsl/<key>.glsl.gz, about a seventh of the size; read it
+with zcat) and the blob is deleted. Each chunk writes, translates and
+deletes on its own, up to -j chunks at once, so a slow chunk does not hold
+the next one's inputs back; its GLSL is compressed in parallel on a few
+threads (the translator's processes are single threaded). The front end
+asks the translator once (--protocol) whether it reads blobs; one that does
+not gets a file per shader, so an old translator is slower, never wrong.
+uam compiles each distinct GLSL source, unpacked to tmp/ for the compile,
+to dksh/<key>.dksh. uam runs without
 address space randomisation where setarch exists. The patched uam no longer
 orders anything by address (its uses lists did, and its scheduler read
 uninitialised memory), so this is only a safeguard. UAM_RA_RETRIES is 16 unless set
@@ -120,6 +127,7 @@ import concurrent.futures as cf
 import contextlib
 import gzip
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -194,6 +202,26 @@ def xlate_argv(dll):
     if os.path.isfile(exe) and any(os.path.isfile(os.path.join(d, n)) for n in RUNTIME_MARKS):
         return [exe]
     return ["dotnet", dll]
+
+
+XLATE_PROTOCOL = 2  # the jobs protocol this build writes (o2n_xlate --protocol)
+
+
+def translator_protocol(xlate):
+    """The translator's jobs protocol: 2 reads a chunk's input blob at each
+    job's code_off/c1_off, 1 (or one too old to answer) needs a file per
+    shader. Asked once per build: a translator that cannot answer takes the
+    old way, so an old binary is slower, never fed the wrong bytes."""
+    try:
+        r = subprocess.run(xlate_argv(xlate) + ["--protocol"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=60,
+                           **popen_kwargs())
+        m = re.fullmatch(r"\s*(\d+)\s*", r.stdout)
+        if r.returncode == 0 and m:
+            return int(m.group(1))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 1
 
 
 def file_hash(paths):
@@ -566,9 +594,9 @@ def wanted(opts, rows):
 
 
 def make_jobs(opts, rows, keys):
-    """The translator job for each key; its inputs, in/<key>.code
-    (instructions, SPH included) and in/<key>.c1 (the shader's own
-    constants), are written just before it is translated (write_inputs). NVN2
+    """The translator job for each key; its inputs, the instructions (SPH
+    included) and the shader's own constants, are written to a chunk's blob
+    just before it is translated (write_inputs). NVN2
     control section: +0x38 instruction length, +0x40 the c1 segment's start
     in the code area (it ends at +0x44, the code area's length), compute:
     +0x58 thread group, +0x64 shared memory, +0x68 local memory per thread,
@@ -643,35 +671,76 @@ def make_jobs(opts, rows, keys):
 
 
 def write_inputs(opts, jobs):
-    """in/<key>.code and in/<key>.c1 of each job, from the extraction."""
-    os.makedirs(os.path.join(opts.work, "in"), exist_ok=True)
+    """The jobs' inputs, from the extraction: one blob in/<n>.bin for a
+    translator of protocol 2, each job's code (instructions, SPH included)
+    at code_off/code_len and, when it has one, its c1 segment at
+    c1_off/c1_len; one in/<key>.code and in/<key>.c1 per shader for an older
+    translator. One file for a chunk instead of two per shader: creating,
+    opening and deleting thousands of small files was most of the input
+    overhead."""
+    proto = getattr(opts, "xlate_protocol", XLATE_PROTOCOL)
+    ind = os.path.join(opts.work, "in")
+    os.makedirs(ind, exist_ok=True)
     files = {}
-    try:
+
+    def rows():
         for j in jobs:
-            _st, part, off, nctl, ncode = opts.rows[j["key"]]
+            _st, part, src, nctl, ncode = opts.rows[j["key"]]
             f = files.get(part)
             if f is None:
                 f = files[part] = open(os.path.join(opts.extract, "parts", part), "rb")
-            f.seek(off)
-            ctl = f.read(nctl)
-            code = f.read(ncode)
-            ilen = struct.unpack_from("<I", ctl, 0x38)[0]
-            a, e = struct.unpack_from("<II", ctl, 0x40)
-            with open(j["code"], "wb") as g:
-                g.write(code[:ilen])
-            if "c1" in j:
-                with open(j["c1"], "wb") as g:
-                    g.write(code[a:e])
+            f.seek(src)
+            yield j, f.read(nctl), f.read(ncode)
+
+    def segment(j, field, path, g, off, data):
+        """Append data to g and point job[field] at its offset in path."""
+        j[field] = path
+        j[field + "_off"], j[field + "_len"] = off, len(data)
+        g.write(data)
+        return off + len(data)
+
+    try:
+        if proto >= 2:
+            blob = os.path.join(ind, "%d.bin" % next(BLOBS))
+            off = 0
+            with open(blob, "wb") as g:
+                for j, ctl, code in rows():
+                    ilen = struct.unpack_from("<I", ctl, 0x38)[0]
+                    a, e = struct.unpack_from("<II", ctl, 0x40)
+                    off = segment(j, "code", blob, g, off, code[:ilen])
+                    if "c1" in j:
+                        off = segment(j, "c1", blob, g, off, code[a:e])
+                    else:
+                        j.pop("c1_off", None)
+                        j.pop("c1_len", None)
+        else:
+            for j, ctl, code in rows():
+                ilen = struct.unpack_from("<I", ctl, 0x38)[0]
+                a, e = struct.unpack_from("<II", ctl, 0x40)
+                j["code"] = os.path.join(ind, j["key"] + ".code")
+                j.pop("code_off", None)
+                j.pop("code_len", None)
+                with open(j["code"], "wb") as g:
+                    g.write(code[:ilen])
+                if "c1" in j:
+                    j["c1"] = os.path.join(ind, j["key"] + ".c1")
+                    j.pop("c1_off", None)
+                    j.pop("c1_len", None)
+                    with open(j["c1"], "wb") as g:
+                        g.write(code[a:e])
+                else:
+                    j.pop("c1_off", None)
+                    j.pop("c1_len", None)
     finally:
         for f in files.values():
             f.close()
 
 
 def drop_inputs(jobs):
-    for j in jobs:
-        for p in (j["code"], j.get("c1")):
-            if p and os.path.exists(p):
-                os.unlink(p)
+    """The input blobs of jobs (one per chunk, shared by its jobs)."""
+    for p in {p for j in jobs for p in (j.get("code"), j.get("c1")) if p}:
+        if os.path.exists(p):
+            os.unlink(p)
 
 
 # --- GLSL, kept compressed ------------------------------------------------------
@@ -723,60 +792,120 @@ def save_jobs(opts, jobs, old=None):
 
 # --- translation ------------------------------------------------------------------
 
-BATCH = 300  # jobs per translator process and batch
+BATCH = 300  # jobs per translator process and chunk
+BLOBS = itertools.count()  # names the input blobs of chunks
+
+
+def chunk_jobs(jobs, j):
+    """jobs split into translator chunks: about BATCH jobs each, but as many
+    chunks per round as there are processes, so a partial last round is
+    still spread over every process (as the striped wave was), and no chunk
+    is larger than BATCH. The sizes differ by at most one job."""
+    m = len(jobs)
+    if m == 0:
+        return []
+    j = max(1, j)
+    c = min(m, j * -(-m // (BATCH * j)))
+    base, extra = divmod(m, c)
+    chunks, i = [], 0
+    for n in range(c):
+        k = base + (1 if n < extra else 0)
+        chunks.append(jobs[i:i + k])
+        i += k
+    return chunks
+
+
+def pack_workers(j):
+    """Threads that compress a chunk's GLSL: the translator's processes are
+    single threaded, so the cores they leave would otherwise idle while a
+    chunk's GLSL is compressed one file after another. Bounded to twice the
+    processes plus two, and to the cores."""
+    return max(1, min(os.cpu_count() or 2, 2 * j + 2))
 
 
 def translate(opts, jobs, fails):
-    """Runs the translator on jobs, in batches of J processes: their inputs
-    are written first, their GLSL compressed and their inputs deleted after.
+    """Runs the translator on jobs, one process per chunk of at most BATCH
+    jobs, up to opts.j chunks at once. A chunk writes its inputs, runs its
+    process and deletes the inputs on its own, so a slow chunk does not hold
+    another's inputs back (the wave barrier: every input written, every
+    process done, then every GLSL compressed). The GLSL of a finished chunk
+    is compressed on the pack threads, on the cores its process leaves.
     Fills fails with {key: (message, where)} and removes the keys it
     translated."""
     if not jobs:
         return
-    step = BATCH * opts.j
-    for b in range(0, len(jobs), step):
-        batch = jobs[b:b + step]
-        write_inputs(opts, batch)
-        try:
-            translate_batch(opts, batch, fails)
-        finally:
-            drop_inputs(batch)
-        pack_all_glsl(opts, [j["key"] for j in batch])
-        if len(jobs) > step:
-            print("o2n_shbuild: %stranslated %d of %d" % (
-                getattr(opts, "label", ""), min(b + step, len(jobs)), len(jobs)), flush=True)
-
-
-def translate_batch(opts, jobs, fails):
+    if getattr(opts, "xlate_protocol", None) is None:
+        opts.xlate_protocol = translator_protocol(opts.xlate)
+        if opts.xlate_protocol < XLATE_PROTOCOL:
+            print("o2n_shbuild: the translator at %s does not read input blobs: one input "
+                  "file per shader (rebuild the shader tools)" % opts.xlate, flush=True)
+    # Two server-GC heaps used ~266 MiB per process on the cold benchmark.
+    # Budget 512 MiB per worker including input and gzip buffers; keep the
+    # same 2 GiB of system headroom as the compiler. Always allow one job.
+    avail = free_memory()
+    j = max(1, min(opts.j, len(jobs)))
+    if avail:
+        j = min(j, max(1, (avail - (2 << 30)) // (512 << 20)))
+    chunks = chunk_jobs(jobs, j)
     gd = os.path.join(opts.work, "glsl")
     os.makedirs(gd, exist_ok=True)
-    n = min(opts.j, len(jobs))
-    chunks = [jobs[i::n] for i in range(n)]
+    lab = getattr(opts, "label", "")
+    step = BATCH * j
+    total, done, mark = len(jobs), 0, step
+    with cf.ThreadPoolExecutor(min(j, len(chunks))) as ex, \
+            cf.ThreadPoolExecutor(pack_workers(j)) as pack:
+        for keys, out in ex.map(lambda ch: translate_chunk(opts, ch, gd, pack), chunks):
+            for k in keys:
+                fails.pop(k, None)
+            fails.update(out)
+            done += len(keys)
+            if done == total or done >= mark:
+                mark = done + step
+                write_fails(opts, fails)
+                if total > step:
+                    print("o2n_shbuild: %stranslated %d of %d" % (lab, done, total),
+                          flush=True)
 
-    def run(i, chunk):
-        jp = os.path.join(opts.work, "xlate.%d.json" % i)
-        with open(jp, "w") as f:
-            json.dump(chunk, f)
+
+def translate_chunk(opts, jobs, gd, pack):
+    """One translator process for jobs: its inputs are written just before
+    it runs and deleted as soon as it returns, and the GLSL it wrote is
+    compressed right after, in parallel on pack. Returns (keys,
+    {key: (message, where)})."""
+    write_inputs(opts, jobs)
+    try:
+        out = run_translator(opts, jobs, gd)
+    finally:
+        drop_inputs(jobs)
+    for _ in pack.map(lambda j: pack_glsl(opts, j["key"]), jobs):
+        pass
+    return [j["key"] for j in jobs], out
+
+
+def run_translator(opts, jobs, gd):
+    """The translator on jobs (one process); the FAIL lines of its stderr as
+    {key: (message, where)}."""
+    jp = os.path.join(opts.work, "xlate.%d.json" % threading.get_ident())
+    with open(jp, "w") as f:
+        json.dump(jobs, f)
+    try:
         r = subprocess.run(xlate_argv(opts.xlate) + ["glsl", jp, gd] +
                            ([opts.host] if opts.host else []), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", **popen_kwargs())
-        os.unlink(jp)
-        out = {}
-        for line in r.stderr.splitlines():
-            if line.startswith("FAIL\t"):
-                _f, key, _st, msg, where = (line.split("\t") + [""] * 5)[:5]
-                out[key] = (msg, where)
-        if r.returncode not in (0, 1) and not out:
-            die("the translator failed: %s" % r.stderr.strip()[-500:])
-        return out
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(jp)
+    out = {}
+    for line in r.stderr.splitlines():
+        if line.startswith("FAIL\t"):
+            _f, key, _st, msg, where = (line.split("\t") + [""] * 5)[:5]
+            out[key] = (msg, where)
+    if r.returncode not in (0, 1) and not out:
+        die("the translator failed: %s" % r.stderr.strip()[-500:])
+    return out
 
-    with cf.ThreadPoolExecutor(n) as ex:
-        new = {}
-        for out in ex.map(lambda a: run(*a), enumerate(chunks)):
-            new.update(out)
-    for j in jobs:
-        fails.pop(j["key"], None)
-    fails.update(new)
+
+def write_fails(opts, fails):
     with open(os.path.join(opts.work, "xlate_fails.tsv"), "w") as f:
         for key, (msg, where) in sorted(fails.items()):
             f.write("%s\t%s\t%s\n" % (key, msg.replace("\t", " "), where.replace("\t", " ")))
@@ -1036,14 +1165,24 @@ class MemBudget:
 
 
 def parse_batch_output(text):
-    """{src path: (rc, error text)} out of one uam --batch run's output.
-    Lines outside a BEGIN/END pair (uam's own preamble) are ignored."""
+    """{src path: (rc, error text, seconds or None, allocation rounds or
+    None)} out of one uam --batch run's output. Lines outside a BEGIN/END
+    pair (uam's own preamble) are ignored. uam prints an optional
+    "==O2N-STATS <microseconds> <rounds>" line just before an END; an older
+    uam prints none, and then both values stay None (no time is made up)."""
     results = {}
-    cur, buf = None, []
+    cur, buf, stats = None, [], None
     for line in text.splitlines():
         if line.startswith("==O2N-BEGIN "):
-            cur = line[len("==O2N-BEGIN "):].strip()
-            buf = []
+            cur, buf, stats = line[len("==O2N-BEGIN "):].strip(), [], None
+        elif line.startswith("==O2N-STATS ") and cur is not None:
+            w = line[len("==O2N-STATS "):].split()
+            stats = None
+            if len(w) == 2:
+                try:
+                    stats = (int(w[0]) / 1e6, int(w[1]))
+                except ValueError:
+                    pass
         elif line.startswith("==O2N-END "):
             w = line[len("==O2N-END "):].strip().rsplit(" ", 1)
             if len(w) == 2:
@@ -1052,10 +1191,12 @@ def parse_batch_output(text):
                 if cur is not None and cur != src and err:
                     err = (cur + ": " + err[:200])
                 try:
-                    results[src] = (int(rc), err)
+                    rc = int(rc)
                 except ValueError:
-                    results[src] = (-1, line[:200])
-                cur, buf = None, []
+                    rc, err = -1, line[:200]
+                secs, rounds = stats if stats is not None else (None, None)
+                results[src] = (rc, err, secs, rounds)
+                cur, buf, stats = None, [], None
         elif cur is not None:
             buf.append(line)
     return results
@@ -1075,6 +1216,12 @@ class Compiler:
         self.changes = UamChanges(opts.uam, self.uam_id)
         self.kept = 0  # results of an earlier uam its changes do not reach
         self.kept_lock = threading.Lock()
+        # Outcome per distinct source, for the live progress line. compile_all
+        # counts these as it takes each result, so its counts never run ahead
+        # of the results it has: new/reused are successes; failed_new and
+        # failed_reused are failures (a cached failure is not also a reuse).
+        self.outcomes = {}
+        self.outcome_lock = threading.Lock()
         self.env = dict(os.environ)
         self.env.setdefault("UAM_RA_RETRIES", "16")
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
@@ -1127,39 +1274,88 @@ class Compiler:
         except subprocess.TimeoutExpired:
             return -1, "error: uam timeout after %d s" % self.opts.timeout
 
-    def compile(self, job):
+    def note_attempt(self, key, rc):
+        """Records a source this run actually handed to uam."""
+        with self.outcome_lock:
+            self.outcomes[key] = "new" if rc == 0 else "failed_new"
+
+    def note_reused(self, key, rc):
+        """Records a cached result. A cached failure is a failure, not also
+        a reuse: it was not attempted in this run."""
+        with self.outcome_lock:
+            self.outcomes[key] = "reused" if rc == 0 else "failed_reused"
+
+    def take_outcome(self, key):
+        """The outcome recorded for key, removed so a long build keeps only
+        results not yet taken."""
+        with self.outcome_lock:
+            return self.outcomes.pop(key, None)
+
+    def cached(self, key, glsl_hash, cap):
+        """The compile record's result for key, or None when it must be
+        compiled: the GLSL or register cap changed, the module is missing or
+        empty (a machine that stopped before the file reached the disk), or
+        the uam is another whose changes reach the source. Shared by the
+        single and batch paths, so both reuse exactly the same results."""
+        w = self.opts.work
+        dst = os.path.join(w, "dksh", key + ".dksh")
+        m = read_json(os.path.join(w, "comp", key + ".json"))
+        if not (isinstance(m, dict) and m.get("glsl") == glsl_hash and
+                m.get("maxreg", 0) == cap and "rc" in m and
+                (m["rc"] != 0 or nonempty(dst))):
+            return None
+        same = m.get("uam") == self.uam_hash
+        if not same:
+            data = read_glsl(self.opts, key)
+            if data is None or not self.changes.keeps(m, data, dst):
+                return None
+            with self.kept_lock:
+                self.kept += 1
+        if m["rc"] != 0:
+            # A failed result has no module: a stale one left by an older
+            # run must not reach the pack.
+            with contextlib.suppress(OSError):
+                os.unlink(dst)
+        self.note_reused(key, m["rc"])
+        return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
+
+    def compile(self, job, glsl_hash=None):
         """(key, rc, error, seconds, note) for one job; the result is kept in
         comp/<key>.json with the GLSL's hash, and reused while that matches
         and uam is the same, or the changes of a newer uam do not reach it
-        (UamChanges). uam reads the source unpacked to tmp/, deleted after."""
+        (UamChanges). glsl_hash comes from compile_all's dedupe, so a lookup
+        does not read or hash the source again. uam reads the source
+        unpacked to tmp/, deleted after."""
         key, st = job["key"], job["stage"]
         w = self.opts.work
-        data = read_glsl(self.opts, key)
         dst = os.path.join(w, "dksh", key + ".dksh")
         memo = os.path.join(w, "comp", key + ".json")
-        h = hashlib.sha1(data).hexdigest()
+        data = None
+        if glsl_hash is None:
+            glsl_hash = job.get("glsl_hash")
+        if glsl_hash is None:
+            data = read_glsl(self.opts, key)
+            glsl_hash = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
-        m = read_json(memo)
-        # A result that cannot be read, or a shader file left empty, is
-        # compiled again: a machine that stopped before they reached the
-        # disk (WSL shutting down) leaves such files.
-        if isinstance(m, dict) and m.get("glsl") == h and m.get("maxreg", 0) == cap and \
-                "rc" in m and (m["rc"] != 0 or nonempty(dst)):
-            same = m.get("uam") == self.uam_hash
-            if same or self.changes.keeps(m, data, dst):
-                if not same:
-                    with self.kept_lock:
-                        self.kept += 1
-                return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
+        hit = self.cached(key, glsl_hash, cap)
+        if hit is not None:
+            return hit
+        if data is None:
+            data = read_glsl(self.opts, key)
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
             f.write(data)
         try:
-            return self._compile(key, st, src, dst, memo, h, data, cap)
+            return self._compile(key, st, src, dst, memo, glsl_hash, data, cap)
         finally:
             os.unlink(src)
 
     def _compile(self, key, st, src, dst, memo, h, data, cap):
+        # A stale module must not pass for this compile's output if uam
+        # writes nothing (or dies before writing): remove it first, so a
+        # success is only believed when uam made the file.
+        with contextlib.suppress(OSError):
+            os.unlink(dst)
         t0 = time.time()
         rc, err = self.run(st, dst, src, cap)
         note = ""
@@ -1167,6 +1363,8 @@ class Compiler:
             npsrc = os.path.join(self.opts.work, "tmp", key + ".np.glsl")
             with open(npsrc, "w") as g:
                 g.write(PRECISE.sub("", data.decode(errors="replace")))
+            with contextlib.suppress(OSError):
+                os.unlink(dst)  # no partial module from the crashed run
             try:
                 rc2, err2 = self.run(st, dst, npsrc, cap)
             finally:
@@ -1176,53 +1374,77 @@ class Compiler:
                 rc, note = 0, "compiled without 'precise' (%s)" % last[:120]
             else:
                 err = err + "; without precise: " + err2[:300]
+        if rc == 0 and not nonempty(dst):
+            rc, err, note = -1, "uam reported ok but wrote no output", ""
         if rc != 0 and os.path.exists(dst):
             os.unlink(dst)
         self.write_memo(memo, h, rc, err[:2000], time.time() - t0, note, cap)
+        self.note_attempt(key, rc)
         return key, rc, err[:2000], round(time.time() - t0, 2), note
 
     def compile_batch(self, chunk):
         """One uam process for the whole chunk of reps (--batch): the
         process start (the compiler's tables) was most of the wall time at
-        one process per shader. chunk: the fields compile() needs, one
-        dict per rep, all prepared by compile_all. Returns the same tuples
-        as compile(). A rep the batch process died on is compiled singly,
-        so the precise-fallback and error text stay exact."""
-        t0 = time.time()
-        entries = []
-        lines = []
+        one process per shader. chunk: jobs, each carrying the GLSL hash and
+        size compile_all's dedupe found; the source is not read or hashed
+        again just to look a result up. Entries whose result is already
+        valid are returned without a process. Returns the same tuples as
+        compile(). A rep the batch process died on is compiled singly, so
+        the precise-fallback and error text stay exact."""
+        done, entries, lines = [], [], []
         for j in chunk:
             key, st = j["key"], j["stage"]
             w = self.opts.work
-            data = read_glsl(self.opts, key)
-            h = hashlib.sha1(data).hexdigest()
+            h = j.get("glsl_hash")
+            size = j.get("glsl_size")
+            data = None
+            if h is None:
+                data = read_glsl(self.opts, key)
+                h = hashlib.sha1(data).hexdigest()
+                size = len(data)
             cap = self.opts.maxregs.get(key, 0)
+            hit = self.cached(key, h, cap)
+            if hit is not None:
+                done.append(hit)
+                continue
+            if data is None:
+                data = read_glsl(self.opts, key)
+            if size is None:
+                size = len(data)
             src = os.path.join(w, "tmp", key + ".glsl")
             with open(src, "wb") as f:
                 f.write(data)
             dst = os.path.join(w, "dksh", key + ".dksh")
+            # A stale module must not pass for this compile's output: remove
+            # it first, so a success is only believed when uam made the file.
+            with contextlib.suppress(OSError):
+                os.unlink(dst)
             entries.append({"key": key, "st": st, "src": src, "dst": dst, "memo":
                             os.path.join(w, "comp", key + ".json"), "h": h, "cap": cap,
-                            "data": data, "dst_existed": os.path.exists(dst)})
+                            "size": size})
             lines.append(batch_line(st, cap, src, dst))
+        if not entries:
+            return done
         list_path = os.path.join(self.opts.work, "tmp", "batch.%d.lst" % threading.get_ident())
         with open(list_path, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
 
         # The batch compiles its shaders one at a time, so its memory peak
         # is the largest one: charging the sum throttled the whole pool.
-        need = max(compile_memory(len(e["data"])) for e in entries)
+        need = max(compile_memory(e["size"]) for e in entries)
         self.budget.take(need)
         try:
+            # stderr joins stdout so an entry's error lines stay between its
+            # BEGIN/END markers (separate pipes lost that order).
             r = subprocess.run([self.opts.uam, "--batch=" + list_path],
-                               capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=self.opts.timeout * len(entries) + 120,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, encoding="utf-8", errors="replace",
+                               timeout=self.opts.timeout * len(entries) + 120,
                                env=self.env, **popen_kwargs())
-            out = r.stdout + "\n" + r.stderr
-            results = parse_batch_output(out)
+            results = parse_batch_output(r.stdout or "")
         except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError) as e:
-            results = {e_src: (-1, "uam batch stopped: %s" % str(e)[:120])
-                       for e_src, _ in ((e["src"], None) for e in entries)}
+            results = {e["src"]: (-1, "uam batch stopped: %s" % str(e)[:120], None, None)
+                       for e in entries}
         finally:
             self.budget.give(need)
             for e in entries:
@@ -1235,33 +1457,42 @@ class Compiler:
             except OSError:
                 pass
 
-        done = []
         for e in entries:
-            rc, err = results.get(e["src"], (-1, "uam batch stopped before this shader"))
-            if rc == -1:
+            res = results.get(e["src"])
+            if res is None or res[0] == -1:
                 # The batch stopped before this shader (a crash mid-list, a
                 # timeout): compile it singly, where the precise-fallback
                 # and the crash handling stay exact.
                 try:
-                    done.append(self.compile({"key": e["key"], "stage": e["st"]}))
+                    done.append(self.compile({"key": e["key"], "stage": e["st"]}, e["h"]))
                     continue
                 except Exception:
-                    rc, err = -1, "uam batch stopped and single compile failed"
-            if rc == 0 and not os.path.exists(e["dst"]):
+                    rc, err, secs, rounds = -1, "uam batch stopped and single compile failed", \
+                        None, None
+            else:
+                rc, err, secs, rounds = res
+            if rc == 0 and not nonempty(e["dst"]):
                 rc, err = -1, "uam reported ok but wrote no output"
-            elif rc != 0 and os.path.exists(e["dst"]) and not e["dst_existed"]:
+            if rc != 0 and os.path.exists(e["dst"]):
                 os.unlink(e["dst"])
-            secs = round(time.time() - t0, 2)
-            self.write_memo(e["memo"], e["h"], rc, err[:2000], secs / len(entries), "", e["cap"])
-            done.append((e["key"], rc, err[:2000], secs / len(entries), ""))
+            self.note_attempt(e["key"], rc)
+            # secs/rounds come from uam's ==O2N-STATS line. An older uam
+            # prints none: no share of the batch's wall time is invented.
+            self.write_memo(e["memo"], e["h"], rc, err[:2000], secs, "", e["cap"], rounds)
+            done.append((e["key"], rc, err[:2000], 0.0 if secs is None else secs, ""))
         return done
 
-    def write_memo(self, memo, glsl_hash, rc, err, secs, note, cap):
+    def write_memo(self, memo, glsl_hash, rc, err, secs, note, cap, rounds=None):
         """The compile record (comp/<key>.json): reused while the GLSL and
         the register cap match and uam is the same or its changes do not
-        reach the shader."""
+        reach the shader. secs None (an older uam that printed no stats)
+        is left out rather than filled with a made-up time."""
         out = {"glsl": glsl_hash, "uam": self.uam_hash, "rc": rc, "err": err,
-               "secs": round(secs, 2), "note": note}
+               "note": note}
+        if secs is not None:
+            out["secs"] = round(secs, 2)
+        if rounds is not None:
+            out["rounds"] = int(rounds)
         if self.uam_id:
             out["uam_id"] = self.uam_id
         if cap:
@@ -1271,18 +1502,48 @@ class Compiler:
         os.replace(memo + ".tmp", memo)
 
 
+SAME_FAILURE_WARN = 3  # distinct sources with one diagnostic that warn
+
+
+def failure_line(err):
+    """The first line of a uam error that names the error, else its start."""
+    for ln in (err or "").splitlines():
+        if "rror" in ln:
+            return ln.strip()
+    return (err or "").strip()[:200]
+
+
+def compiled_line(lab, done, total, counts):
+    """A progress line the front end reads: outcomes kept apart, so a
+    cached failure is counted once as a failure, never also as an attempt
+    or a reuse. new counts this run's successes; attempted counts every
+    source this run compiled (new plus this run's failures)."""
+    return ("o2n_shbuild: %scompiled %d of %d (new %d, reused %d, failed %d; "
+            "%d attempted)" % (lab, done, total, counts["new"], counts["reused"],
+                               counts["failed"], counts["attempted"]))
+
+
 def compile_all(opts, comp, todo):
     """Each distinct GLSL source (and register cap) once, largest first,
-    copied to the keys that share it. comp: key -> (rc, err, secs, note)."""
+    copied to the keys that share it. comp: key -> (rc, err, secs, note).
+    The live line keeps new successes, reused results and failures apart;
+    several sources failing one way warn once and the rest keep building."""
     c = Compiler(opts)
     os.makedirs(os.path.join(opts.work, "tmp"), exist_ok=True)
     groups = collections.defaultdict(list)
-    size = {}
+    size, digest = {}, {}
     for j in todo:
-        data = read_glsl(opts, j["key"])
-        size[j["key"]] = len(data)
-        groups[(hashlib.sha1(data).hexdigest(), opts.maxregs.get(j["key"], 0))].append(j)
-    reps = sorted((g[0] for g in groups.values()), key=lambda j: -size[j["key"]])
+        k = j["key"]
+        data = read_glsl(opts, k)
+        digest[k] = hashlib.sha1(data).hexdigest()
+        size[k] = len(data)
+        groups[(digest[k], opts.maxregs.get(k, 0))].append(j)
+    # The group's first job is its representative; only it is submitted.
+    # Its digest and size come from this dedupe, so a cache lookup does not
+    # read or hash the source again (the bytes themselves are not kept).
+    reps = [dict(g[0], glsl_hash=digest[g[0]["key"]], glsl_size=size[g[0]["key"]])
+            for g in groups.values()]
+    reps.sort(key=lambda j: -j["glsl_size"])
     lab = getattr(opts, "label", "")
     print("o2n_shbuild: %s%d shaders, %d distinct GLSL sources (compiled once each; earlier "
           "results with the same source and uam are reused)" % (lab, len(todo), len(reps)),
@@ -1292,7 +1553,45 @@ def compile_all(opts, comp, todo):
     # order handed out (and a line per 1000) showed nothing for an hour or
     # more (12-03).
     done, shown = 0, time.monotonic()
-    print("o2n_shbuild: %scompiled 0 of %d" % (lab, len(reps)), flush=True)
+    counts = {"new": 0, "reused": 0, "failed": 0, "attempted": 0}
+    print(compiled_line(lab, 0, len(reps), counts), flush=True)
+    # A handful of sources failing one way is a uam limitation, not a
+    # reason to stop: say it once, as soon as the pattern is there, and
+    # let the rest build. Only this run's failures count (a reused failure
+    # was already reported by the run that made it).
+    stage_of = {j["key"]: j["stage"] for j in reps}
+    diag_counts, diag_stages = collections.Counter(), collections.defaultdict(set)
+    warned = False
+
+    def note_outcome(key, err):
+        nonlocal warned
+        outcome = c.take_outcome(key)
+        if outcome == "new":
+            counts["new"] += 1
+            counts["attempted"] += 1
+        elif outcome == "reused":
+            counts["reused"] += 1
+        elif outcome == "failed_new":
+            counts["failed"] += 1
+            counts["attempted"] += 1
+        elif outcome == "failed_reused":
+            counts["failed"] += 1
+        else:
+            return  # no result recorded: nothing to report
+        if warned or outcome != "failed_new":
+            return
+        diag = norm(failure_line(err))
+        diag_counts[diag] += 1
+        diag_stages[diag].add(stage_of.get(key, ""))
+        if diag_counts[diag] < SAME_FAILURE_WARN:
+            return
+        where = ", ".join(s for s in sorted(diag_stages[diag]) if s) or "unknown stage"
+        print("o2n_shbuild: %swarning: at least %d distinct shader sources failed the same "
+              "way (%s: %s); this uam cannot build them, so they are left out and the rest "
+              "of the build continues (failed.txt)" % (
+                  lab, diag_counts[diag], where, diag or "no diagnostic"), flush=True)
+        warned = True
+
     # One uam process per chunk of shaders (--batch), sized so that low-RAM
     # machines are not overwhelmed: the chunk takes its whole share of the
     # memory budget while it runs, so the budget throttles how many chunks
@@ -1312,21 +1611,25 @@ def compile_all(opts, comp, todo):
                 res = fu.result()
                 for key, rc, err, secs, note in res:
                     comp[key] = (rc, err, secs, note)
+                    note_outcome(key, err)
                 done += len(res)
                 now = time.monotonic()
                 if done == len(reps) or now - shown >= 2:
                     shown = now
-                    print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
+                    print(compiled_line(lab, done, len(reps), counts),
+                          flush=True)
     else:
         with cf.ThreadPoolExecutor(opts.j) as ex:
             for fu in cf.as_completed([ex.submit(c.compile, j) for j in reps]):
                 key, rc, err, secs, note = fu.result()
                 comp[key] = (rc, err, secs, note)
+                note_outcome(key, err)
                 done += 1
                 now = time.monotonic()
                 if done == len(reps) or now - shown >= 2:
                     shown = now
-                    print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
+                    print(compiled_line(lab, done, len(reps), counts),
+                          flush=True)
     if c.kept:
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
               "reach them (tools/shaders/uam/changes.json)" % (lab, c.kept, len(reps)),
@@ -1339,6 +1642,11 @@ def compile_all(opts, comp, todo):
             k = j["key"]
             if rc == 0:
                 shutil.copyfile(os.path.join(dk, rep + ".dksh"), os.path.join(dk, k + ".dksh"))
+            else:
+                # The source failed: a stale module of a copy must not reach
+                # the pack either.
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(dk, k + ".dksh"))
             comp[k] = (rc, err, 0.0, note)
 
 

@@ -2,10 +2,15 @@
 // through the Ryujinx shader translation library (third_party/ryujinx-shader), so that uam
 // can compile it for Maxwell. tools/shaders/o2n_shbuild.py writes the jobs and runs it.
 // Usage: o2n_xlate <glsl|spirv> <jobs.json> <out dir> [host.json]
+//        o2n_xlate --protocol   prints the jobs protocol it reads (2: the
+//                    code/c1 offsets into a chunk's input blob; 1, an older
+//                    translator: a file per shader, which it cannot say).
 //   jobs: [{ "key", "stage": "vs|ps|cs|gs|hs|ds", "code": file (0x80-byte SPH + 128-bit
 //            instructions for graphics; instructions for compute), "c1": file (the c1
 //            constant segment), "stage_bank": n, "nvn2_cs": [..], "local": [x, y, z], "lmem": n,
 //            "shared": bytes }]
+//          "code_off"/"code_len" and "c1_off"/"c1_len" (with "code"/"c1" naming a
+//          blob) read that segment instead: one file for a whole chunk.
 //   host:  optional 4th argument, a JSON object {"QueryHostSupportsX": bool, ...} that
 //          overrides the library's default host answers.
 //   out:  <key>.glsl or <key>.spv, and <key>.json (bindings and the translator's notes).
@@ -18,6 +23,37 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
+
+sealed class Inputs : IDisposable
+{
+    readonly Dictionary<string, FileStream> _open = new();
+    // The bytes of job[field]; a blob segment when the job carries its offset
+    // (write_inputs writes one blob per chunk), else the whole file.
+    public byte[] Read(JsonObject job, string field)
+    {
+        string path = (string)job[field];
+        if (job[field + "_off"] is not JsonNode offNode) return File.ReadAllBytes(path);
+        // A bad length must fail this job, not read the next job's bytes as
+        // this one's: the segment has to lie inside the blob.
+        if (job[field + "_len"] is not JsonNode lenNode)
+            throw new InvalidDataException($"{field}_off without {field}_len for {path}");
+        long off = (long)offNode, len = (long)lenNode;
+        if (!_open.TryGetValue(path, out FileStream f))
+            _open[path] = f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (off < 0 || len < 0 || off + len > f.Length)
+            throw new InvalidDataException(
+                $"{field} segment +{off:X}+{len:X} past the {f.Length:X}-byte blob {path}");
+        byte[] buf = new byte[(int)len];
+        f.Position = off;
+        f.ReadExactly(buf, 0, (int)len);
+        return buf;
+    }
+    public void Dispose()
+    {
+        foreach (FileStream f in _open.Values) f.Dispose();
+        _open.Clear();
+    }
+}
 
 sealed class Accessor : IGpuAccessor
 {
@@ -32,10 +68,9 @@ sealed class Accessor : IGpuAccessor
 
     readonly byte[] _c1;
     readonly JsonObject _host;
-    public Accessor(byte[] code, JsonObject job, JsonObject host)
+    public Accessor(byte[] code, byte[] c1, JsonObject job, JsonObject host)
     {
-        _code = code; _job = job; _host = host;
-        _c1 = job["c1"] is JsonNode c ? File.ReadAllBytes((string)c) : Array.Empty<byte>();
+        _code = code; _c1 = c1; _job = job; _host = host;
     }
     bool H(string name, bool dflt) => _host != null && _host[name] is JsonNode n ? (bool)n : dflt;
     // The GLSL goes to uam, whose nvc0 backend flushes denormal inputs of graphics-stage float comparisons.
@@ -170,6 +205,12 @@ sealed class Accessor : IGpuAccessor
 
 static class Program
 {
+    // The jobs format this build reads. 1: "code"/"c1" name the file of that
+    // shader; 2: they name a chunk's blob and the job carries code_off/code_len
+    // and c1_off/c1_len. o2n_shbuild.py asks with --protocol and writes the
+    // old way for a translator that does not answer 2.
+    const int JobsProtocol = 2;
+
     static ShaderStage StageOf(string s) => s switch
     {
         "vs" => ShaderStage.Vertex, "ps" => ShaderStage.Fragment, "cs" => ShaderStage.Compute,
@@ -183,6 +224,11 @@ static class Program
         {
             return HalfLaneTest.Run() | PredLutTest.Run();
         }
+        if (args.Length == 1 && args[0] == "--protocol")
+        {
+            Console.WriteLine(JobsProtocol);
+            return 0;
+        }
 
         bool glsl = args[0] == "glsl";
         var jobs = JsonNode.Parse(File.ReadAllText(args[1])).AsArray();
@@ -190,13 +236,15 @@ static class Program
         string outDir = args[2];
         Directory.CreateDirectory(outDir);
         int ok = 0, bad = 0;
+        using var inputs = new Inputs();
         foreach (JsonObject job in jobs)
         {
             string key = (string)job["key"], stage = (string)job["stage"];
             try
             {
-                byte[] code = File.ReadAllBytes((string)job["code"]);
-                var acc = new Accessor(code, job, host) { Glsl = glsl };
+                byte[] code = inputs.Read(job, "code");
+                byte[] c1 = job["c1"] is JsonNode ? inputs.Read(job, "c1") : Array.Empty<byte>();
+                var acc = new Accessor(code, c1, job, host) { Glsl = glsl };
                 var flags = TranslationFlags.Ampere | (stage == "cs" ? TranslationFlags.Compute : 0) |
                             (Environment.GetEnvironmentVariable("O2N_DEBUGMODE") == "1" ? TranslationFlags.DebugMode : 0);
                 var opts = new TranslationOptions(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv,

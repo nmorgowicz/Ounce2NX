@@ -47,6 +47,21 @@
 	 "id": "e68dbc7fc44a6c43",
 	 "what": "uam --batch: several shaders per process; the driver, not the codegen",
 	 "rule": []
+	},
+	{
+	 "id": "a852c727e52e386c",
+	 "what": "the same source as the next entry, built with the earlier MSYS stamp formula (sha256sum printed '*')",
+	 "rule": []
+	},
+	{
+	 "id": "8238ce8ea6e01cac",
+	 "what": "uam --batch prints ==O2N-STATS <microseconds> <allocator rounds> before each ==O2N-END; the driver, not the codegen",
+	 "rule": []
+	},
+	{
+	 "id": "942c07f6147fda9d",
+	 "what": "the GLSL copy propagation pass allocates no empty 'dsts' sets, so a build is faster; not the codegen",
+	 "rule": []
 	}
  ]
 }

@@ -595,7 +595,8 @@ int run(const std::vector<std::string>& args, Call call)
     }
     // The questions the pages ask on their own show only when they say
     // something; what the user started shows at once.
-    static const char* quiet[] = { "doctor", "games", "state", "job-status", "hello" };
+    static const char* quiet[] = { "doctor", "games", "state", "preflight", "job-status",
+                                   "hello" };
     bool isQuiet = false;
     for (const char* q : quiet) {
         isQuiet = isQuiet || (!args.empty() && args[0] == q);

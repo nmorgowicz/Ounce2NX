@@ -82,6 +82,13 @@ Commands:
                               the pack) become o2n_shbuild.py's -j,
                               --mem-gib, --best-of-two and --fix-pack;
                               unset: its defaults
+  preflight <folder>          what a shader pack build would reuse, before
+                              it starts: the resolved work folder and, from
+                              the records there and the tools now, whether
+                              the dump and extractor, the translator and the
+                              compiler are unchanged (and what is made again:
+                              "new", "unchanged", "changed", "compatible",
+                              "incompatible" or "unknown")
   job-watch <folder>          follow that build until it ends
   job-status <folder>         its state; job-stop <folder> stops it
 
@@ -123,8 +130,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
-PROTOCOL = "1.11"
+PROTOCOL = "1.12"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWN_REPO = os.path.dirname(os.path.dirname(HERE))
 SCRIPTS = os.path.join(OWN_REPO, "scripts")
@@ -2327,6 +2335,229 @@ def keep_built_uam(folder, build_dir):
         write_job(folder, built=dict(built, uam=uam, **({"uam_id": uam_id} if uam_id else {})))
 
 
+# --- what a shader pack build would reuse ---------------------------------
+#
+# The front end asks before it starts or resumes a build: the resolved work
+# folder and, from the records there and the tools now, what is kept and
+# what is made again. It reads stamps and records only: never the shaders
+# themselves (a game may have 130,000 of them), and the heavy tool hashing
+# stays in this background command, not on the front end's UI thread.
+
+def read_record(path):
+    """(value, present) of a work folder's JSON record: value is None when
+    it is missing or cannot be read (a machine that stopped before it
+    reached the disk), and present says which."""
+    if not os.path.isfile(path):
+        return None, False
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f), True
+    except (OSError, ValueError):
+        return None, True
+
+
+def shader_uam():
+    """The patched uam binary the shader build runs (o2n-uam.exe on Windows)."""
+    uam = os.path.join(REPO, "external", "bin", "o2n-uam")
+    if not os.path.isfile(uam) and os.path.isfile(uam + ".exe"):
+        uam += ".exe"
+    return uam
+
+
+def shader_tools():
+    """The tools a shader build uses now, as o2n_shbuild.py records them:
+    {"uam", "uam_id", "xlate", "extract"}, or None when one cannot be read
+    (missing, or not this checkout's)."""
+    extract, _, _ = tool_paths()
+    uam = shader_uam()
+    xlate = os.path.join(REPO, "external", "xlate", "o2n_xlate.dll")
+    if not (os.path.isfile(uam) and os.path.isfile(xlate)):
+        return None
+    try:
+        tools = shbuild_mod().tool_hashes(
+            types.SimpleNamespace(uam=uam, xlate=xlate, host=None))
+    except Exception:  # a broken checkout: no advice rather than no state
+        return None
+    tools["extract"] = file_hash(extract)
+    return tools if tools.get("extract") else None
+
+
+def extract_verdict(stamp, present, complete, extractor, dump_same):
+    """(state, text) for the found shaders: "new", "unchanged", "changed"
+    or "unknown". stamp: the extraction record (stamp.json); present:
+    whether there is one; complete: whether its outputs (summary.txt and
+    shaders.tsv) are there; extractor: the current extractor's hash, or
+    None; dump_same: whether its recorded dump and modules are this game's
+    now."""
+    if not present:
+        return "new", "The shaders are found from the dump first."
+    if not complete:
+        return "unknown", ("The extraction here is incomplete: the shaders are "
+                           "found again.")
+    if not isinstance(stamp, dict) or not extractor:
+        return "unknown", ("The extraction's record cannot be read: the shaders "
+                           "are found again.")
+    if stamp.get("extractor") != extractor:
+        return "changed", "The shader extractor changed: the shaders are found again."
+    if not dump_same:
+        return "changed", "The dump or its modules changed: the shaders are found again."
+    return "unchanged", ("The dump and the shader extractor are unchanged: the found "
+                         "shaders are reused.")
+
+
+def translate_verdict(record, present, tools, started=False):
+    """(state, text) for the translated shaders: "new", "unchanged",
+    "changed" or "unknown". started: the work folder has a build from
+    before (a missing record then means work that cannot be trusted)."""
+    if not present:
+        if started:
+            return "unknown", ("The last build's translator record is missing: every "
+                               "shader is translated again.")
+        return "new", "The shaders are translated for the first time."
+    if not isinstance(record, dict) or tools is None:
+        return "unknown", ("The translation record cannot be read: translated shaders "
+                           "are reused where they are valid.")
+    if record.get("xlate") != tools.get("xlate"):
+        return "changed", "The shader translator changed: every shader is translated again."
+    return "unchanged", "The shader translator is unchanged: translated shaders are reused."
+
+
+def compile_verdict(record, present, tools, changes, started=False):
+    """(state, text) for the compiled shaders: "new", "unchanged",
+    "compatible" (only the shaders the new compiler's changes reach are
+    compiled again), "incompatible" (every shader is) or "unknown".
+    changes: shbuild's UamChanges for the current compiler, or None.
+    started: the work folder has a build from before (a missing record then
+    means compiled shaders whose compiler is unknown)."""
+    if not present:
+        if started:
+            return "unknown", ("The last build's compiler record is missing: compiled "
+                               "shaders are reused where their records match.")
+        return "new", "The shaders are compiled for the first time."
+    if not isinstance(record, dict) or tools is None:
+        return "unknown", ("The compilation record cannot be read: compiled shaders "
+                           "are reused where they are valid.")
+    old = record.get("uam")
+    if not old:
+        return "unknown", ("The compilation record names no compiler: compiled shaders "
+                           "are reused where they are valid.")
+    if old == tools.get("uam"):
+        return "unchanged", "The shader compiler is unchanged: compiled shaders are reused."
+    if changes is None:
+        return "unknown", ("The shader compiler's changes cannot be read: every shader "
+                           "is compiled again.")
+    try:
+        steps = changes.steps(changes.id_of(old, record.get("uam_id")))
+    except Exception:  # a broken checkout: no advice rather than no state
+        steps = None
+    if steps is None:
+        return "incompatible", ("The shader compiler changed and its version is not "
+                                "known: every shader is compiled again.")
+    if any(steps):
+        return "compatible", ("The shader compiler changed: only the shaders its "
+                              "changes reach are compiled again (and those that failed).")
+    return "unchanged", ("The shader compiler changed, but none of its changes reach "
+                         "a shader: compiled shaders are reused.")
+
+
+def preflight_state(extract, translate, compile):
+    """The one word for the whole preview: "new", "unchanged",
+    "extract_changed", "translator_changed", "compiler_compatible",
+    "compiler_incompatible" or "unknown"."""
+    if extract == "new" and translate == "new" and compile == "new":
+        return "new"
+    if translate == "changed":
+        return "translator_changed"
+    if compile == "incompatible":
+        return "compiler_incompatible"
+    if compile == "compatible":
+        return "compiler_compatible"
+    if "unknown" in (extract, translate, compile):
+        return "unknown"
+    if extract in ("new", "changed"):
+        return "extract_changed"
+    return "unchanged"
+
+
+def preflight_lines(extract, translate, compile, texts):
+    """The preview's lines, most useful first: what is made again, and
+    whether other work is reused."""
+    states = (extract, translate, compile)
+    if all(s == "new" for s in states):
+        return ["Nothing is built here yet: this build finds, translates and "
+                "compiles the shaders."]
+    lines = [t for s, t in zip(states, texts) if s != "unchanged"]
+    if not lines:
+        return ["The dump, shader extractor, translator and compiler are unchanged: "
+                "the build continues with the work already done."]
+    if any(s == "unchanged" for s in states):
+        lines.append("Work already done that is still valid is reused.")
+    return lines
+
+
+def shader_preflight(folder):
+    """What a build of this game's shader pack would reuse: its resolved
+    work folder, the pack it would write, and the records' verdicts."""
+    info = game_info(folder)
+    d = job_dir(folder)
+    work_exists = os.path.isdir(d)
+    extract_dir = os.path.join(d, "extract")
+    build_dir = os.path.join(d, "build")
+    pack_target = profile_mod().pack_path(folder, work_version(folder)) or \
+        os.path.join(d, "shaders.pack")
+    stamp, stamp_present = read_record(os.path.join(extract_dir, "stamp.json"))
+    record, record_present = read_record(os.path.join(build_dir, "tools.json"))
+    started = os.path.isdir(build_dir)
+    # The tools are hashed only when there is a record to judge them by:
+    # a first build has nothing to reuse, so the preview stays instant.
+    tools = shader_tools() if (stamp_present or record_present) else None
+
+    complete = (os.path.isfile(os.path.join(extract_dir, "summary.txt")) and
+                os.path.isfile(os.path.join(extract_dir, "shaders.tsv")))
+    if not info["local"].get("exefs"):
+        extract = ("new", "Choose the game's dump first: the shaders are found after it.")
+    else:
+        try:
+            dump_same = bool(stamp_present and isinstance(stamp, dict) and
+                             same_dump(stamp.get("dump"), info))
+        except Exception:  # an unreadable dump: no promise either way
+            dump_same = False
+        extract = extract_verdict(stamp, stamp_present, complete,
+                                  (tools or {}).get("extract"), dump_same)
+
+    translate = translate_verdict(record, record_present, tools, started)
+    changes = None
+    if tools is not None:
+        try:
+            changes = shbuild_mod().UamChanges(shader_uam(), tools.get("uam_id", ""))
+        except Exception:  # a broken checkout: the verdict stays unknown
+            changes = None
+    compile = compile_verdict(record, record_present, tools, changes, started)
+
+    state = preflight_state(extract[0], translate[0], compile[0])
+    texts = (extract[1], translate[1], compile[1])
+    return {
+        "work": d,
+        "work_root": work_root(),
+        "work_exists": work_exists,
+        "pack_target": pack_target,
+        "game": {"folder": info["folder"], "name": info["name"],
+                 "dump": info["local"].get("exefs") or "",
+                 "modules": bool(info["loads_modules"] and have_modules(info))},
+        "state": state,
+        "extract": {"state": extract[0], "text": extract[1]},
+        "translate": {"state": translate[0], "text": translate[1]},
+        "compile": {"state": compile[0], "text": compile[1]},
+        "lines": preflight_lines(extract[0], translate[0], compile[0], texts),
+    }
+
+
+def cmd_preflight(args):
+    if len(args) != 1:
+        raise Failure("usage", "usage: preflight <folder>")
+    return shader_preflight(args[0])
+
+
 def pack_state(info, folder):
     """(ok, detail, failed) of the game's shader pack: built by the app from
     this dump and these modules, or chosen by hand."""
@@ -2613,14 +2844,35 @@ PROGRESS = [
      "Part 1 of 3, finding the shaders"),
     (re.compile(r"o2n_shbuild: translated (\d+) of (\d+)"), "translate", "shaders",
      "Part 2 of 3, translating"),
-    (re.compile(r"o2n_shbuild: compiled (\d+) of (\d+)"), "compile", "sources",
+    (re.compile(r"o2n_shbuild: compiled (\d+) of (\d+)(?: \(new (\d+), reused (\d+), "
+                r"failed (\d+); (\d+) attempted\))?"), "compile", "sources",
      "Part 3 of 3, compiling"),
     # o2n_shbuild's second version of each shader (without one translator step)
     (re.compile(r"o2n_shbuild: second version: translated (\d+) of (\d+)"), "translate", "shaders",
      "Part 3 of 3, second version: translating"),
-    (re.compile(r"o2n_shbuild: second version: compiled (\d+) of (\d+)"), "compile", "sources",
+    (re.compile(r"o2n_shbuild: second version: compiled (\d+) of (\d+)(?: \(new (\d+), "
+                r"reused (\d+), failed (\d+); (\d+) attempted\))?"), "compile", "sources",
      "Part 3 of 3, second version: compiling"),
 ]
+
+
+def progress_text(text, m):
+    """The progress line's text, with o2n_shbuild's compile outcomes when
+    the line carries them. A line from an older o2n_shbuild has none and
+    keeps its plain text."""
+    if m.re.groups >= 6 and m.group(3) is not None:
+        return "%s: %s new, %s reused, %s failed (%s attempted)" % (
+            text, m.group(3), m.group(4), m.group(5), m.group(6))
+    return text
+
+
+def parse_progress(line):
+    """(task, done, total, unit, text) for a progress line, else None."""
+    for pat, task, unit, text in PROGRESS:
+        m = pat.search(line)
+        if m:
+            return task, int(m.group(1)), int(m.group(2)), unit, progress_text(text, m)
+    return None
 
 
 def run_tool(folder, step, argv):
@@ -2636,14 +2888,14 @@ def run_tool(folder, step, argv):
         if not line:
             continue
         last = line
-        for pat, task, unit, text in PROGRESS:
-            m = pat.search(line)
-            if m:
-                emit("progress", task=task, done=int(m.group(1)), total=int(m.group(2)),
-                     unit=unit, text=text)
-                break
+        ev = parse_progress(line)
+        if ev is not None:
+            task, done, total, unit, text = ev
+            emit("progress", task=task, done=done, total=total, unit=unit, text=text)
         else:
-            emit("log", level="info", text=redact(line))
+            level = "warn" if re.match(r"o2n_shbuild: (?:second version: )?warning:",
+                                       line) else "info"
+            emit("log", level=level, text=redact(line))
     rc = p.wait()
     if rc != 0:
         raise Failure("tool_failed", redact("%s stopped (exit %d): %s" % (step, rc, last)),
@@ -3160,6 +3412,7 @@ COMMANDS = {
     "adopt-local": cmd_adopt_local,
     "setup-python": cmd_setup_python,
     "shaders": cmd_shaders,
+    "preflight": cmd_preflight,
     "job-run": cmd_job_run,
     "job-status": cmd_job_status,
     "job-watch": cmd_job_watch,

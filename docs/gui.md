@@ -57,9 +57,17 @@ To run a build from source instead: `make gui` on Linux or
      game, install the title, let it run for a minute (without a shader pack
      the screen stays black), then **Fetch the modules**.
   4. **Shader pack**: extracts, translates and compiles the game's shaders.
-     **Stop** and **Continue** pick up where it stopped. After an app update
-     whose shader compiler changes some of the pack's shaders, the step
-     opens again: the new build compiles only those.
+     **Stop** and **Continue** pick up where it stopped. Before it starts or
+     goes on, the step shows the work folder it will use (the resolved path,
+     including a portable or chosen one) and what the next build reuses:
+     the found shaders, the translation and the compilation are each kept
+     while the dump, extractor, translator and compiler that made them are
+     unchanged. A new translator translates every shader again; a new
+     compiler compiles only the shaders its changes reach, or every shader
+     when its version is unknown. While compiling, the progress says how
+     many sources are new, reused and failed. After an app update whose
+     shader compiler changes some of the pack's shaders, the step opens
+     again: the new build compiles only those.
   5. **Copy to the console**: what was copied, and what changed since.
      **Copy what changed** sends only that.
 

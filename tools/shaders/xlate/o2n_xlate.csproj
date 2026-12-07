@@ -7,6 +7,11 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>disable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- The translator builds large GLSL strings; server GC on a fixed two
+         heaps (runtimeconfig.template.json) and no tiered JIT cut its time on
+         a real chunk by about half, with output unchanged. -->
+    <TieredCompilation>false</TieredCompilation>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
     <RyuSrc Condition="'$(RyuSrc)' == ''">$(MSBuildThisFileDirectory)../../../third_party/ryujinx-shader</RyuSrc>
   </PropertyGroup>
   <ItemGroup>

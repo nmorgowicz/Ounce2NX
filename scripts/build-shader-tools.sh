@@ -95,10 +95,13 @@ fi
 
 mkdir -p "$ROOT/external/bin"
 
-# A hash of the files a part is built from.
+# A hash of the files a part is built from. sha256sum --text prints the
+# same "<hash>  <path>" line under MSYS as on Linux (MSYS otherwise prints
+# "*" for binary mode), so this formula and scripts/build-windows.py's
+# canonical stamp_of agree.
 stamp_of() {
     { echo "$UAM_COMMIT"; find "$@" -type f -not -path '*/bin/*' -not -path '*/obj/*' \
-          -not -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum | sed "s|$ROOT/||"; } |
+          -not -path '*/__pycache__/*' -not -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum --text | sed "s|$ROOT/||"; } |
         sha256sum | cut -c1-16
 }
 stale() { # <output> <stamp file> <stamp>

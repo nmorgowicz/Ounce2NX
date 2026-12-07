@@ -674,6 +674,13 @@ bool canAddGames()
     return protocolMinor() >= 10;
 }
 
+// The engine can say what a shader build would reuse, before it starts
+// (preflight: protocol 1.12).
+bool hasPreflight()
+{
+    return protocolMinor() >= 12;
+}
+
 // The name a dump folder suggests for its game: the folder's own name (the
 // one a version or exefs folder picked is in), its first letter capital.
 std::string nameFor(const std::string& path)
@@ -857,7 +864,8 @@ class GamesTab : public brls::Box
             fillList();
         } else {
             fillGame();
-            // Read again: a drive may have been connected since.
+            // Read again: a drive may have been connected since. Its end
+            // also asks for the shader step's preview.
             if (!running("state:" + folder)) {
                 refreshGame(folder);
             }
@@ -895,6 +903,9 @@ class GamesTab : public brls::Box
                    isCardTask(key)) {
             // Another game's copy, or a card task of the Console page:
             // the card is busy, so this game's card buttons wait.
+            if (folderOf(key) == open && key.rfind("state:", 0) == 0) {
+                refreshPreflight(open);
+            }
             fillGame();
         }
     }
@@ -2161,15 +2172,22 @@ class GamesTab : public brls::Box
         const json::Value& job = st["job"];
         std::string js         = job["state"].str();
         const Task& watch      = task(s.task);
-        std::string work       = tidy(st["work"].str());
-        bool waits             = step["waits"].size() > 0;
+        // What the next build would reuse (preflight, protocol 1.12): the
+        // resolved work folder and the records' verdicts. Shown before the
+        // build starts, so the button waits for the first answer.
+        const Task& preview = task("preflight:" + open);
+        bool previewKnown = hasPreflight() && preview.ran && preview.ok &&
+                            preview.result.has("work");
+        bool previewWaiting = hasPreflight() && (preview.running || !preview.ran);
+        std::string work = previewKnown ? preview.result["work"].str() : st["work"].str();
+        bool waits       = step["waits"].size() > 0;
         s.buttons[0]->setLabel(js == "stopped" || js == "failed" ? "Continue"
                                : done                           ? "Build again"
                                                                 : "Build the pack");
-        enable(s.buttons[0], !busy && !blocked && !waits);
+        enable(s.buttons[0], !busy && !blocked && !waits && !previewWaiting);
         enable(s.buttons[1], !busy); // a ready pack needs no tools
-        if (!js.empty()) {
-            showPath = st["work"].str();
+        if (previewKnown ? preview.result["work_exists"].truthy() : !js.empty()) {
+            showPath = work;
         }
         // The lines here stay while a build runs (it would move the steps
         // below); what is only true for a while goes to the status line.
@@ -2189,11 +2207,29 @@ class GamesTab : public brls::Box
             detail += "\nTakes hours and about 25 GB.";
         }
         // The work folder: the extraction and the build; the pack goes
-        // there too, or into the output folder (Setup).
-        std::string target = st["pack_target"].str();
-        detail += "\nWork folder: " + work;
+        // there too, or into the output folder (Setup). It is shown as the
+        // engine resolved it (the real folder), not shortened.
+        std::string target = previewKnown && preview.result.has("pack_target")
+                                 ? preview.result["pack_target"].str()
+                                 : st["pack_target"].str();
+        if (!work.empty()) {
+            detail += "\nWork folder: " + work;
+        }
+        if (previewKnown) {
+            const json::Value& lines = preview.result["lines"];
+            for (size_t i = 0; i < lines.size(); i++) {
+                std::string line = tidy(lines[i].str());
+                if (!line.empty()) {
+                    detail += "\n" + line;
+                }
+            }
+        } else if (previewWaiting && passing.empty() && !waits) {
+            passing = "Checking what this build reuses…";
+        } else if (hasPreflight() && preview.ran && !preview.ok) {
+            detail += "\nThe work folder could not be checked: " + tidy(preview.error);
+        }
         std::string current = st["game"]["local"]["shader_pack"].str();
-        if (!target.empty() && tidy(dirName(target)) != work && tidy(target) != tidy(current)) {
+        if (!target.empty() && dirName(target) != work && tidy(target) != tidy(current)) {
             detail += "\nA new pack is written to " + tidy(target) + ".";
         }
         enable(s.work, !busy);

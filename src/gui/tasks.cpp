@@ -320,4 +320,14 @@ void refreshGame(const std::string& folder)
         }
     }, false, true);
 }
+
+void refreshPreflight(const std::string& folder)
+{
+    // An engine before 1.12 has no preflight: the page shows the work
+    // folder from state alone. A change while one runs asks for another,
+    // so the answer is never older than the change that asked for it.
+    if (protocolMinor() >= 12) {
+        startWith("preflight:" + folder, { "preflight", folder }, nullptr, false, true);
+    }
+}
 }
