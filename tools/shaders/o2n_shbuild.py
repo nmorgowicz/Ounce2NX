@@ -40,6 +40,10 @@ options:
                   Without it the parts are written and that fix pack removed
   -j N            translator and uam processes at once (default: every CPU
                   thread but two, at least one)
+  --batch-jobs N  shaders one uam process compiles before the next (the
+                  process start was most of the wall time; default 8, and
+                  it shrinks on its own when memory is tight; 0: one
+                  process per shader)
   --timeout S     seconds per uam compile (default 3600)
   --mem-gib N     memory the uam compiles may use at once (default: the
                   memory free when the build starts, less 2 GiB). Each
@@ -378,6 +382,7 @@ class Opts:
         self.maxregs = {}
         self.j = default_jobs()
         self.timeout, self.mem = 3600, None
+        self.batch_jobs = 8  # shaders per uam process; 0: one process each
         self.uam = default_uam_path()
         self.xlate = os.path.join(ROOT, "external", "xlate", "o2n_xlate.dll")
         pos = []
@@ -406,6 +411,8 @@ class Opts:
                     self.part_mib = v
                 elif a == "-j":
                     self.j = int(v)
+                elif a == "--batch-jobs":
+                    self.batch_jobs = int(v)
                 elif a == "--timeout":
                     self.timeout = int(v)
                 elif a == "--mem-gib":
@@ -1028,6 +1035,32 @@ class MemBudget:
             self.cond.notify_all()
 
 
+def parse_batch_output(text):
+    """{src path: (rc, error text)} out of one uam --batch run's output.
+    Lines outside a BEGIN/END pair (uam's own preamble) are ignored."""
+    results = {}
+    cur, buf = None, []
+    for line in text.splitlines():
+        if line.startswith("==O2N-BEGIN "):
+            cur = line[len("==O2N-BEGIN "):].strip()
+            buf = []
+        elif line.startswith("==O2N-END "):
+            w = line[len("==O2N-END "):].strip().rsplit(" ", 1)
+            if len(w) == 2:
+                src, rc = w[0], w[1]
+                err = "\n".join(buf).strip()
+                if cur is not None and cur != src and err:
+                    err = (cur + ": " + err[:200])
+                try:
+                    results[src] = (int(rc), err)
+                except ValueError:
+                    results[src] = (-1, line[:200])
+                cur, buf = None, []
+        elif cur is not None:
+            buf.append(line)
+    return results
+
+
 class Compiler:
     def __init__(self, opts):
         self.opts = opts
@@ -1040,6 +1073,28 @@ class Compiler:
         self.env.setdefault("UAM_RA_RETRIES", "16")
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
         self.budget = MemBudget(opts.mem if opts.mem else free_memory() - (2 << 30))
+        self.batch = self.probe_batch()
+
+    def probe_batch(self):
+        """True when this uam knows --batch (a list of shaders, one process):
+        an empty list compiles nothing and exits 0. One-time probe."""
+        if not self.opts.batch_jobs:
+            return False
+        probe = os.path.join(self.opts.work, "tmp", "batch.probe")
+        try:
+            os.makedirs(os.path.dirname(probe), exist_ok=True)
+            with open(probe, "w") as f:
+                f.write("# probe\n")
+            r = subprocess.run([self.opts.uam, "--batch=" + probe], capture_output=True,
+                               text=True, timeout=60, **popen_kwargs())
+            return r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+        finally:
+            try:
+                os.unlink(probe)
+            except OSError:
+                pass
 
     @contextlib.contextmanager
     def slot(self, src):
@@ -1117,8 +1172,88 @@ class Compiler:
                 err = err + "; without precise: " + err2[:300]
         if rc != 0 and os.path.exists(dst):
             os.unlink(dst)
-        out = {"glsl": h, "uam": self.uam_hash, "rc": rc, "err": err[:2000],
-               "secs": round(time.time() - t0, 2), "note": note}
+        self.write_memo(memo, h, rc, err[:2000], time.time() - t0, note, cap)
+        return key, rc, err[:2000], round(time.time() - t0, 2), note
+
+    def compile_batch(self, chunk):
+        """One uam process for the whole chunk of reps (--batch): the
+        process start (the compiler's tables) was most of the wall time at
+        one process per shader. chunk: the fields compile() needs, one
+        dict per rep, all prepared by compile_all. Returns the same tuples
+        as compile(). A rep the batch process died on is compiled singly,
+        so the precise-fallback and error text stay exact."""
+        t0 = time.time()
+        entries = []
+        lines = []
+        for j in chunk:
+            key, st = j["key"], j["stage"]
+            w = self.opts.work
+            data = read_glsl(self.opts, key)
+            h = hashlib.sha1(data).hexdigest()
+            cap = self.opts.maxregs.get(key, 0)
+            src = os.path.join(w, "tmp", key + ".glsl")
+            with open(src, "wb") as f:
+                f.write(data)
+            dst = os.path.join(w, "dksh", key + ".dksh")
+            entries.append({"key": key, "st": st, "src": src, "dst": dst, "memo":
+                            os.path.join(w, "comp", key + ".json"), "h": h, "cap": cap,
+                            "data": data, "dst_existed": os.path.exists(dst)})
+            lines.append("%s\t%d\t%s\t%s" % (st, cap, src, dst))
+        list_path = os.path.join(self.opts.work, "tmp", "batch.%d.lst" % threading.get_ident())
+        with open(list_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+
+        need = sum(compile_memory(len(e["data"])) for e in entries)
+        self.budget.take(need)
+        try:
+            r = subprocess.run([self.opts.uam, "--batch=" + list_path],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=self.opts.timeout * len(entries) + 120,
+                               env=self.env, **popen_kwargs())
+            out = r.stdout + "\n" + r.stderr
+            results = parse_batch_output(out)
+        except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError) as e:
+            results = {e_src: (-1, "uam batch stopped: %s" % str(e)[:120])
+                       for e_src, _ in ((e["src"], None) for e in entries)}
+        finally:
+            self.budget.give(need)
+            for e in entries:
+                try:
+                    os.unlink(e["src"])
+                except OSError:
+                    pass
+            try:
+                os.unlink(list_path)
+            except OSError:
+                pass
+
+        done = []
+        for e in entries:
+            rc, err = results.get(e["src"], (-1, "uam batch stopped before this shader"))
+            if rc == -1:
+                # The batch stopped before this shader (a crash mid-list, a
+                # timeout): compile it singly, where the precise-fallback
+                # and the crash handling stay exact.
+                try:
+                    done.append(self.compile({"key": e["key"], "stage": e["st"]}))
+                    continue
+                except Exception:
+                    rc, err = -1, "uam batch stopped and single compile failed"
+            if rc == 0 and not os.path.exists(e["dst"]):
+                rc, err = -1, "uam reported ok but wrote no output"
+            elif rc != 0 and os.path.exists(e["dst"]) and not e["dst_existed"]:
+                os.unlink(e["dst"])
+            secs = round(time.time() - t0, 2)
+            self.write_memo(e["memo"], e["h"], rc, err[:2000], secs / len(entries), "", e["cap"])
+            done.append((e["key"], rc, err[:2000], secs / len(entries), ""))
+        return done
+
+    def write_memo(self, memo, glsl_hash, rc, err, secs, note, cap):
+        """The compile record (comp/<key>.json): reused while the GLSL and
+        the register cap match and uam is the same or its changes do not
+        reach the shader."""
+        out = {"glsl": glsl_hash, "uam": self.uam_hash, "rc": rc, "err": err,
+               "secs": round(secs, 2), "note": note}
         if self.uam_id:
             out["uam_id"] = self.uam_id
         if cap:
@@ -1126,7 +1261,6 @@ class Compiler:
         with open(memo + ".tmp", "w") as f:
             json.dump(out, f)
         os.replace(memo + ".tmp", memo)
-        return key, rc, out["err"], out["secs"], note
 
 
 def compile_all(opts, comp, todo):
@@ -1151,15 +1285,40 @@ def compile_all(opts, comp, todo):
     # more (12-03).
     done, shown = 0, time.monotonic()
     print("o2n_shbuild: %scompiled 0 of %d" % (lab, len(reps)), flush=True)
-    with cf.ThreadPoolExecutor(opts.j) as ex:
-        for fu in cf.as_completed([ex.submit(c.compile, j) for j in reps]):
-            key, rc, err, secs, note = fu.result()
-            comp[key] = (rc, err, secs, note)
-            done += 1
-            now = time.monotonic()
-            if done == len(reps) or now - shown >= 2:
-                shown = now
-                print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
+    # One uam process per chunk of shaders (--batch), sized so that low-RAM
+    # machines are not overwhelmed: the chunk takes its whole share of the
+    # memory budget while it runs, so the budget throttles how many chunks
+    # run at once, and a small budget simply waits more. A machine with
+    # less than 1 GiB free right now, or --batch-jobs 0, or an older uam
+    # without --batch, gets one process per shader as before.
+    k = max(1, min(opts.batch_jobs, max(1, (c.budget.total // (128 << 20))
+                                           if c.budget.total > 0 else opts.batch_jobs)))
+    if free_memory() and free_memory() < (1 << 30):
+        k = 1
+    if c.batch and k > 1:
+        chunks = [reps[i:i + k] for i in range(0, len(reps), k)]
+        print("o2n_shbuild: %s%d uam process(es) of up to %d shaders each" % (lab, len(chunks), k),
+              flush=True)
+        with cf.ThreadPoolExecutor(opts.j) as ex:
+            for fu in cf.as_completed([ex.submit(c.compile_batch, ch) for ch in chunks]):
+                res = fu.result()
+                for key, rc, err, secs, note in res:
+                    comp[key] = (rc, err, secs, note)
+                done += len(res)
+                now = time.monotonic()
+                if done == len(reps) or now - shown >= 2:
+                    shown = now
+                    print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
+    else:
+        with cf.ThreadPoolExecutor(opts.j) as ex:
+            for fu in cf.as_completed([ex.submit(c.compile, j) for j in reps]):
+                key, rc, err, secs, note = fu.result()
+                comp[key] = (rc, err, secs, note)
+                done += 1
+                now = time.monotonic()
+                if done == len(reps) or now - shown >= 2:
+                    shown = now
+                    print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
     if c.kept:
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
               "reach them (tools/shaders/uam/changes.json)" % (lab, c.kept, len(reps)),

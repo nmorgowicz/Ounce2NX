@@ -12,6 +12,7 @@ games/*/copied.json
 build/
 app/build/
 dist/
+portable.txt
 .tools/
 .tmp/
 *.elf

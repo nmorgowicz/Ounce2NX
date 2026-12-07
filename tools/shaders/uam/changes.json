@@ -33,10 +33,20 @@
         {"glsl": "\\b(dFdy|dFdyFine|dFdyCoarse|interpolateAtOffset)\\s*\\("}
       ]
     },
-    {
-      "id": "6f5c8745a605bd60",
-      "what": "uam --o2n-id prints the source id",
-      "rule": []
-    }
-  ]
+	{
+	 "id": "6f5c8745a605bd60",
+	 "what": "uam --o2n-id prints the source id",
+	 "rule": []
+	},
+	{
+	 "id": "e3bcebb9df01c9c4",
+	 "what": "the same source, built on Windows (its stamp formula differed)",
+	 "rule": []
+	},
+	{
+	 "id": "e68dbc7fc44a6c43",
+	 "what": "uam --batch: several shaders per process; the driver, not the codegen",
+	 "rule": []
+	}
+ ]
 }

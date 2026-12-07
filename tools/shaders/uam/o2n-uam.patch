@@ -2569,7 +2569,7 @@ index 5e940ca..ecd260c 100644
  			goto _fail;
  	}
 diff --git a/source/main.cpp b/source/main.cpp
-index 146e065..480f508 100644
+index 146e065..e695664 100644
 --- a/source/main.cpp
 +++ b/source/main.cpp
 @@ -1,6 +1,22 @@
@@ -2595,23 +2595,163 @@ index 146e065..480f508 100644
  static int usage(const char* prog)
  {
  	fprintf(stderr,
-@@ -12,6 +28,7 @@ static int usage(const char* prog)
+@@ -12,13 +28,145 @@ static int usage(const char* prog)
  		"  -s, --stage=<name> Specifies the pipeline stage of the shader\n"
  		"                     (vert, tess_ctrl, tess_eval, geom, frag, comp)\n"
  		"  -v, --version      Displays version information\n"
+-		, prog);
 +		"  --o2n-id           Displays the source identity (Ounce2NX)\n"
- 		, prog);
++		"  --batch=<file>     Compiles a list, one \"stage cap src out\" line each;\n"
++		"                     prints ==O2N-BEGIN/-END markers per entry (Ounce2NX)\n"		, prog);
  	return EXIT_FAILURE;
  }
-@@ -28,6 +45,7 @@ int main(int argc, char* argv[])
+ 
++	// Ounce2NX change: the compile of one shader, shared by the single-file
++	// path and --batch. Returns false on failure; the error text goes to
++	// stderr.
++	static bool compile_one(const char* aStage, const char* aIn, const char* aOut,
++				const char* aRaw, const char* aTgsi)
++	{
++		if (!aStage)
++		{
++			fprintf(stderr, "Missing pipeline stage argument (--stage)\n");
++			return false;
++		}
++		if (!aOut && !aRaw && !aTgsi)
++		{
++			fprintf(stderr, "No output file specified\n");
++			return false;
++		}
++		pipeline_stage stage;
++		if (0) ((void)0);
++#define TEST_STAGE(_str,_val) else if (strcmp(aStage,(_str))==0) stage = (_val)
++		TEST_STAGE("vert", pipeline_stage_vertex);
++		TEST_STAGE("tess_ctrl", pipeline_stage_tess_ctrl);
++		TEST_STAGE("tess_eval", pipeline_stage_tess_eval);
++		TEST_STAGE("geom", pipeline_stage_geometry);
++		TEST_STAGE("frag", pipeline_stage_fragment);
++		TEST_STAGE("comp", pipeline_stage_compute);
++#undef TEST_STAGE
++		else
++		{
++			fprintf(stderr, "Unrecognized pipeline stage: `%s'\n", aStage);
++			return false;
++		}
++
++		FILE* fin = fopen(aIn, "rb");
++		if (!fin)
++		{
++			fprintf(stderr, "Could not open input file: %s\n", aIn);
++			return false;
++		}
++
++		fseek(fin, 0, SEEK_END);
++		long fsize = ftell(fin);
++		rewind(fin);
++
++		char* glsl_source = new char[fsize+1];
++		size_t got = fread(glsl_source, 1, fsize, fin);
++		fclose(fin);
++		glsl_source[got] = 0;
++
++		DekoCompiler compiler{stage};
++		bool rc = compiler.CompileGlsl(glsl_source);
++		delete[] glsl_source;
++
++		if (!rc)
++			return false;
++
++		if (aOut)
++			compiler.OutputDksh(aOut);
++
++		if (aRaw)
++			compiler.OutputRawCode(aRaw);
++
++		if (aTgsi)
++			compiler.OutputTgsi(aTgsi);
++
++		return true;
++	}
++
++	// Ounce2NX change: --batch compiles a whole list in this process. A
++	// shader pack build starts uam once per shader, and each process start
++	// (the compiler's tables, the driver) was most of the wall time. Each
++	// line of the list: "stage<TAB>cap<TAB>src<TAB>dst"; cap 0 uses uam's
++	// own register limit, else O2N_UAM_MAXREG=cap for that entry. An
++	// entry's errors go to stderr between ==O2N-BEGIN/-END markers on
++	// stdout; the END line carries the exit status (0 ok). One bad line or
++	// a failed compile does not stop the rest.
++	static int run_batch(const char* listFile)
++	{
++		FILE* f = fopen(listFile, "r");
++		if (!f)
++		{
++			fprintf(stderr, "Could not open batch list: %s\n", listFile);
++			return EXIT_FAILURE;
++		}
++		static char line[16384];
++		unsigned long n = 0, bad = 0;
++		while (fgets(line, sizeof(line), f))
++		{
++			line[strcspn(line, "\r\n")] = 0;
++			static char stage[32], cap[32], src[1024], dst[1024];
++			stage[0] = cap[0] = src[0] = dst[0] = 0;
++			if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
++				continue;
++			char* fields[4] = { stage, cap, src, dst };
++			size_t field_sizes[4] = { sizeof(stage), sizeof(cap), sizeof(src), sizeof(dst) };
++			int nf = 0;
++			char* p = line;
++			while (nf < 4)
++			{
++				char* tab = strchr(p, '\t');
++				size_t len = (tab ? (size_t)(tab - p) : strlen(p));
++				if (len >= field_sizes[nf])
++					len = field_sizes[nf] - 1;
++				memcpy(fields[nf], p, len);
++				fields[nf][len] = 0;
++				nf++;
++				if (!tab)
++					break;
++				p = tab + 1;
++			}
++			if (nf != 4 || !stage[0] || !src[0] || !dst[0])
++			{
++				fprintf(stderr, "o2n batch: bad line\n");
++				bad++;
++				continue;
++			}
++			printf("==O2N-BEGIN %s\n", src);
++			fflush(stdout);
++			bool rc = compile_one(stage, src, dst, nullptr, nullptr);
++			printf("==O2N-END %s %d\n", src, rc ? 0 : 1);
++			fflush(stdout);
++			n++;
++			if (!rc)
++				bad++;
++		}
++		fclose(f);
++		fprintf(stderr, "o2n batch: %lu shader(s), %lu failed\n", n, bad);
++		return EXIT_SUCCESS;
++	}
++
+ int main(int argc, char* argv[])
+ {
+ 	const char *inFile = nullptr, *outFile = nullptr, *rawFile = nullptr, *tgsiFile = nullptr, *stageName = nullptr;
++	const char *batchFile = nullptr;
+ 
+ 	static struct option long_options[] =
+ 	{
+@@ -28,6 +176,8 @@ int main(int argc, char* argv[])
  		{ "stage",   required_argument, NULL, 's' },
  		{ "help",    no_argument,       NULL, '?' },
  		{ "version", no_argument,       NULL, 'v' },
 +		{ "o2n-id",  no_argument,       NULL, 'I' },
++		{ "batch",   required_argument, NULL, 'B' },
  		{ NULL, 0, NULL, 0 }
  	};
  
-@@ -42,6 +60,11 @@ int main(int argc, char* argv[])
+@@ -42,73 +192,23 @@ int main(int argc, char* argv[])
  			case 's': stageName = optarg; break;
  			case '?': usage(argv[0]); return EXIT_SUCCESS;
  			case 'v': printf("%s - Built on %s %s\n", PACKAGE_STRING, __DATE__, __TIME__); return EXIT_SUCCESS;
@@ -2620,6 +2760,79 @@ index 146e065..480f508 100644
 +					return EXIT_FAILURE;
 +				printf("%s\n", O2N_UAM_ID);
 +				return EXIT_SUCCESS;
++			case 'B': batchFile = optarg; break;
  			default:  return usage(argv[0]);
  		}
  	}
+ 
++	if (batchFile)
++		return run_batch(batchFile);
++
+ 	if ((argc-optind) != 1)
+ 		return usage(argv[0]);
+ 	inFile = argv[optind];
+ 
+-	if (!stageName)
+-	{
+-		fprintf(stderr, "Missing pipeline stage argument (--stage)\n");
+-		return EXIT_FAILURE;
+-	}
+-
+-	if (!outFile && !rawFile && !tgsiFile)
+-	{
+-		fprintf(stderr, "No output file specified\n");
+-		return EXIT_FAILURE;
+-	}
+-
+-	pipeline_stage stage;
+-	if (0) ((void)0);
+-#define TEST_STAGE(_str,_val) else if (strcmp(stageName,(_str))==0) stage = (_val)
+-	TEST_STAGE("vert", pipeline_stage_vertex);
+-	TEST_STAGE("tess_ctrl", pipeline_stage_tess_ctrl);
+-	TEST_STAGE("tess_eval", pipeline_stage_tess_eval);
+-	TEST_STAGE("geom", pipeline_stage_geometry);
+-	TEST_STAGE("frag", pipeline_stage_fragment);
+-	TEST_STAGE("comp", pipeline_stage_compute);
+-#undef TEST_STAGE
+-	else
+-	{
+-		fprintf(stderr, "Unrecognized pipeline stage: `%s'\n", stageName);
+-		return EXIT_FAILURE;
+-	}
+-
+-	FILE* fin = fopen(inFile, "rb");
+-	if (!fin)
+-	{
+-		fprintf(stderr, "Could not open input file: %s\n", inFile);
+-		return EXIT_FAILURE;
+-	}
+-
+-	fseek(fin, 0, SEEK_END);
+-	long fsize = ftell(fin);
+-	rewind(fin);
+-
+-	char* glsl_source = new char[fsize+1];
+-	fread(glsl_source, 1, fsize, fin);
+-	fclose(fin);
+-	glsl_source[fsize] = 0;
+-
+-	DekoCompiler compiler{stage};
+-	bool rc = compiler.CompileGlsl(glsl_source);
+-	delete[] glsl_source;
+-
+-	if (!rc)
+-		return EXIT_FAILURE;
+-
+-	if (outFile)
+-		compiler.OutputDksh(outFile);
+-
+-	if (rawFile)
+-		compiler.OutputRawCode(rawFile);
+-
+-	if (tgsiFile)
+-		compiler.OutputTgsi(tgsiFile);
+-
+-	return EXIT_SUCCESS;
++	return compile_one(stageName, inFile, outFile, rawFile, tgsiFile)
++		? EXIT_SUCCESS : EXIT_FAILURE;
+ }
