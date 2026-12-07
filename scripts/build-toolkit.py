@@ -73,7 +73,7 @@ WIN_SYSTEM_DLLS = re.compile(
     r"^(kernel32|kernelbase|ntdll|user32|gdi32|shell32|ole32|oleaut32|advapi32|ws2_32|"
     r"bcrypt|bcryptprimitives|crypt32|comdlg32|comctl32|shlwapi|version|winmm|imm32|"
     r"setupapi|opengl32|uxtheme|dwmapi|rpcrt4|secur32|iphlpapi|netapi32|userenv|"
-    r"powrprof|cfgmgr32|propsys|winhttp|wininet|psapi|dbghelp|cabinet|ncrypt|wintrust|"
+    r"powrprof|cfgmgr32|propsys|winhttp|wininet|psapi|dbghelp|cabinet|ncrypt|wintrust|wlanapi|"
     r"msvcrt|ucrtbase|api-ms-win-[-\w.]+|ext-ms-win-[-\w.]+)\.dll$",
     re.IGNORECASE,
 )

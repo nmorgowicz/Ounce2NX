@@ -23,6 +23,15 @@ int main(int argc, char* argv[])
         }
     }
     loadSettings();
+    // Portable relocation: if a saved python path no longer exists, drop it so
+    // pythonCommand() picks up the bundled python next to the moved executable.
+    if (isPortable() && !settings().python.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(std::filesystem::u8path(settings().python), ec)) {
+            settings().python.clear();
+            saveSettings();
+        }
+    }
     // O2N_GUI_REPO: a checkout for this run only (tests, screenshots).
     if (const char* r = std::getenv("O2N_GUI_REPO")) {
         settings().repo = r;

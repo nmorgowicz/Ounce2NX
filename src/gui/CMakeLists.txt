@@ -40,12 +40,27 @@ set(USE_SYSTEM_TINYXML2 OFF CACHE BOOL "")
 set(USE_SYSTEM_TWEENY OFF CACHE BOOL "")
 # No console window behind the app on Windows.
 set(WIN32_TERMINAL OFF CACHE BOOL "" FORCE)
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 include(CMakeDependentOption)
 include(${BOREALIS_LIBRARY}/cmake/commonOption.cmake)
 include(${BOREALIS_LIBRARY}/cmake/toolchain.cmake)
+if(MSVC)
+    # borealis's toolchain.cmake sets GCC flags (-O3 -Wall); restore MSVC defaults.
+    set(CMAKE_CXX_FLAGS_RELEASE "/MD /O2 /Ob2 /DNDEBUG")
+    set(CMAKE_CXX_FLAGS_DEBUG "/MDd /Zi /Ob0 /Od /RTC1")
+    string(REPLACE "/MD" "/MT" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+    string(REPLACE "/MDd" "/MTd" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+endif()
 
 project(o2n_gui C CXX)
-set(CMAKE_CXX_STANDARD 17)
+if(MSVC)
+    set(CMAKE_CXX_STANDARD 20)
+    add_compile_options(/utf-8)
+else()
+    set(CMAKE_CXX_STANDARD 17)
+endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 file(STRINGS "${O2N_ROOT}/include/o2n/version.h" O2N_VERSION_LINE REGEX "O2N_VERSION")
@@ -55,6 +70,17 @@ set(O2N_VERSION "${CMAKE_MATCH_1}")
 # Resources are read from ./resources/; the app changes to its own folder.
 set(BRLS_RESOURCES_DIR ".")
 add_subdirectory("${BOREALIS_LIBRARY}" borealis EXCLUDE_FROM_ALL)
+if(MSVC)
+    if(TARGET yogacore)
+        target_compile_options(yogacore PRIVATE /WX- /W0)
+    endif()
+    target_compile_definitions(borealis PUBLIC BOREALIS_USE_STD_THREAD=1)
+    target_compile_options(borealis PRIVATE /std:c++20 /W0)
+    target_include_directories(borealis PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/win_compat")
+endif()
+if(MSVC AND TARGET yogacore)
+    target_compile_options(yogacore PRIVATE /WX-)
+endif()
 # Our notification manager in place of borealis's GPL-3.0 one.
 include("${O2N_ROOT}/src/borealis_notify/notification_manager.cmake")
 
@@ -93,6 +119,17 @@ add_custom_command(OUTPUT "${O2N_FETCH}"
 add_custom_target(o2n_gui_resources DEPENDS "${O2N_RES_STAMP}" "${O2N_FETCH}")
 
 # --- the app ----------------------------------------------------------------
+set(O2N_GUI_EXTRA_SOURCES "")
+if(WIN32)
+    set(O2N_WIN_ICO "${CMAKE_BINARY_DIR}/ounce2nx.ico")
+    add_custom_command(OUTPUT "${O2N_WIN_ICO}"
+        COMMAND "${Python3_EXECUTABLE}" -I "${O2N_ROOT}/scripts/make-win-icon.py"
+                "${O2N_SETTINGS_SRC}/res/img/o2n_icon.png" "${O2N_WIN_ICO}"
+        DEPENDS "${O2N_SETTINGS_SRC}/res/img/o2n_icon.png" "${O2N_ROOT}/scripts/make-win-icon.py"
+        COMMENT "Generating Windows application icon")
+    add_custom_target(o2n_gui_icon DEPENDS "${O2N_WIN_ICO}")
+    list(APPEND O2N_GUI_EXTRA_SOURCES ounce2nx.rc)
+endif()
 add_executable(ounce2nx-gui
     main.cpp
     app.cpp
@@ -110,8 +147,14 @@ add_executable(ounce2nx-gui
     log_tab.cpp
     settings_tab.cpp
     ${O2N_SETTINGS_SRC}/kit.cpp
-    ${O2N_SETTINGS_SRC}/script.cpp)
+    ${O2N_SETTINGS_SRC}/script.cpp
+    ${O2N_GUI_EXTRA_SOURCES})
 add_dependencies(ounce2nx-gui o2n_gui_resources)
+if(WIN32)
+    add_dependencies(ounce2nx-gui o2n_gui_icon)
+    set_target_properties(ounce2nx-gui PROPERTIES OUTPUT_NAME "Ounce2NX")
+    target_include_directories(ounce2nx-gui PRIVATE "${CMAKE_BINARY_DIR}")
+endif()
 target_include_directories(ounce2nx-gui PRIVATE ${O2N_SETTINGS_SRC} ${PFD_DIR}
     ${O2N_ROOT}/third_party/stb)
 target_compile_definitions(ounce2nx-gui PRIVATE O2N_UI_DESKTOP=1 O2N_UI_VERSION="${O2N_VERSION}")

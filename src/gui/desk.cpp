@@ -1,6 +1,7 @@
 // The desktop app's look and desktop behaviour (desk.hpp).
 #include "desk.hpp"
 
+#define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
 #include <yoga/Yoga.h>
 

@@ -37,9 +37,11 @@ struct Settings
     std::vector<std::string> trusted;
 };
 Settings& settings();
+// True when O2N_DATA_DIR is set or portable.txt exists next to the executable.
+bool isPortable();
 // The app's own data folder (downloaded checkouts go to checkouts/ in it):
 // ~/.local/share/ounce2nx, %LOCALAPPDATA%\Ounce2NX, ~/Library/Application
-// Support/Ounce2NX.
+// Support/Ounce2NX, or <appDir>/data in portable mode.
 std::string dataDir();
 void loadSettings();
 bool saveSettings(std::string* error = nullptr);

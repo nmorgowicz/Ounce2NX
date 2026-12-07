@@ -254,8 +254,24 @@ Settings& settings()
     return g_settings;
 }
 
+bool isPortable()
+{
+    if (!env("O2N_DATA_DIR").empty()) {
+        return true;
+    }
+    std::string dir = appDir();
+    if (dir.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    return fs::is_regular_file(u8(dir) / "portable.txt", ec);
+}
+
 std::string settingsFile()
 {
+    if (isPortable()) {
+        return str(u8(dataDir()) / "desktop.ini");
+    }
     fs::path base;
 #ifdef _WIN32
     std::string appdata = env("APPDATA");
@@ -272,6 +288,13 @@ std::string settingsFile()
 
 std::string dataDir()
 {
+    std::string overrideDir = env("O2N_DATA_DIR");
+    if (!overrideDir.empty()) {
+        return overrideDir;
+    }
+    if (isPortable()) {
+        return str(u8(appDir()) / "data");
+    }
     fs::path base;
 #ifdef _WIN32
     std::string local = env("LOCALAPPDATA");
@@ -450,6 +473,13 @@ std::string findRepo()
     if (!payloadDir().empty()) {
         return "";
     }
+    std::string dir = appDir();
+    if (!dir.empty()) {
+        std::string bundled = str(u8(dir) / "checkout");
+        if (!enginePath(bundled).empty()) {
+            return bundled;
+        }
+    }
     std::vector<fs::path> starts;
     std::string exe = exePath();
     if (!exe.empty()) {
@@ -482,6 +512,18 @@ std::vector<std::string> pythonCommand()
 {
     if (!g_settings.python.empty()) {
         return {g_settings.python};
+    }
+    std::string dir = appDir();
+    if (!dir.empty()) {
+        std::error_code ec;
+#ifdef _WIN32
+        fs::path bundled = u8(dir) / "python" / "python.exe";
+#else
+        fs::path bundled = u8(dir) / "python" / "bin" / "python3";
+#endif
+        if (fs::is_regular_file(bundled, ec)) {
+            return {str(bundled)};
+        }
     }
 #ifdef _WIN32
     return {"py", "-3"};
@@ -575,9 +617,27 @@ int run(const std::vector<std::string>& args, Call call)
     }
     if (!g_settings.work.empty()) {
         envs.emplace_back("O2N_WORK", g_settings.work);
+    } else if (isPortable()) {
+        fs::path pw = u8(dataDir()) / "work";
+        std::error_code ec;
+        fs::create_directories(pw, ec);
+        envs.emplace_back("O2N_WORK", str(pw));
     }
     if (!g_settings.output.empty()) {
         envs.emplace_back("O2N_OUTPUT", g_settings.output);
+    } else if (isPortable()) {
+        fs::path po = u8(dataDir()) / "output";
+        std::error_code ec;
+        fs::create_directories(po, ec);
+        envs.emplace_back("O2N_OUTPUT", str(po));
+    }
+    if (isPortable()) {
+        fs::path pt = u8(dataDir()) / "tmp";
+        std::error_code ec;
+        fs::create_directories(pt, ec);
+        std::string ts = str(pt);
+        envs.emplace_back("TEMP", ts);
+        envs.emplace_back("TMP", ts);
     }
     if (!g_settings.threads.empty()) {
         envs.emplace_back("O2N_SHADER_JOBS", g_settings.threads);
