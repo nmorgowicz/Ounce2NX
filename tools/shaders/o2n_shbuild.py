@@ -619,6 +619,34 @@ def wanted(opts, rows):
     return sorted(k for k in want if k in rows), sorted(k for k in want if k not in rows)
 
 
+class PartFiles:
+    """The extraction's part files, at most LIMIT open at once: a game can
+    have tens of thousands of parts, and Linux allows 1024 open files by
+    default."""
+    LIMIT = 64
+
+    def __init__(self, extract):
+        self.dir = os.path.join(extract, "parts")
+        self.files = collections.OrderedDict()
+
+    def at(self, part, off):
+        """The open part, at off."""
+        f = self.files.get(part)
+        if f is None:
+            if len(self.files) >= self.LIMIT:
+                self.files.popitem(last=False)[1].close()
+            f = self.files[part] = open(os.path.join(self.dir, part), "rb")
+        else:
+            self.files.move_to_end(part)
+        f.seek(off)
+        return f
+
+    def close(self):
+        for f in self.files.values():
+            f.close()
+        self.files.clear()
+
+
 def make_jobs(opts, rows, keys):
     """The translator job for each key; its inputs, the instructions (SPH
     included) and the shader's own constants, are written to a chunk's blob
@@ -637,15 +665,11 @@ def make_jobs(opts, rows, keys):
     if isinstance(prev, list):  # one that cannot be read: as if there were none
         old = {j["key"]: j for j in prev if isinstance(j, dict) and "key" in j}
     jobs = []
-    files = {}
+    files = PartFiles(opts.extract)
 
     def control(k):
         _st, part, off, nctl, _ncode = rows[k]
-        f = files.get(part)
-        if f is None:
-            f = files[part] = open(os.path.join(opts.extract, "parts", part), "rb")
-        f.seek(off)
-        return f.read(nctl)
+        return files.at(part, off).read(nctl)
 
     def gs_fields(job, ctl):
         if job["stage"] == "gs" and len(ctl) > 0x5a and ctl[0x5a]:
@@ -671,8 +695,8 @@ def make_jobs(opts, rows, keys):
             jobs.append(j)
             continue
         st, part, off, nctl, ncode = rows[k]
-        ctl = control(k)
-        f = files[part]
+        f = files.at(part, off)
+        ctl = f.read(nctl)
         code = f.read(ncode)
         a, e = struct.unpack_from("<II", ctl, 0x40)
         job = {"key": k, "stage": st, "code": os.path.join(ind, k + ".code")}
@@ -690,8 +714,7 @@ def make_jobs(opts, rows, keys):
             job["stage_bank"] = NVN2_STAGE_BANK + NVN2_STAGE_INDEX[st]
             gs_fields(job, ctl)
         jobs.append(job)
-    for f in files.values():
-        f.close()
+    files.close()
     save_jobs(opts, jobs, old)
     return jobs
 
@@ -707,15 +730,12 @@ def write_inputs(opts, jobs):
     proto = getattr(opts, "xlate_protocol", XLATE_PROTOCOL)
     ind = os.path.join(opts.work, "in")
     os.makedirs(ind, exist_ok=True)
-    files = {}
+    files = PartFiles(opts.extract)
 
     def rows():
         for j in jobs:
             _st, part, src, nctl, ncode = opts.rows[j["key"]]
-            f = files.get(part)
-            if f is None:
-                f = files[part] = open(os.path.join(opts.extract, "parts", part), "rb")
-            f.seek(src)
+            f = files.at(part, src)
             yield j, f.read(nctl), f.read(ncode)
 
     def segment(j, field, path, g, off, data):
@@ -758,8 +778,7 @@ def write_inputs(opts, jobs):
                     j.pop("c1_off", None)
                     j.pop("c1_len", None)
     finally:
-        for f in files.values():
-            f.close()
+        files.close()
 
 
 def drop_inputs(jobs):
