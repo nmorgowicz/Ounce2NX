@@ -115,6 +115,7 @@ typedef struct {
     uint32_t work;         /* worker wake counter (address-waited) */
     uint32_t nseq;         /* notifier wake counter (address-waited) */
     bool worker_up;
+    uint32_t worker_want; /* 0 at boot; 1 deferred; 2 asked for; 3 started or failed */
     /* Pictures the game read out (ReadDecoderOutputImage*, game threads,
        atomic): all reads, and those with no picture to read (black). The
        first read with a picture logs what the game's memory holds after it
