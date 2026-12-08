@@ -385,6 +385,58 @@ def nso_cut_short(path):
     return (have, need) if have < need else None
 
 
+NSO_ZBIC = 0x80  # NSO flag: the compressed segments are ZBIC (SDK 22), not LZ4
+
+
+def nso_is_zbic(path):
+    """True when the NSO at path keeps its segments ZBIC-compressed."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(0x10)
+    except OSError:
+        return False
+    return len(head) == 0x10 and head[:4] == b"NSO0" and bool(
+        struct.unpack_from("<I", head, 0xC)[0] & NSO_ZBIC)
+
+
+def nso_plain(path):
+    """The NSO at path with its ZBIC segments stored uncompressed, which the
+    console's loader reads (it knows LZ4 and stored segments). The header,
+    module ID and segment hashes stay; each segment is checked against its
+    hash. A ValueError says what is wrong."""
+    import hashlib
+    import o2n_zbic
+    with open(path, "rb") as f:
+        d = f.read()
+    flags = struct.unpack_from("<I", d, 0xC)[0]
+    first = min(struct.unpack_from("<I", d, 0x10 + 0x10 * i)[0] for i in range(3))
+    head = bytearray(d[:first])
+    body = bytearray()
+    for i, name in enumerate(("text", "rodata", "data")):
+        foff, _, size = struct.unpack_from("<III", d, 0x10 + 0x10 * i)
+        csize = struct.unpack_from("<I", d, 0x60 + 4 * i)[0]
+        if foff + csize > len(d):
+            raise ValueError("%s is cut short. Copy the dump again." % path)
+        seg = d[foff:foff + csize]
+        if flags & (1 << i):
+            try:
+                seg = o2n_zbic.decompress(seg, size)
+            except o2n_zbic.Unsupported as e:
+                raise ValueError("%s: %s" % (path, e)) from None
+            except o2n_zbic.Error as e:
+                raise ValueError("%s is damaged: its %s does not decompress (%s). Copy the "
+                                 "dump again." % (path, name, e)) from None
+        if len(seg) != size or (flags & (8 << i) and
+                                hashlib.sha256(seg).digest() != d[0xA0 + 0x20 * i:0xC0 + 0x20 * i]):
+            raise ValueError("%s is damaged: its %s does not match its header. Copy the dump "
+                             "again." % (path, name))
+        struct.pack_into("<I", head, 0x10 + 0x10 * i, first + len(body))
+        struct.pack_into("<I", head, 0x60 + 4 * i, size)
+        body += seg
+    struct.pack_into("<I", head, 0xC, flags & ~(NSO_ZBIC | 7))
+    return bytes(head + body)
+
+
 def nrr_hashes(romfs):
     """The SHA-256s (hex) the NRRs in romfs/.nrr list, or None without one."""
     d = os.path.join(romfs, ".nrr")

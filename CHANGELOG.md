@@ -12,6 +12,9 @@ a version's list into its release notes (`scripts/release-notes.sh`).
 - While translating and compiling shaders, the progress says about how
   long the rest takes, after the first half minute. While compiling it
   goes by shader size, since the largest shaders go first.
+- Games built with SDK 22, whose code is compressed with ZBIC (such as
+  Fire Emblem: Fortune's Weave), can be copied to the console and their
+  shaders found. Their code goes to the SD card uncompressed.
 
 ### Improved
 

@@ -143,6 +143,7 @@ import posixpath
 import re
 import struct
 import sys
+import tempfile
 import time
 from ftplib import Error as FtpError, error_temp
 
@@ -1054,8 +1055,21 @@ def push_exefs(card, exefs, game, version):
         die("%s does not look like an ExeFS (main and main.npdm required)" % exefs)
     dest = "%s/games/%s/%s" % (ROOT, game, sub)
     print("ExeFS -> %s" % dest)
-    for m in files:
-        card.put(os.path.join(exefs, m), dest + "/" + m, full=True)
+    with tempfile.TemporaryDirectory(prefix="o2n-exefs-") as tmp:
+        for m in files:
+            src = os.path.join(exefs, m)
+            if o2n_profile.nso_is_zbic(src):
+                # SDK 22 modules: the console's loader reads stored segments,
+                # not ZBIC, so this one goes uncompressed.
+                try:
+                    data = o2n_profile.nso_plain(src)
+                except ValueError as e:
+                    die(str(e))
+                src = os.path.join(tmp, m)
+                with open(src, "wb") as f:
+                    f.write(data)
+                print("  %s: ZBIC, sent uncompressed (%d bytes)" % (m, len(data)))
+            card.put(src, dest + "/" + m, full=True)
 
 
 def cmd_push_exefs(card, args):

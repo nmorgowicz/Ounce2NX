@@ -63,7 +63,9 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.dirname(HERE)), "scripts"))
 import o2n_cra  # noqa: E402
+import o2n_zbic  # noqa: E402 (scripts/o2n_zbic.py)
 
 CTL_MAGIC = bytes.fromhex("34127698")
 GLSLC_MAGIC = b"\x91\x68\x86\x19"
@@ -140,6 +142,14 @@ except ImportError:
 
 def zstd_decompress(d):
     return None if _zstd is None else _zstd.decompress(bytes(d))
+
+
+def zbic_block(src, size):
+    """A ZBIC segment of an SDK 22 NSO, decompressed to size bytes."""
+    seg = o2n_zbic.decompress(bytes(src), size)
+    if len(seg) != size:
+        raise ValueError("%d bytes, not %d" % (len(seg), size))
+    return seg
 
 
 # --- control sections and keys ------------------------------------------------
@@ -438,9 +448,10 @@ def linkdata_shaders(path, label, found):
 
 def nso_image(path):
     """An NSO's memory image: text, rodata and data at their memory offsets,
-    each LZ4-compressed when its flag (bits 0..2 of +0x0c) is set, and
-    checked against the SHA-256 in the header when bits 3..5 say so. A file
-    cut short or damaged is a ValueError that says so."""
+    each compressed when its flag (bits 0..2 of +0x0c) is set, with LZ4, or
+    ZBIC when bit 7 is (SDK 22, scripts/o2n_zbic.py), and checked against the
+    SHA-256 in the header when bits 3..5 say so. A file cut short or damaged
+    is a ValueError that says so."""
     with open(path, "rb") as f:
         d = f.read()
     if len(d) < 0x100 or d[:4] != b"NSO0":
@@ -457,7 +468,9 @@ def nso_image(path):
         raw = d[foff:foff + csize]
         if flags & (1 << i):
             try:
-                seg = lz4_block(raw, size)
+                seg = zbic_block(raw, size) if flags & 0x80 else lz4_block(raw, size)
+            except o2n_zbic.Unsupported as e:
+                raise ValueError("%s: %s" % (path, e)) from None
             except Exception as e:
                 raise ValueError("%s is damaged: its %s does not decompress (%s). Copy the dump "
                                  "again." % (path, name, e)) from None

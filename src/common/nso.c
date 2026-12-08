@@ -22,6 +22,11 @@ int o2n_nso_parse(const uint8_t *hdr, size_t hdrlen, uint64_t file_size, O2nNsoH
     }
     o2n_memset(out, 0, sizeof(*out));
     out->flags = o2n_rd32(hdr + 0xC);
+    if (out->flags & 0x80u) {
+        /* SDK 22 ZBIC segments: the PC tools send these stored (sdftp.py push_exefs). */
+        return fail(err, errsz, "NSO is ZBIC-compressed: copy the game's code again with the "
+                                "current desktop app or sdftp.py", 0, 0);
+    }
     if (out->flags & ~0x3Fu) {
         /* Bits above 5 are not part of the documented NSO0 format. */
         return fail(err, errsz, "NSO flags 0x%llx have unknown bits", out->flags, 0);

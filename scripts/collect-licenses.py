@@ -111,6 +111,9 @@ PARTS = [
     ("nxnative (the runtime's video decoder protocol; the shader translator's Ampere decoder "
      "and fixes)", "", "MIT", "",
      ("runtime", "tools"), {"nxnative.txt": RYU + "LICENSE-nxnative.txt"}, ""),
+    ("zbic.py from Switch2RECOMP-turbo (SDK 22 ZBIC modules: scripts/o2n_zbic.py)",
+     "11e966f3", "MIT", "https://github.com/ChrisColeTech/Switch2RECOMP-turbo", ("tools",),
+     {"zbic.txt": LIC + "zbic.txt"}, ""),
 
     # --- the prebuilt tools
     ("hacBrewPack", "git:external/hacBrewPack-src", "GPL-2.0", "https://github.com/gayhearts/hacBrewPack",

@@ -15,7 +15,14 @@ Run the extractor on the dump and read `summary.txt` in its output:
 python3 tools/shaders/o2n_shextract.py <dump>/exefs <dump>/romfs <out dir>
 ```
 
-It reads only the containers listed in its docstring
+Run it with `-j 2` when the PC is busy: it scans the whole RomFS (Fire
+Emblem: Fortune's Weave, 27 GiB: about 13 minutes on two cores).
+
+Games built with SDK 22 compress their code with ZBIC (NSO flag `0x80`).
+The extractor and `sdftp.py` read it (`scripts/o2n_zbic.py`); the code goes
+to the console uncompressed, since its loader only knows LZ4.
+
+The extractor reads only the containers listed in its docstring
 ([`o2n_shextract.py`](../tools/shaders/o2n_shextract.py)):
 
 - GLSLC outputs and BNSH files, in ExeFS `main`, in RomFS files (also inside
