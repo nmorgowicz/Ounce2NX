@@ -24,6 +24,7 @@
 #include <malloc.h>
 #include <setjmp.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -959,6 +960,70 @@ static void note_missing(uint64_t key)
     if ((g_missing_n & 31) == 1) {
         fflush(g_missing_file);
     }
+}
+
+/* A shader the pack lacks, kept for the next offline build: its control
+   section and code area as the game gave them, one file per key,
+   logs/shader-dumps/<key>.bin (control first, its length at control +0x30;
+   the code area's at +0x44). The program notes where they are when the
+   game sets it (no file calls on game threads: libnx's need the runtime's
+   own); the service thread writes the file when it first loads the program
+   and the pack lacks the key (prog_load). The first DUMP_MAX keys of a run. */
+#define DUMP_MAX 64
+static uint64_t g_dump[DUMP_MAX];
+static uint32_t g_ndump;
+
+bool o2n_nvn_pack_lacks(uint64_t key)
+{
+    PackPart *part;
+    return key && g_npacks && !pack_find(key, &part) && !pack_find(swap_key(key), &part);
+}
+
+/* Service thread: shader i of program p, which the pack lacks, to its file
+   (once a key). Its code is kept for this (o2n_nvn_pack_lacks). */
+static void dump_write(const NvnProgHost *p, uint32_t i)
+{
+    uint64_t key = p->key[i];
+    const uint8_t *ctl = p->dctl[i], *code = p->dcode[i];
+    uint32_t ncode = p->dncode[i];
+    if (o2n_log_get_level() == O2N_LOG_OFF || g_ndump >= DUMP_MAX) {
+        return;
+    }
+    for (uint32_t k = 0; k < g_ndump; k++) {
+        if (g_dump[k] == key) {
+            return;
+        }
+    }
+    g_dump[g_ndump++] = key;
+    uint32_t nctl = 0;
+    if (ctl) {
+        o2n_memcpy(&nctl, ctl + 0x30, 4);
+    }
+    if (ctl && (nctl < 0x48 || nctl > 0x1000)) {
+        /* A control section the game made itself can leave its length 0:
+           write 0x200 bytes (the largest of one game's packs is 0x158), not
+           past the page it starts in. */
+        uint32_t room = 0x1000 - (uint32_t)((uintptr_t)ctl & 0xfff);
+        nctl = room < 0x200 ? (room < 0x48 ? 0x48 : room) : 0x200;
+    }
+    if (!ctl || !code || !ncode || o2n_nvn_code_gone((uint64_t)(uintptr_t)code, ncode)) {
+        O2N_INFO("NVN: shader %016lx (not in the pack): not written (control %s, length 0x%x; "
+                 "code %s, 0x%x bytes)",
+                 (unsigned long)key, ctl ? "kept" : "none", nctl, code ? "kept" : "none", ncode);
+        return;
+    }
+    mkdir(O2N_LOG_DIR "/shader-dumps", 0777);
+    char path[96];
+    snprintf(path, sizeof(path), O2N_LOG_DIR "/shader-dumps/%016lx.bin", (unsigned long)key);
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        return;
+    }
+    bool ok = fwrite(ctl, 1, nctl, f) == nctl && fwrite(code, 1, ncode, f) == ncode;
+    fclose(f);
+    O2N_INFO("NVN: shader %016lx (not in the pack): control 0x%x and code 0x%x bytes written to "
+             "%s%s",
+             (unsigned long)key, nctl, ncode, path, ok ? "" : " (the write failed)");
 }
 
 /* Every distinct key loaded goes to logs/shaders-loaded.txt with the file it
@@ -2048,6 +2113,7 @@ static bool prog_load(NvnProgHost *p)
         g_ld_ticks += armGetSystemTick() - t0;
         g_ld_n++;
         if (!s) {
+            dump_write(p, i);
             g_nvn.programs_missing++;
             return false;
         }
@@ -6661,6 +6727,23 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
     /* Graphics and compute programs have separate bind points: binding one
        leaves the other bound. */
     uint32_t mask = nvn_stage_mask_to_dk(r->stages);
+    NvnProgHost *p = nvn_prog_host(r->prog);
+    bool loaded = p && prog_load(p);
+    if (loaded && (mask & DkStageFlag_Compute) && (mask & DkStageFlag_GraphicsMask)) {
+        /* A program bound for every stage (one game passes all the bits): it
+           takes the stages of its own kind only. deko3d binds the first
+           shader as a compute one, and nothing else, whenever the mask
+           holds the compute bit: a graphics program bound so left its
+           draws with no shaders (a GPU exception at the first draw). */
+        bool has_cs = false;
+        for (uint32_t i = 0; i < p->n; i++) {
+            has_cs |= p->sh[i]->dk_stage == DkStage_Compute;
+        }
+        mask &= has_cs ? (uint32_t)DkStageFlag_Compute : (uint32_t)DkStageFlag_GraphicsMask;
+        ONCE("NVN: a %s program is bound with both compute and graphics stage bits: it takes "
+             "its own kind's stages only",
+             has_cs ? "compute" : "graphics");
+    }
     if (mask & DkStageFlag_Compute) {
         rs->cprog = r->prog;
         rs->dirty |= NVN_DIRTY_COMPUTE;
@@ -6675,8 +6758,7 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
         rs->dirty |= NVN_DIRTY_GFX;
         rs->gs_check = 1;
     }
-    NvnProgHost *p = nvn_prog_host(r->prog);
-    if (!p || !prog_load(p)) {
+    if (!loaded) {
         return;
     }
     const DkShader *sh[NVN_STAGES];
@@ -10164,9 +10246,18 @@ static void event_op(NvnQueueHost *q, const RecEvent *r)
     DkVariable v;
     dkVariableInitialize(&v, mb, off);
     if (r->wait) {
-        /* NVNeventWaitMode: 0 equal, 1 greater or equal (with wrap). */
-        dkCmdBufWaitVariable(q->cb, &v, r->mode ? DkVarCompareOp_Sequential : DkVarCompareOp_Equal,
-                             r->value);
+        /* NVNeventWaitMode: 0 equal, 1 greater or equal (with wrap). An
+           equal wait is run as greater or equal: on the Switch 1 the queues
+           take turns on one GPU, and the queue that signals can move the
+           value past the one waited for (a frame counter: the next frame's
+           signal) before the waiting queue reads it; an equal wait then
+           never ends and the whole GPU stops (seen in one game: two compute
+           queues waiting each frame for the frame number). */
+        if (!r->mode) {
+            ONCE("NVN: an event wait for an equal value runs as greater or equal (value 0x%x)",
+                 r->value);
+        }
+        dkCmdBufWaitVariable(q->cb, &v, DkVarCompareOp_Sequential, r->value);
     } else {
         /* NVNeventSignalMode: 0 write, 1 add; NVNeventSignalLocation: top,
            vertex pipe, bottom. */
@@ -16482,17 +16573,32 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     DkCopyBuf b = {dkMemBlockGetGpuAddr(g_texel_mb), 0, 0}; /* packed rows */
     DkImageRect r = rect(rg);
     r.z += view_slice(&t);
-    if (read && texel_queue()) {
+    /* Writes too: on the Switch 2 a texel write is a CPU write that waits
+       for no queue. Waiting here for the first game queue to go idle hung
+       one game for good: that queue waited for an event the game signals
+       only after its texel write returns. */
+    if (texel_queue()) {
         dkCmdBufClear(g_texel_cb); /* back to the start of its memory */
-        dkCmdBufCopyImageToBuffer(g_texel_cb, &v, &r, &b, 0);
+        if (read) {
+            dkCmdBufCopyImageToBuffer(g_texel_cb, &v, &r, &b, 0);
+        } else {
+            dkCmdBufCopyBufferToImage(g_texel_cb, &b, &v, &r, 0);
+            /* Later sampling must not hit texture cache lines from before. */
+            dkCmdBufBarrier(g_texel_cb, DkBarrier_Full, DkInvalidateFlags_Image);
+            ONCE("NVN: texel writes on block-linear textures go on the texel queue (they wait "
+                 "for no game queue)");
+        }
         dkQueueSubmitCommands(g_texel_q, dkCmdBufFinishList(g_texel_cb));
         dkQueueWaitIdle(g_texel_q);
         if (dkQueueIsInErrorState(g_texel_q)) {
             g_texel_q_bad = true;
-            O2N_ERR("NVN: the texel read queue failed (a GPU fault) copying texture %u: this "
-                    "read fails, later ones go on the first game queue",
-                    slot);
+            O2N_ERR("NVN: the texel queue failed (a GPU fault) copying %s texture %u: this "
+                    "copy fails, later ones go on the first game queue",
+                    read ? "from" : "into", slot);
             return k_fail;
+        }
+        if (!read) {
+            return 0;
         }
         memcpy(dst, stg, total);
         if (raw && raw_src && raw_len) {

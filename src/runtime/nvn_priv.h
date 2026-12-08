@@ -27,7 +27,7 @@
 
 /* One title had more than 2048 pools alive at once in a 4-player match. */
 #define NVN_MAX_POOLS O2N_NVN_MAX_POOLS
-#define NVN_MAX_QUEUES 4
+#define NVN_MAX_QUEUES 8 /* Some NVN2 renderers create more than four queues. */
 #define NVN_MAX_SYNCS 4096
 #define NVN_MAX_WINDOWS 2
 #define NVN_TEX_BLOCK 1024
@@ -563,6 +563,10 @@ typedef struct {
        back) is used first. */
     uint64_t c1[NVN_STAGES];
     uint32_t c1n[NVN_STAGES];
+    /* Where each shader's control section and code were when the program was set (a
+       shader the pack lacks is written to logs/shader-dumps from them). */
+    const uint8_t *dctl[NVN_STAGES], *dcode[NVN_STAGES];
+    uint32_t dncode[NVN_STAGES];
     /* With present_gate_keep (nvn_dk.c keep_draw): 0 not looked up since
        the load, 1 a shader of it is listed, 2 none is. Service thread. */
     uint8_t pg_keep;
@@ -1075,10 +1079,12 @@ uint64_t o2n_nvn_lost_zero(const uint8_t *p, uint64_t size);
    written since, and whether memory at addr may be given back with its data
    later (shader code, the levels a texture leaves out; game threads). */
 bool o2n_nvn_code_gone(uint64_t addr, uint64_t size);
+
+/* Whether the shader pack lacks key (and its shader_swap replacement). */
+bool o2n_nvn_pack_lacks(uint64_t key);
 bool o2n_nvn_may_drop(uint64_t addr);
 /* The shader key table: entries used, and inserts that found no room
    (nvn.c). */
 void o2n_nvn_shader_cache_stats(uint32_t *used, uint32_t *full);
 /* An image view from a texture slot and an NVN view (NULL: whole texture). */
 bool o2n_nvn_view(uint32_t tex, const NvnView *v, DkImageView *out);
-

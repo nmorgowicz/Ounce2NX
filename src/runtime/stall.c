@@ -547,7 +547,20 @@ static void report(void)
     for (int k = 0; k < 100 && o2n_gfx_busy(&op) && !o2n_gfx_stuck(); k++) {
         svcSleepThread(10000000);
     }
-    if (o2n_gfx_busy(&op)) {
+    /* Still busy: a call that runs on may overrun its 20 s in the next
+       seconds (the stall began 15 s ago); wait for that, up to 8 s. */
+    for (int k = 0; k < 80 && o2n_gfx_busy(&op) && !o2n_gfx_stuck(); k++) {
+        svcSleepThread(100000000);
+    }
+    if (o2n_gfx_busy(&op) && o2n_gfx_stuck()) {
+        /* A call overran: the service thread waits in it (for the GPU, as a
+           rule) and will not take the report. Read it from here: it only
+           reads the queues' fences and the runtime's own records. */
+        O2N_INFO("stall: the graphics service is stuck in operation %u; the NVN report is read "
+                 "from this thread",
+                 op);
+        o2n_nvn_health(NULL);
+    } else if (o2n_gfx_busy(&op)) {
         O2N_INFO("stall: the graphics service mailbox is busy (last operation %u); no NVN "
                  "report",
                  op);

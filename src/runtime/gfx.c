@@ -314,6 +314,12 @@ enum {
     H_NV_INIT_CHECK,
     H_VI_BUFFER_MAX,
     H_VI_SWAP_EXT,
+    H_VI_SWAP_EXT_CLEAR,
+    H_VI_HDR_GAMUT,
+    H_VI_HDR_TONEMAP,
+    H_VI_HDR_STATUS,
+    H_VI_HDR_PAPER_WHITE,
+    H_VI_VRR_SUPPORTED,
     H_IMPLEMENTED,
 };
 
@@ -705,6 +711,86 @@ static uint32_t hk_vi_swap_ext(void *layer, int32_t a, int32_t b)
     return 0;
 }
 
+/* nn::vi::ClearLayerExtendedSwapInterval(Layer *): undoes the call above.
+   Zelda: Ocarina of Time calls it at boot, right after
+   SetDisplayVrrCapability; unhooked, its import is null and the game jumps
+   to 0. The runtime paces presents itself, so there is nothing to clear. */
+static uint32_t hk_vi_swap_ext_clear(void *layer)
+{
+    if (first_call(H_VI_SWAP_EXT_CLEAR)) {
+        O2N_INFO("nn::vi::ClearLayerExtendedSwapInterval(%s): the runtime paces presents "
+                 "(fps_limit); ignored",
+                 layer == (void *)&g_layer ? "the game's layer" : "another layer");
+    }
+    return 0;
+}
+
+/* More Switch 2 HDR and VRR calls (Zelda: Ocarina of Time imports them). The
+   layer ones would run the SDK's code on the runtime's layer, which is not an
+   SDK layer (as ClearLayerExtendedSwapInterval did: a jump to 0). The display
+   queries would return 0x272 (not the SDK's display); they answer what a
+   Switch 1 has instead: SDR output, no VRR. */
+static void hk_vi_hdr_gamut(void *layer, int32_t gamut)
+{
+    (void)layer;
+    if (first_call(H_VI_HDR_GAMUT)) {
+        O2N_INFO("nn::vi::SetLayerNextHdrContentGamutMetadata(%d): no Switch 1 counterpart "
+                 "(no HDR); ignored", gamut);
+    }
+}
+
+static void hk_vi_hdr_tonemap(void *layer, int32_t mapping)
+{
+    (void)layer;
+    if (first_call(H_VI_HDR_TONEMAP)) {
+        O2N_INFO("nn::vi::SetLayerNextHdrToSdrToneMappingMetadata(%d): no Switch 1 "
+                 "counterpart (no HDR); ignored", mapping);
+    }
+}
+
+static uint32_t hk_vi_hdr_status(bool *hdr, int32_t *format, uint16_t *luminance,
+                                 const void *display)
+{
+    (void)display;
+    if (hdr) {
+        *hdr = false;
+    }
+    if (format) {
+        *format = 0;
+    }
+    if (luminance) {
+        *luminance = 0;
+    }
+    if (first_call(H_VI_HDR_STATUS)) {
+        O2N_INFO("nn::vi::QueryDisplayHdrStatus: answered no HDR (Switch 1)");
+    }
+    return 0;
+}
+
+static uint32_t hk_vi_hdr_paper_white(uint16_t *nits, const void *display)
+{
+    (void)display;
+    if (nits) {
+        *nits = 203; /* the SDR reference white (ITU-R BT.2408) */
+    }
+    if (first_call(H_VI_HDR_PAPER_WHITE)) {
+        O2N_INFO("nn::vi::QueryDisplayHdrPaperWhite: answered 203 nits (no HDR)");
+    }
+    return 0;
+}
+
+static uint32_t hk_vi_vrr_supported(bool *supported, const void *display)
+{
+    (void)display;
+    if (supported) {
+        *supported = false;
+    }
+    if (first_call(H_VI_VRR_SUPPORTED)) {
+        O2N_INFO("nn::vi::QueryDisplayVrrSupported: answered no (Switch 1)");
+    }
+    return 0;
+}
+
 /* HDR luminance metadata for the next frame. The Switch 1 has no HDR output,
    so there is nothing to set; the game does not read a result. */
 static void hk_vi_hdr_extended(void *layer, uint16_t a, uint16_t b)
@@ -776,6 +862,21 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
                          FN(hk_vi_buffer_max)},
     [H_VI_SWAP_EXT] = {"_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii",
                        FN(hk_vi_swap_ext)},
+    [H_VI_SWAP_EXT_CLEAR] = {"_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE",
+                             FN(hk_vi_swap_ext_clear)},
+    [H_VI_HDR_GAMUT] = {"_ZN2nn2vi35SetLayerNextHdrContentGamutMetadataEPNS0_5LayerENS0_"
+                        "15HdrContentGamutE",
+                        FN(hk_vi_hdr_gamut)},
+    [H_VI_HDR_TONEMAP] = {"_ZN2nn2vi39SetLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerENS0_"
+                          "14HdrToneMappingE",
+                          FN(hk_vi_hdr_tonemap)},
+    [H_VI_HDR_STATUS] = {"_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_"
+                         "7DisplayE",
+                         FN(hk_vi_hdr_status)},
+    [H_VI_HDR_PAPER_WHITE] = {"_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE",
+                              FN(hk_vi_hdr_paper_white)},
+    [H_VI_VRR_SUPPORTED] = {"_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE",
+                            FN(hk_vi_vrr_supported)},
 
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever
@@ -875,4 +976,4 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
 
 const uint32_t g_o2n_gfx_hook_count = O2N_ARRAY_SIZE(g_o2n_gfx_hooks);
 
-_Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= 64, "first-call bits are a uint64_t");
+_Static_assert(H_IMPLEMENTED <= 64, "first-call bits are a uint64_t (H_* hooks only)");
