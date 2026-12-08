@@ -78,7 +78,7 @@ CONFIG="$MBED/include/mbedtls/config.h"
 # 2.6.1.
 sed -i -e 's|^//#define MBEDTLS_CMAC_C$|#define MBEDTLS_CMAC_C|' \
     -e 's|^//#define MBEDTLS_CHECK_PARAMS$|#define MBEDTLS_CHECK_PARAMS|' \
-    -e 's|^//#define MBEDTLS_PARAM_FAILED( cond )[[:space:]]*\*[[:space:]]*assert( cond )$|#define MBEDTLS_PARAM_FAILED( cond ) ((void) 0)|' \
+    -e 's|^//#define MBEDTLS_PARAM_FAILED( cond )[[:space:]]*assert( cond )$|#define MBEDTLS_PARAM_FAILED( cond ) ((void) 0)|' \
     "$CONFIG"
 for opt in MBEDTLS_CMAC_C MBEDTLS_CHECK_PARAMS MBEDTLS_CIPHER_MODE_XTS MBEDTLS_CIPHER_MODE_CTR \
         MBEDTLS_PKCS1_V21; do
