@@ -38,6 +38,18 @@ def zbic_nso(segs=SEGS, name=b"main\0"):
     return bytes(head) + name + bytes(body)
 
 
+def have_zstd():
+    """o2n_zbic hands the transcoded frames to a stock zstd decoder."""
+    for mod in ("backports.zstd", "compression.zstd", "zstandard"):
+        try:
+            __import__(mod)
+            return True
+        except ImportError:
+            pass
+    return False
+
+
+@unittest.skipUnless(have_zstd(), "no zstd decoder (Python 3.14, backports.zstd or zstandard)")
 class ZbicNsoTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
