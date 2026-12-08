@@ -28,6 +28,7 @@
 #include "o2n/npdm.h"
 #include "o2n/nso.h"
 #include "o2n/rewrite.h"
+#include "o2n/pacga.h"
 #include "o2n/s2only.h"
 #include "o2n/nro.h"
 #include "o2n/pgate.h"
@@ -423,6 +424,16 @@ static bool vdec_complete(bool log)
         }
         return false;
     }
+    for (uint32_t g = 0; g < g_o2n_vdec_need_one_count && !missing; g++) {
+        bool any = false;
+        for (uint32_t k = 0; k < 4 && !any; k++) {
+            const char *n = g_o2n_vdec_need_one[g][k];
+            any = n[0] && find_sym(n, false);
+        }
+        if (!any) {
+            missing = g_o2n_vdec_need_one[g][0];
+        }
+    }
     if (missing) {
         if (log) {
             O2N_ERR("vdec: %u of %u nn::codec decoder functions found (no %s); the SDK's "
@@ -526,6 +537,38 @@ static void log_limits(const char *when)
     }
     svcCloseHandle((Handle)h);
     O2N_INFO("limits %s (used/max):%s", when, line);
+}
+
+/* A Switch 1 application has 96 threads (pm's application resource limit);
+   Zelda: Ocarina of Time alone wants 93 by the time it opens its first
+   movie, and the runtime holds a few. pm:shell BoostApplicationThreadResourceLimit
+   (11.0.0+, the call the system makes for some applications) raises the
+   limit of the running application. Logged with the limit before and after. */
+static void boost_threads(void)
+{
+    s64 before = -1, after = -1;
+    u64 h = 0;
+    bool have = R_SUCCEEDED(svcGetInfo(&h, InfoType_ResourceLimit, INVALID_HANDLE, 0)) && h;
+    if (have) {
+        svcGetResourceLimitLimitValue(&before, (Handle)h, LimitableResource_Threads);
+    }
+    Result rc = pmshellInitialize();
+    if (R_SUCCEEDED(rc)) {
+        rc = pmshellBoostApplicationThreadResourceLimit();
+        pmshellExit();
+    }
+    if (have) {
+        svcGetResourceLimitLimitValue(&after, (Handle)h, LimitableResource_Threads);
+        svcCloseHandle((Handle)h);
+    }
+    if (R_SUCCEEDED(rc)) {
+        O2N_INFO("threads: pm:shell BoostApplicationThreadResourceLimit: limit %ld -> %ld",
+                 (long)before, (long)after);
+    } else {
+        O2N_ERR("threads: pm:shell BoostApplicationThreadResourceLimit: 0x%x; the limit stays "
+                "%ld",
+                rc, (long)before);
+    }
 }
 
 /* libnx: 0 = for an NSO, keep the applet open until process exit and leave
@@ -799,6 +842,7 @@ static void supervise(Handle game_thread)
             svcSleepThread(o2n_stall_wait_ns());
         }
         o2n_reclaim_tick();
+        o2n_vdec_tick();
         o2n_stall_gap_tick();
         o2n_diagfile_tick(); /* one write of a diagnostic file, if one is queued */
         if (armTicksToNs(armGetSystemTick() - last) >= STATUS_EVERY_NS) {
@@ -1373,6 +1417,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     memset((void *)(uintptr_t)g_b.src, 0, modules_end);
     g_b.opt.scale_ticks = np->switch2;
     g_b.opt.gate_entry = (uint64_t)(uintptr_t)&o2n_svc_trampoline;
+    uint64_t pac_key[2];
+    for (unsigned k = 0; k < 2; k++) {
+        rc = svcGetInfo(&pac_key[k], InfoType_RandomEntropy, INVALID_HANDLE, k);
+        if (R_FAILED(rc)) {
+            FAIL("generic PAC key entropy: 0x%x", rc);
+        }
+    }
+    o2n_pacga_set_key(pac_key[0], pac_key[1]);
+    g_b.opt.pacga_entry = (uint64_t)(uintptr_t)&o2n_pacga;
     uint64_t patch_words = 0;
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         O2nModuleLayout *ml = &g_b.lay.mod[m];
@@ -1396,10 +1449,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_rewrite_scan((const uint32_t *)(uintptr_t)(g_b.src + ml->offset),
                          ml->hdr.seg[0].size / 4, &g_b.opt, &st);
         O2N_INFO("%-8s build %s at +0x%08lx size 0x%08lx: ret_pac %u nop %u rcpc %u lse %u svc "
-                 "%u tick %u (read+load+scan %lu ms)",
+                 "%u tick %u pacga %u (read+load+scan %lu ms)",
                  ml->name, bid, (unsigned long)ml->offset, (unsigned long)ml->size,
                  st.sites[O2N_SITE_RET_PAC], st.sites[O2N_SITE_NOP], st.sites[O2N_SITE_RCPC],
                  st.sites[O2N_SITE_LSE], st.sites[O2N_SITE_SVC], st.sites[O2N_SITE_TICK],
+                 st.sites[O2N_SITE_PACGA],
                  (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
         if (st.unsupported) {
             FAIL("%s: %u instruction(s) the rewriter cannot translate; first %08x at text+0x%x",
@@ -1498,7 +1552,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for
            nn::codec step aside when the runtime's decoder takes it over. */
-        bool hooked[64] = {false};
+        bool hooked[128] = {false};
+        if (g_o2n_gfx_hook_count > sizeof(hooked) / sizeof(hooked[0])) {
+            O2N_ERR("graphics hooks: %u, more than the %u this table holds",
+                    (unsigned)g_o2n_gfx_hook_count, (unsigned)(sizeof(hooked) / sizeof(hooked[0])));
+            wrc = -1;
+        }
         bool vdec_on = wrc == 0 && vdec_complete(false);
         for (uint32_t i = 0; i < g_o2n_gfx_hook_count && vdec_on; i++) {
             for (uint32_t j = 0; j < g_o2n_vdec_hook_count && !hooked[i]; j++) {
@@ -1762,7 +1821,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_movie_start();
     }
     if (vdec_hooks > 0) {
-        o2n_vdec_start();
+        o2n_vdec_defer();
     }
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         const O2nModuleLayout *ml = &g_b.lay.mod[m];
@@ -2037,6 +2096,35 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         return 0;
     }
 
+    /* The title's temporary storage (game.ini temporary_storage), before the game mounts it. */
+    if (gi->temporary_storage) {
+        u64 pid = 0;
+        Result rc = svcGetInfo(&pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
+        if (R_SUCCEEDED(rc)) {
+            FsSaveDataAttribute attr = {0};
+            attr.application_id = pid;
+            attr.save_data_type = FsSaveDataType_Temporary;
+            FsSaveDataCreationInfo crt = {0};
+            crt.save_data_size = (s64)gi->temporary_storage;
+            crt.journal_size = 0;
+            crt.available_size = 0x4000;
+            crt.owner_id = pid;
+            crt.save_data_space_id = FsSaveDataSpaceId_Temporary;
+            FsSaveDataMetaInfo meta = {0};
+            rc = fsCreateSaveDataFileSystem(&attr, &crt, &meta);
+        }
+        if (R_SUCCEEDED(rc)) {
+            O2N_INFO("temporary storage: made, 0x%lx bytes, for %016lx",
+                     (unsigned long)gi->temporary_storage, (unsigned long)pid);
+        } else if (R_VALUE(rc) == MAKERESULT(2, 2)) {
+            O2N_INFO("temporary storage: already there for %016lx", (unsigned long)pid);
+        } else {
+            O2N_ERR("temporary storage: making 0x%lx bytes for %016lx: 0x%x (2%03u-%04u)",
+                    (unsigned long)gi->temporary_storage, (unsigned long)pid, rc, R_MODULE(rc),
+                    R_DESCRIPTION(rc));
+        }
+    }
+
     /* The game's RomFS, from the dump on the SD card (fsp-srv 200). */
     const char *hide[O2N_ROMFS_HIDE_MAX];
     for (uint32_t i = 0; i < gi->romfs_hide_count; i++) {
@@ -2144,6 +2232,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_saltynx_find();
     handheld_clocks(gi);   /* needs sm, which closes below */
     o2n_nvn_clocks_open(); /* needs sm, which closes below */
+    boost_threads(); /* needs sm too */
     boot_step("closing the launcher's applet");
     __nx_applet_exit_mode = 2;
     appletExit();

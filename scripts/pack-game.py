@@ -37,6 +37,9 @@ Profile keys:
                    game's first EnsureSaveData, with the sizes of that time
   save_journal_size  its journal size in bytes, the most one commit may
                    write (default: nacptool's, 0x180000)
+  temporary_storage_size  temporary storage size in bytes (default: none). A
+                   game that mounts nn::fs temporary storage (Zelda: Ocarina
+                   of Time, "savt" at boot) aborts with 2002-1002 without it
 """
 
 import hashlib
@@ -178,7 +181,7 @@ def read_profile(path):
     except ValueError:
         die("title_id is not a number: %r" % prof["title_id"])
     prof["version"] = int(prof.get("version", "0") or "0", 0)
-    for k in ("save_size", "save_journal_size"):
+    for k in ("save_size", "save_journal_size", "temporary_storage_size"):
         if prof.get(k):
             try:
                 prof[k] = int(prof[k], 0)
@@ -196,6 +199,7 @@ NACP_ADDON_BASE = 0x3070
 NACP_SAVE_OWNER = 0x3078
 NACP_USER_SAVE = 0x3080
 NACP_USER_JOURNAL = 0x3088
+NACP_TEMPORARY_STORAGE = 0x3168  # libnx NacpStruct.temporary_storage_size
 
 
 def fix_nacp(path, tid, prof):
@@ -224,6 +228,9 @@ def fix_nacp(path, tid, prof):
         struct.pack_into("<q", nacp, NACP_USER_SAVE, prof["save_size"])
     if prof.get("save_journal_size"):
         struct.pack_into("<q", nacp, NACP_USER_JOURNAL, prof["save_journal_size"])
+    if prof.get("temporary_storage_size"):
+        struct.pack_into("<q", nacp, NACP_TEMPORARY_STORAGE, prof["temporary_storage_size"])
+        print("pack-game: temporary storage 0x%x bytes" % prof["temporary_storage_size"])
     nacp[NACP_VIDEO_CAPTURE] = 1
     with open(path, "wb") as f:
         f.write(nacp)

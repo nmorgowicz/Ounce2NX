@@ -2424,9 +2424,43 @@ void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us)
     *longest_us = __atomic_exchange_n(&g_fs_wait_max_us, 0, __ATOMIC_RELAXED);
 }
 
+/* Switch 2 services a Switch 1 does not have and that the SDK can do without: a GetServiceHandle for
+   one waits in sm for ever (sm holds a request for a name nobody registered), so the runtime answers
+   it at once with sm's NotRegistered, and the SDK takes its own failure path.
+     auddmg:u  the audio device manager (nn::audio::devmgr::detail::InitializeImpl, reached from
+               nn::audio::ListVirtualInputDevices): on an error it returns 0xa99 and goes on.
+               Zelda: Ocarina of Time's main thread waited there with the screen black. */
+static const char *const k_s2_only_services[] = {"auddmg:u"};
+#define SM_RC_NOT_REGISTERED 0xE15u
+
+static bool sm_absent(O2nIpcCall *c, void *msg, size_t cap)
+{
+    bool absent = false;
+    for (unsigned k = 0; k < sizeof(k_s2_only_services) / sizeof(k_s2_only_services[0]); k++) {
+        absent |= o2n_strcmp(c->sm_name, k_s2_only_services[k]) == 0;
+    }
+    if (!absent || !c->req.tipc || cap < 12) {
+        return false;
+    }
+    /* A TIPC reply: the request's type, one data word (the result), no handles. */
+    uint8_t *b = (uint8_t *)msg;
+    o2n_memset(b, 0, 12);
+    o2n_wr32(b, c->req.type);
+    o2n_wr32(b + 4, 1);
+    o2n_wr32(b + 8, SM_RC_NOT_REGISTERED);
+    O2N_INFO("ipc sm: \"%s\" is a Switch 2 service a Switch 1 lacks; answered NotRegistered "
+             "(0x%x) at once instead of waiting in sm",
+             c->sm_name, SM_RC_NOT_REGISTERED);
+    c->local = true;
+    return true;
+}
+
 bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, uint32_t *n_close)
 {
     *n_close = 0;
+    if (c->sm_get && sm_absent(c, msg, cap)) {
+        return true;
+    }
     /* The close request of a shared fsp-srv session: the session stays open
        for the game's other references (fs_clone). */
     if (c->parsed && c->req.type == 2 && sess_aliases(c->handle)) {

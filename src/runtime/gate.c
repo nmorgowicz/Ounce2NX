@@ -124,7 +124,75 @@ const char *o2n_gate_svc_name(uint32_t n)
 /* 0: free slot. A closed handle is cleared; a value the kernel reuses for
    another object fails the stall report's thread calls, which skip it. */
 static uint32_t g_threads[O2N_GATE_MAX_THREADS];
+static uint64_t g_thread_arg[O2N_GATE_MAX_THREADS]; /* CreateThread's argument */
 static uint32_t g_threads_full; /* a game thread the list could not hold */
+
+static void note_thread_arg(uint32_t handle, uint64_t arg)
+{
+    for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
+        if (__atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) == handle) {
+            __atomic_store_n(&g_thread_arg[i], arg, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+/* Whether size bytes at addr are mapped and readable. */
+static bool readable(uint64_t addr, uint64_t size)
+{
+    MemoryInfo mi;
+    u32 pi;
+    if (!addr || R_FAILED(svcQueryMemory(&mi, &pi, addr))) {
+        return false;
+    }
+    return (mi.perm & Perm_R) && mi.type != MemType_Unmapped &&
+           addr + size <= mi.addr + mi.size;
+}
+
+/* The SDK's nn::os::ThreadType keeps its name pointer at +0x1a0
+   (nn::os::SetThreadNamePointer in the Switch 2 SDK of Zelda: Ocarina of
+   Time); CreateThread's argument is the ThreadType for threads the SDK
+   makes. Logged once, when a game thread could not be made: which threads
+   hold the application's slots. */
+#define SDK_THREAD_NAME_OFF 0x1a0
+
+static void log_thread_census(uint32_t rc)
+{
+    static uint32_t told;
+    if (__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) {
+        return;
+    }
+    O2N_ERR("game CreateThread failed (0x%x): the game's threads, by name:", rc);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        uint32_t h = __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE);
+        if (!h) {
+            continue;
+        }
+        uint64_t arg = __atomic_load_n(&g_thread_arg[i], __ATOMIC_ACQUIRE);
+        char name[40] = "?";
+        if (readable(arg + SDK_THREAD_NAME_OFF, 8)) {
+            uint64_t np = *(const uint64_t *)(uintptr_t)(arg + SDK_THREAD_NAME_OFF);
+            if (readable(np, 1)) {
+                const char *src = (const char *)(uintptr_t)np;
+                uint32_t k = 0;
+                for (; k + 1 < sizeof(name) && readable(np + k, 1) && src[k]; k++) {
+                    char c = src[k];
+                    name[k] = (c >= 0x20 && c < 0x7f) ? c : '?';
+                }
+                name[k] = 0;
+            }
+        }
+        s32 prio = -1;
+        Result pr = svcGetThreadPriority(&prio, (Handle)h);
+        u64 tid = 0;
+        svcGetThreadId(&tid, (Handle)h);
+        O2N_ERR("  thread %lu prio %d%s: %s", (unsigned long)tid, (int)prio,
+                R_FAILED(pr) ? " (gone?)" : "", name);
+        n++;
+    }
+    O2N_ERR("  %u game threads listed (the runtime's own are not)", n);
+}
 
 void o2n_gate_note_thread(uint32_t handle)
 {
@@ -145,8 +213,10 @@ static void forget_thread(uint32_t handle)
 {
     for (uint32_t i = 0; handle && i < O2N_GATE_MAX_THREADS; i++) {
         uint32_t h = handle;
-        __atomic_compare_exchange_n(&g_threads[i], &h, 0, false, __ATOMIC_ACQ_REL,
-                                    __ATOMIC_RELAXED);
+        if (__atomic_compare_exchange_n(&g_threads[i], &h, 0, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_thread_arg[i], 0, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -170,6 +240,7 @@ void o2n_gate_reset(void)
     o2n_memset(g_svc_logged, 0, sizeof(g_svc_logged));
     o2n_memset(g_unimpl_logged, 0, sizeof(g_unimpl_logged));
     o2n_memset(g_threads, 0, sizeof(g_threads));
+    o2n_memset(g_thread_arg, 0, sizeof(g_thread_arg));
     __atomic_store_n(&g_stop_claimed, 0, __ATOMIC_RELEASE);
 }
 
@@ -1513,9 +1584,13 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         o2n_gate_describe(in[1], entry, sizeof(entry));
         u64 tid = 0;
         const char *how = core >= 3 ? " (folded)" : "";
+        if (r[0] != 0) {
+            log_thread_census((uint32_t)r[0]);
+        }
         if (r[0] == 0) {
             svcGetThreadId(&tid, (Handle)r[1]);
             o2n_gate_note_thread((uint32_t)r[1]);
+            note_thread_arg((uint32_t)r[1], in[2]);
             /* -2: the process's default core, which the kernel makes the
                thread's only core. The game's main thread is pinned there
                too, and the kernel never switches between threads of one

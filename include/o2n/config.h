@@ -391,6 +391,10 @@ typedef struct {
     char romfs_hide[O2N_ROMFS_HIDE_MAX][O2N_ROMFS_HIDE_LEN];
     uint32_t romfs_hide_count;
     uint32_t romfs_hide_bad_line;
+    /* temporary_storage = <bytes>: the runtime creates the title's nn::fs temporary storage of that size
+       before game entry, when the console has none (the system did not, for an Ounce2NX title). A game
+       that mounts it (Zelda: Ocarina of Time at boot) aborts with 2002-1002 without it. 0: not made. */
+    uint64_t temporary_storage;
     /* The language the game is told it is to use (IApplicationFunctions
        21, GetDesiredLanguage), in place of the console's: a language code
        such as "en-US". Empty: the console's answer. An invalid value sets

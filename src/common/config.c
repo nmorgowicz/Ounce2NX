@@ -1178,6 +1178,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->bisect_bad_line) {
                 gi->bisect_bad_line = lineno;
             }
+        } else if (strcmp(key, "temporary_storage") == 0) {
+            char *end = NULL;
+            unsigned long long v = strtoull(val, &end, 0);
+            if (end && end != val && !*end && v % 0x4000 == 0 && v <= (1ull << 32)) {
+                gi->temporary_storage = v;
+            }
         } else if (strcmp(key, "texture_size") == 0) {
             uint32_t ts = 0;
             if (parse_texture_size(val, &ts)) {
