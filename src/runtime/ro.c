@@ -281,14 +281,14 @@ static uint32_t load(O2nIpcRoReq *q)
     const O2nRewriteStats *st = &info.st;
     O2N_INFO("ldr:ro: %s build %s from 0x%lx (0x%lx bytes; text 0x%lx, ro 0x%lx, data 0x%lx; bss "
              "0x%lx bytes from 0x%lx): its SHA-256 is in a registered NRR; ret_pac %u nop %u rcpc "
-             "%u lse %u svc %u tick %u; patch area 0x%lx bytes, %lu words used; %d hook(s); %d "
+             "%u lse %u svc %u tick %u pacga %u; patch area 0x%lx bytes, %lu words used; %d hook(s); %d "
              "game_log/probe(s); %d profile patch(es); %u map retr%s; %lu ms",
              m->name, bid, (unsigned long)m->nro_src, (unsigned long)m->nro_size,
              (unsigned long)m->text_size, (unsigned long)m->ro_size,
              (unsigned long)(m->nro_size - m->text_size - m->ro_size), (unsigned long)m->bss_size,
              (unsigned long)m->bss_src, st->sites[O2N_SITE_RET_PAC], st->sites[O2N_SITE_NOP],
              st->sites[O2N_SITE_RCPC], st->sites[O2N_SITE_LSE], st->sites[O2N_SITE_SVC],
-             st->sites[O2N_SITE_TICK], (unsigned long)m->patch_size,
+             st->sites[O2N_SITE_TICK], st->sites[O2N_SITE_PACGA], (unsigned long)m->patch_size,
              (unsigned long)info.patch_used, info.hooks, info.entries, info.patches,
              info.map_retries,
              info.map_retries == 1 ? "y" : "ies", ms);

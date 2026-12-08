@@ -120,3 +120,30 @@ already built.
 | `hacbrewpack not found` | run `scripts/build-hacbrewpack.sh` |
 | The install stays at "checking" | the console lacks signature patches |
 | "No game files for this title" | copy the game (`sdftp.py push-game`) |
+
+## Host compatibility tests
+
+With Unicorn in a Python environment, `python3 -m unittest discover -s tests`
+executes generated CASP and PACGA stubs over register aliases, SP and NZCV.
+The rest of the suite covers the host tools: ZBIC preparation, the shader
+build cache, the desktop engine and the Windows bundle.
+
+For ARMv8.0 execution and atomic contention tests, install an AArch64 Linux
+cross compiler and qemu-user, then run:
+
+```bash
+aarch64-linux-gnu-gcc -O2 -march=armv8-a -static -pthread -I include \
+  tests/rewrite_casp_aarch64.c src/runtime/rewrite.c src/common/util.c -o /tmp/o2n-casp
+qemu-aarch64 -cpu cortex-a57 /tmp/o2n-casp
+aarch64-linux-gnu-gcc -O2 -march=armv8-a -mgeneral-regs-only -static -I include \
+  tests/rewrite_pacga_aarch64.c src/runtime/rewrite.c src/runtime/pacga.c \
+  src/common/util.c -o /tmp/o2n-pacga
+qemu-aarch64 -cpu cortex-a57 /tmp/o2n-pacga
+```
+
+PACGA uses an implementation-defined generic authenticator (SipHash-2-4,
+upper 32 bits) with a per-process key installed before game threads start.
+This preserves the SDK's context-integrity comparisons across threads and
+fibres; it does not reproduce the Switch 2 hardware key or its signatures.
+The helper is built with `-mgeneral-regs-only` so a rewritten instruction
+does not clobber the game's SIMD/FP state.

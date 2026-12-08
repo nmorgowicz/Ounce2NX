@@ -154,7 +154,7 @@ int o2n_rewrite_classify(uint32_t i, const O2nRewriteOptions *opt)
         return O2N_SITE_NOP;
     }
     if ((i & 0xFFE0FC00u) == 0x9AC03000u) { /* PACGA: result is data, not a pointer */
-        return O2N_SITE_UNSUPPORTED;
+        return opt && opt->pacga_entry ? O2N_SITE_PACGA : O2N_SITE_UNSUPPORTED;
     }
     if ((i & 0xFF200400u) == 0xF8200400u) { /* LDRAA, LDRAB */
         return O2N_SITE_UNSUPPORTED;
@@ -199,7 +199,8 @@ int o2n_rewrite_classify(uint32_t i, const O2nRewriteOptions *opt)
         return O2N_SITE_LSE;
     }
     if (is_casp(i)) {
-        return O2N_SITE_UNSUPPORTED;
+        /* Pair operands must start at even-numbered registers. */
+        return ((i >> 16) & 1) || (i & 1) ? O2N_SITE_UNSUPPORTED : O2N_SITE_LSE;
     }
     if ((i & 0x3F200C00u) == 0x19000000u) { /* LDAPUR*, STLUR* */
         return O2N_SITE_UNSUPPORTED;
@@ -330,6 +331,86 @@ static void restore_scratch(Asm *a, const unsigned *regs, int count, int frame)
             put(a, single ? e_ldr_off(r1, p * 16) : e_ldp_off(r1, regs[p * 2 + 1], p * 16));
         }
     }
+}
+
+/* CASP has two register pairs, so the three-operand scratch picker is not
+ * sufficient. All temporaries are saved and restored, including caller-saved
+ * and callee-saved registers. X18 (platform register), FP and LR stay out. */
+static int pick_pair_scratch(unsigned *out, int count, unsigned rs, unsigned rt, unsigned rn)
+{
+    static const unsigned pool[] = {9, 10, 11, 12, 13, 14, 15, 16, 17,
+                                    0, 1, 2, 3, 4, 5, 6, 7, 8,
+                                    19, 20, 21, 22, 23, 24, 25, 26, 27, 28};
+    int n = 0;
+    for (size_t k = 0; k < O2N_ARRAY_SIZE(pool) && n < count; k++) {
+        unsigned r = pool[k];
+        if (r != rs && r != rs + 1 && r != rt && r != rt + 1 && r != rn) {
+            out[n++] = r;
+        }
+    }
+    return n == count ? 0 : -1;
+}
+
+static bool emit_casp(Asm *a, uint32_t i, uint64_t ret)
+{
+    bool sf = (i >> 30) & 1, acq = (i >> 22) & 1, rel = (i >> 15) & 1;
+    unsigned rs = (i >> 16) & 31, rt = i & 31, rn = (i >> 5) & 31;
+    unsigned r[5];
+    int count = 4 + (rn == REG_SP);
+    if (pick_pair_scratch(r, count, rs, rt, rn) != 0) {
+        return false;
+    }
+    unsigned lo = r[0], hi = r[1], status = r[2], flags = r[3];
+    unsigned addr = rn == REG_SP ? r[4] : rn;
+    int frame = save_scratch(a, r, count);
+    if (rn == REG_SP) {
+        put(a, e_add_imm(addr, REG_SP, (unsigned)frame));
+    }
+    put(a, E_MRS_NZCV(flags));
+    uint64_t loop = pc(a);
+    put(a, 0x887F0000u | ((unsigned)sf << 30) | ((unsigned)acq << 15) |
+           (hi << 10) | (addr << 5) | lo); /* LDXP / LDAXP */
+    put(a, e_cmp(sf, lo, rs));
+    size_t low_branch = a->n;
+    put(a, 0); /* b.ne mismatch */
+    put(a, e_cmp(sf, hi, rs + 1));
+    size_t high_branch = a->n;
+    put(a, 0); /* b.ne mismatch */
+    put(a, 0x88200000u | ((unsigned)sf << 30) | ((unsigned)rel << 15) |
+           (status << 16) | ((rt + 1) << 10) | (addr << 5) | rt);
+    put_cbnz_w(a, status, loop);
+    size_t done_branch = a->n;
+    put(a, 0); /* b done */
+    uint64_t mismatch = pc(a);
+    /* On ARMv8.0 LDXP of two 64-bit words is not an atomic snapshot by
+     * itself. Even on comparison failure, validate the pair by storing it
+     * unchanged with STXP and retrying if another writer interfered.
+     * See GCC PR111404 and ARM's atomics ABI. */
+    put(a, 0x88200000u | ((unsigned)sf << 30) | (status << 16) |
+           (hi << 10) | (addr << 5) | lo);
+    put_cbnz_w(a, status, loop);
+    uint64_t done = pc(a);
+    put(a, e_mov(sf, rs, lo));
+    if (rs + 1 != REG_ZR) {
+        put(a, e_mov(sf, rs + 1, hi));
+    }
+    put(a, E_MSR_NZCV(flags));
+    restore_scratch(a, r, count, frame);
+    bool ok = put_b(a, ret);
+    size_t branches[] = {low_branch, high_branch};
+    for (unsigned k = 0; k < 2; k++) {
+        size_t at = branches[k];
+        if (at < a->cap) {
+            uint64_t source = a->base + at * 4;
+            a->out[at] = 0x54000000u | (((uint32_t)((mismatch - source) >> 2) & 0x7FFFFu) << 5) |
+                         COND_NE;
+        }
+    }
+    if (done_branch < a->cap) {
+        uint64_t source = a->base + done_branch * 4;
+        a->out[done_branch] = 0x14000000u | ((uint32_t)((done - source) >> 2) & 0x3FFFFFFu);
+    }
+    return ok;
 }
 
 static bool emit_lse_amo(Asm *a, uint32_t i, uint64_t ret)
@@ -500,15 +581,69 @@ static bool emit_svc(Asm *a, uint32_t i, uint64_t ret, uint64_t gate)
     return put_b(a, ret);
 }
 
+/* Load an original source into an AAPCS argument after saving caller state.
+ * X0..X18 and LR are in the frame; X19..FP have not changed. PACGA's first
+ * source register 31 is XZR, but its second source register 31 is SP. */
+static void pacga_argument(Asm *a, unsigned dest, unsigned source, bool sp)
+{
+    if (source == REG_ZR) {
+        put(a, sp ? e_add_imm(dest, REG_SP, 176) : e_movz(true, dest, 0));
+    } else if (source <= 18 || source == 30) {
+        put(a, e_ldr_off(dest, (source == 30 ? 19 : source) * 8));
+    } else {
+        put(a, e_mov(true, dest, source));
+    }
+}
+
+static bool emit_pacga(Asm *a, uint32_t i, uint64_t ret, uint64_t helper)
+{
+    if (!helper) {
+        return false;
+    }
+    put(a, (uint32_t)helper);
+    put(a, (uint32_t)(helper >> 32));
+    unsigned regs[20];
+    for (unsigned r = 0; r < 19; r++) {
+        regs[r] = r;
+    }
+    regs[19] = 30;
+    /* Ten pairs plus one slot for NZCV, with 16-byte stack alignment. */
+    const int frame = 176;
+    put(a, e_stp_pre(0, 1, -frame));
+    for (unsigned pair = 1; pair < 10; pair++) {
+        put(a, e_stp_off(regs[pair * 2], regs[pair * 2 + 1], pair * 16));
+    }
+    put(a, E_MRS_NZCV(9));
+    put(a, 0xF9000000u | (20u << 10) | (REG_SP << 5) | 9u); /* str x9,[sp,#160] */
+    pacga_argument(a, 0, (i >> 5) & 31, false);
+    pacga_argument(a, 1, (i >> 16) & 31, true);
+    int64_t delta = (int64_t)(a->base - pc(a));
+    put(a, 0x58000000u | (((uint32_t)(delta >> 2) & 0x7FFFFu) << 5) | 16u);
+    put(a, 0xD63F0200u); /* blr x16; helper is built with -mgeneral-regs-only */
+    unsigned rd = i & 31;
+    if (rd <= 18 || rd == 30) {
+        unsigned slot = rd == 30 ? 19 : rd;
+        put(a, 0xF9000000u | (slot << 10) | (REG_SP << 5)); /* store result in saved Rd */
+    } else if (rd != REG_ZR) {
+        put(a, e_mov(true, rd, 0));
+    }
+    put(a, e_ldr_off(9, 160));
+    put(a, E_MSR_NZCV(9));
+    restore_scratch(a, regs, 20, frame);
+    return put_b(a, ret);
+}
+
 size_t o2n_rewrite_stub_words(uint32_t insn, const O2nRewriteOptions *opt)
 {
     switch (o2n_rewrite_classify(insn, opt)) {
     case O2N_SITE_LSE:
-        return 24;
+        return is_casp(insn) ? 32 : 24;
     case O2N_SITE_SVC:
         return 9 + 1; /* + alignment pad */
     case O2N_SITE_TICK:
         return 8;
+    case O2N_SITE_PACGA:
+        return 44;
     default:
         return 0;
     }
@@ -523,10 +658,16 @@ long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,
     bool ok;
     switch (o2n_rewrite_classify(insn, opt)) {
     case O2N_SITE_LSE:
-        ok = is_cas(insn) ? emit_cas(&a, insn, ret) : emit_lse_amo(&a, insn, ret);
+        ok = is_casp(insn) ? emit_casp(&a, insn, ret)
+                          : is_cas(insn) ? emit_cas(&a, insn, ret) : emit_lse_amo(&a, insn, ret);
         break;
     case O2N_SITE_TICK:
         ok = emit_tick(&a, insn, ret);
+        break;
+    case O2N_SITE_PACGA:
+        /* The literal is at a.base; its code entry is two words later. */
+        entry = 2;
+        ok = emit_pacga(&a, insn, ret, opt ? opt->pacga_entry : 0);
         break;
     case O2N_SITE_SVC:
         if (pc(&a) & 7) {
@@ -620,7 +761,7 @@ int o2n_rewrite_apply(O2nRewriteTarget *t, const O2nRewriteOptions *opt, O2nRewr
 const char *o2n_site_kind_name(int kind)
 {
     static const char *const names[O2N_SITE_KINDS] = {"ret_pac", "nop", "rcpc",
-                                                      "lse",     "svc", "tick"};
+                                                      "lse",     "svc", "tick", "pacga"};
     if (kind >= 0 && kind < O2N_SITE_KINDS) {
         return names[kind];
     }
