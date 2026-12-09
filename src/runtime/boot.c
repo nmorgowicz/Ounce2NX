@@ -1335,6 +1335,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "lines",
              O2N_GAME_INFO_NAME, gi->draw_marker_bad_line, O2N_DRAW_MARKER_MAX);
     }
+    if (gi->op_marker_bad_line) {
+        FAIL("%s line %u: op_marker must be a comma-separated subset of barrier,counter,program",
+             O2N_GAME_INFO_NAME, gi->op_marker_bad_line);
+    }
     if (gi->timestamps_bad_line) {
         FAIL("%s line %u: gpu_timestamps must be ns or raw", O2N_GAME_INFO_NAME,
              gi->timestamps_bad_line);
@@ -2018,8 +2022,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      O2N_GAME_INFO_NAME, gi->draw_marker_count);
         }
         o2n_nvn_set_draw_markers(keys, gi->draw_marker_count);
+        if (gi->op_marker) {
+            O2N_INFO("%s: GPU operation markers enabled (game.ini op_marker mask 0x%x)",
+                     O2N_GAME_INFO_NAME, gi->op_marker);
+            o2n_nvn_set_op_markers(gi->op_marker);
+        }
         if (gi->draw_marker_flush) {
-            O2N_INFO("%s: the markers' fences wait for the marked draw's work and its cache "
+            O2N_INFO("%s: the markers' fences wait for the marked work and its cache "
                      "flush (game.ini draw_marker_flush)",
                      O2N_GAME_INFO_NAME);
             o2n_nvn_set_draw_marker_flush(true);

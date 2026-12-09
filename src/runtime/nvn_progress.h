@@ -14,6 +14,17 @@
 
 /* The keys set at boot (0: markers off). Read on every draw, so a plain load. */
 extern uint32_t nvn_progress_marker_nkeys;
+extern uint32_t nvn_progress_op_mask;
+
+void nvn_progress_op_after(NvnQueueHost *q, uint32_t op, uint64_t detail, uint32_t aux);
+
+static inline __attribute__((always_inline)) void nvn_progress_op_mark(
+    NvnQueueHost *q, uint32_t op, uint64_t detail, uint32_t aux)
+{
+    if (nvn_progress_op_mask & op) {
+        nvn_progress_op_after(q, op, detail, aux);
+    }
+}
 
 /* Whether the bound vertex or fragment program has shader key k. */
 static inline bool nvn_prog_has(const NvnReplayState *rs, uint64_t k)

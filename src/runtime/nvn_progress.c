@@ -7,25 +7,28 @@
 #include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "nvn_progress.h"
+#include "nvn_stall.h"
 
 /* Restricted diagnostic draw markers. Slots are reclaimed only after a
    nonblocking fence poll confirms completion; pending command buffers never
    own a reusable fence. */
-#define DRAW_MARKER_RING 1024u
+#define DRAW_MARKER_RING 16384u
 typedef struct {
     DkFence fence;
     uint64_t record, key, seq;
-    uint32_t queue;
+    uint32_t queue, op, aux;
     volatile uint32_t state; /* 0 free, 1 in current list, 2 submitted, 3 completed, 4 polling */
 } DrawMarker;
 static DrawMarker g_draw_marker_ring[DRAW_MARKER_RING];
 static uint64_t g_draw_marker_last_record[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_key[NVN_MAX_QUEUES];
+static uint32_t g_draw_marker_last_op[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_seq[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_seq;
 static uint32_t g_draw_marker_next, g_draw_marker_overflow;
 static uint64_t g_draw_marker_keys[O2N_DRAW_MARKER_MAX];
 uint32_t nvn_progress_marker_nkeys;
+uint32_t nvn_progress_op_mask;
 /* draw_marker_flush: the markers' fences flush (deko3d SignalFence flush):
    the fence's syncpoint increment waits for the work before it to finish and
    its caches to flush, so a passed fence means the draw's work is done, not
@@ -38,6 +41,11 @@ void o2n_nvn_set_draw_markers(const uint64_t *keys, uint32_t n)
     for (uint32_t i = 0; i < nvn_progress_marker_nkeys; i++) {
         g_draw_marker_keys[i] = keys[i];
     }
+}
+
+void o2n_nvn_set_op_markers(uint32_t mask)
+{
+    nvn_progress_op_mask = mask;
 }
 
 void o2n_nvn_set_draw_marker_flush(bool flush)
@@ -59,6 +67,7 @@ static void draw_marker_poll(uint32_t i)
             m->seq > __atomic_load_n(&g_draw_marker_last_seq[qi], __ATOMIC_RELAXED)) {
             __atomic_store_n(&g_draw_marker_last_record[qi], m->record, __ATOMIC_RELAXED);
             __atomic_store_n(&g_draw_marker_last_key[qi], m->key, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_draw_marker_last_op[qi], m->op, __ATOMIC_RELAXED);
             __atomic_store_n(&g_draw_marker_last_seq[qi], m->seq, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&m->state, 3, __ATOMIC_RELEASE);
@@ -70,7 +79,7 @@ static void draw_marker_poll(uint32_t i)
 /* Called only after a real draw or a dispatch that stays on its own queue.
    The fence is queued after it, without
    replacing the draw, submitting the list, or waiting for the GPU. */
-static void draw_marker_after(NvnQueueHost *q, uint64_t key)
+static void draw_marker_after(NvnQueueHost *q, uint64_t key, uint32_t op, uint32_t aux)
 {
     uint32_t qi = (uint32_t)(q - g_nvn.queues);
     for (uint32_t n = 0; n < DRAW_MARKER_RING; n++) {
@@ -87,6 +96,8 @@ static void draw_marker_after(NvnQueueHost *q, uint64_t key)
         __atomic_store_n(&m->state, 0, __ATOMIC_RELEASE);
         m->record = q->records;
         m->key = key;
+        m->op = op;
+        m->aux = aux;
         m->queue = qi;
         m->seq = ++g_draw_marker_seq;
         dkCmdBufSignalFence(q->cb, &m->fence, nvn_progress_marker_flush);
@@ -94,14 +105,14 @@ static void draw_marker_after(NvnQueueHost *q, uint64_t key)
         g_draw_marker_next = (i + 1) % DRAW_MARKER_RING;
         return;
     }
-    g_draw_marker_overflow++;
+    __atomic_fetch_add(&g_draw_marker_overflow, 1, __ATOMIC_RELAXED);
 }
 
 void nvn_progress_marker_bound(NvnQueueHost *q, const NvnReplayState *rs)
 {
     for (uint32_t i = 0; i < nvn_progress_marker_nkeys; i++) {
         if (nvn_prog_has(rs, g_draw_marker_keys[i])) {
-            draw_marker_after(q, g_draw_marker_keys[i]);
+            draw_marker_after(q, g_draw_marker_keys[i], 0, 0);
         }
     }
 }
@@ -110,10 +121,15 @@ void nvn_progress_dispatch_bound(NvnQueueHost *q, uint64_t key)
 {
     for (uint32_t i = 0; i < nvn_progress_marker_nkeys; i++) {
         if (g_draw_marker_keys[i] == key) {
-            draw_marker_after(q, key);
+            draw_marker_after(q, key, 0, 0);
             return;
         }
     }
+}
+
+void nvn_progress_op_after(NvnQueueHost *q, uint32_t op, uint64_t detail, uint32_t aux)
+{
+    draw_marker_after(q, detail, op, aux);
 }
 
 void nvn_progress_marker_submitted(NvnQueueHost *q)
@@ -147,6 +163,35 @@ bool nvn_progress_marker_bracket(uint32_t qi, uint64_t *done_rec)
     return true;
 }
 
+static const char *marker_name(uint32_t op)
+{
+    switch (op) {
+    case O2N_OP_MARKER_BARRIER: return "barrier";
+    case O2N_OP_MARKER_COUNTER: return "counter";
+    case O2N_OP_MARKER_PROGRAM: return "program";
+    default: return "draw/dispatch";
+    }
+}
+
+static const char *counter_pool_cache(uint64_t addr)
+{
+    for (uint32_t s = 0, n = nvn_pools_top(); s < n; s++) {
+        const NvnPoolHost *h = &g_nvn.pools[s];
+        if (!h->used) {
+            continue;
+        }
+        bool found = h->state == 1 && h->gpu && addr >= h->gpu && addr - h->gpu < h->size;
+        for (const NvnRange *e = h->ranges; !found && e; e = e->next) {
+            found = addr >= e->gpu && addr - e->gpu < e->hi - e->lo;
+        }
+        if (found) {
+            return (h->flags & NVN_POOL_CPU_NO_ACCESS) ? "CPU-no-access"
+                   : o2n_nvn_pool_cpu_cached(h->flags) ? "CPU-cached" : "CPU-uncached";
+        }
+    }
+    return "CPU cache mode unknown";
+}
+
 void nvn_progress_marker_report(void)
 {
     uint32_t pending = 0;
@@ -164,6 +209,20 @@ void nvn_progress_marker_report(void)
             uint32_t state = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
             if (m->queue == qi && (state == 1 || state == 2 || state == 4)) {
                 pending++;
+                if (m->op == O2N_OP_MARKER_BARRIER) {
+                    O2N_INFO("stall: NVN queue %u outstanding barrier record %lu flags 0x%lx",
+                             qi + 1, (unsigned long)m->record, (unsigned long)m->key);
+                } else if (m->op == O2N_OP_MARKER_COUNTER && m->aux != 1) {
+                    char what[1024];
+                    gpu_addr_describe(m->key, what, sizeof(what));
+                    O2N_INFO_LONG("stall: NVN queue %u outstanding counter record %lu destination "
+                                  "0x%lx (%s): %s",
+                                  qi + 1, (unsigned long)m->record, (unsigned long)m->key,
+                                  counter_pool_cache(m->key), what);
+                } else if (m->op == O2N_OP_MARKER_COUNTER) {
+                    O2N_INFO("stall: NVN queue %u outstanding counter reset record %lu",
+                             qi + 1, (unsigned long)m->record);
+                }
                 if (m->seq < first) {
                     first = m->seq;
                     unconfirmed = m;
@@ -173,21 +232,31 @@ void nvn_progress_marker_report(void)
         }
         uint64_t done_seq = __atomic_load_n(&g_draw_marker_last_seq[qi], __ATOMIC_ACQUIRE);
         if (done_seq || unconfirmed) {
-            O2N_INFO("stall: NVN draw markers queue %u: last-completed %s%lu key %016lx; "
-                     "first-unconfirmed %s",
-                     qi + 1, done_seq ? "record " : "none ",
-                     (unsigned long)(done_seq ? __atomic_load_n(&g_draw_marker_last_record[qi],
-                                                                __ATOMIC_RELAXED)
-                                              : 0),
-                     (unsigned long)__atomic_load_n(&g_draw_marker_last_key[qi],
-                                                    __ATOMIC_RELAXED),
-                     unconfirmed ? "pending" : "none");
-            if (unconfirmed) {
-                O2N_INFO("stall: NVN draw markers queue %u: first-unconfirmed record %lu key "
-                         "%016lx (%s)",
-                         qi + 1, (unsigned long)unconfirmed->record,
-                         (unsigned long)unconfirmed->key,
+            if (done_seq) {
+                uint32_t op = __atomic_load_n(&g_draw_marker_last_op[qi], __ATOMIC_RELAXED);
+                uint64_t record = __atomic_load_n(&g_draw_marker_last_record[qi], __ATOMIC_RELAXED);
+                uint64_t key = __atomic_load_n(&g_draw_marker_last_key[qi], __ATOMIC_RELAXED);
+                if (op) {
+                    O2N_INFO("stall: NVN markers queue %u: last-passed record %lu %s",
+                             qi + 1, (unsigned long)record, marker_name(op));
+                } else {
+                    O2N_INFO("stall: NVN markers queue %u: last-passed record %lu %s key %016lx",
+                             qi + 1, (unsigned long)record, marker_name(op), (unsigned long)key);
+                }
+            } else {
+                O2N_INFO("stall: NVN markers queue %u: last-passed none", qi + 1);
+            }
+            if (unconfirmed && unconfirmed->op) {
+                O2N_INFO("stall: NVN markers queue %u: first-unconfirmed record %lu %s (%s)",
+                         qi + 1, (unsigned long)unconfirmed->record, marker_name(unconfirmed->op),
                          unconfirmed_state == 1 ? "not submitted" : "GPU fence not passed");
+            } else if (unconfirmed) {
+                O2N_INFO("stall: NVN markers queue %u: first-unconfirmed record %lu %s key "
+                         "%016lx (%s)", qi + 1, (unsigned long)unconfirmed->record,
+                         marker_name(0), (unsigned long)unconfirmed->key,
+                         unconfirmed_state == 1 ? "not submitted" : "GPU fence not passed");
+            } else {
+                O2N_INFO("stall: NVN markers queue %u: first-unconfirmed none", qi + 1);
             }
         }
     }

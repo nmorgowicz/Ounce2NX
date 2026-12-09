@@ -1327,6 +1327,34 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->draw_marker_bad_line) {
                 gi->draw_marker_bad_line = lineno;
             }
+        } else if (strcmp(key, "op_marker") == 0) {
+            uint32_t mask = 0;
+            char *part = val;
+            bool valid = true;
+            for (;;) {
+                char *comma = strchr(part, ',');
+                if (comma) {
+                    *comma = '\0';
+                }
+                part = trim(part);
+                uint32_t bit = strcmp(part, "barrier") == 0 ? O2N_OP_MARKER_BARRIER
+                               : strcmp(part, "counter") == 0 ? O2N_OP_MARKER_COUNTER
+                               : strcmp(part, "program") == 0 ? O2N_OP_MARKER_PROGRAM : 0;
+                if (!bit || (mask & bit)) {
+                    valid = false;
+                    break;
+                }
+                mask |= bit;
+                if (!comma) {
+                    break;
+                }
+                part = comma + 1;
+            }
+            if (valid && !gi->op_marker) {
+                gi->op_marker = mask;
+            } else if (!gi->op_marker_bad_line) {
+                gi->op_marker_bad_line = lineno;
+            }
         } else if (strcmp(key, "draw_marker_flush") == 0) {
             int i = lookup(val, k_onoff, 2);
             if (i >= 0) {

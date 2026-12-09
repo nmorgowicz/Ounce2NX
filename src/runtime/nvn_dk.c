@@ -4159,7 +4159,7 @@ static void ring_submit(NvnQueueHost *q)
     g_ring_rec_lo[q - g_nvn.queues] = q->records;
     dkQueueSubmitCommands(q->q, list);
     dkQueueFlush(q->q);
-    if (nvn_progress_marker_nkeys) {
+    if (nvn_progress_marker_nkeys || nvn_progress_op_mask) {
         nvn_progress_marker_submitted(q);
     }
     /* From here on the list may run on the GPU: a later failed kickoff (or
@@ -9220,6 +9220,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     }
     case OP_PROGRAM:
         bind_program(q, pl);
+        nvn_progress_op_mark(q, O2N_OP_MARKER_PROGRAM, 0, 0);
         break;
     case OP_UBO:
     case OP_SSBO: {
@@ -9493,6 +9494,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_BARRIER: {
         const RecWords *r = pl;
         barrier(q, r->words[0]);
+        nvn_progress_op_mark(q, O2N_OP_MARKER_BARRIER, r->words[0], 0);
         fp_count(q, true, r->words[0]);
         break;
     }
@@ -9782,6 +9784,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             dkCmdBufReportCounter(cb, DkCounter_Timestamp, r->addr);
             ts_note(q, r->addr);
         }
+        nvn_progress_op_mark(q, O2N_OP_MARKER_COUNTER, r->addr, r->slot);
         break;
     }
     case OP_STATE:

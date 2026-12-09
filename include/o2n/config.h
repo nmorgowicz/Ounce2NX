@@ -300,6 +300,11 @@ enum { O2N_BIND_CACHE_OFF = 0, O2N_BIND_CACHE_ON = 1, O2N_BIND_CACHE_ALTERNATE =
 enum { O2N_TILED_CACHE_OFF = 0, O2N_TILED_CACHE_ON = 1, O2N_TILED_CACHE_ALTERNATE = 2 };
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
 enum { O2N_CACHED_POOLS_UNCACHED = 0, O2N_CACHED_POOLS_CACHED = 1 };
+enum {
+    O2N_OP_MARKER_BARRIER = 1u << 0,
+    O2N_OP_MARKER_COUNTER = 1u << 1,
+    O2N_OP_MARKER_PROGRAM = 1u << 2,
+};
 enum { O2N_DITHER_KEEP = 0, O2N_DITHER_FLAT = 1 };
 enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };
 
@@ -601,6 +606,8 @@ typedef struct {
        instead of only the front end passing it. Off by default: a flush per
        marker costs GPU time. */
     bool draw_marker_flush;
+    /* Diagnostic replay operations to mark, selected by game.ini op_marker. */
+    uint32_t op_marker, op_marker_bad_line;
     /* upscale = <group> [<value>]: the option group of the game's
        upscalers. The player's upscaling setting picks a member; with none,
        the member "<group>:<value>" (upscale_plain, a simple stretch) is on,

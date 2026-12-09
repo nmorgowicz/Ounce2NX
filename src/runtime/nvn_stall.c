@@ -668,7 +668,7 @@ bool gpu_stuck_report(uint32_t qi, const char *why)
     }
     g_gpu_stuck_reported[qi] = true;
     g_gpu_stuck_prog[qi] = prog;
-    if (nvn_progress_marker_nkeys) {
+    if (nvn_progress_marker_nkeys || nvn_progress_op_mask) {
         nvn_progress_marker_report();
     }
     stall_env_log();
@@ -683,7 +683,7 @@ bool gpu_stuck_report(uint32_t qi, const char *why)
     uint64_t hi = r->sent_rec, done = 0;
     uint32_t dseq = 0, ahead = 0;
     bool known = false, by_markers = false;
-    if (nvn_progress_marker_nkeys) {
+    if (nvn_progress_marker_nkeys || nvn_progress_op_mask) {
         uint64_t mrec;
         if (nvn_progress_marker_bracket(qi, &mrec)) {
             known = by_markers = true;
@@ -714,10 +714,10 @@ bool gpu_stuck_report(uint32_t qi, const char *why)
         if (by_markers) {
             /* o2n_log_long: the line names the outstanding window and goes
                past O2N_LOG_LINE_MAX; its tail must not be cut off. */
-            O2N_ERR_LONG("NVN: queue %u: %s: the GPU's last passed draw-marker fence is at record "
-                    "%lu (in list %lu): the GPU's front end got past there, records %lu-%lu are "
+            O2N_ERR_LONG("NVN: queue %u: %s: the GPU's last passed marker fence is at record "
+                    "%lu (in list %u): the GPU's front end got past there, records %lu-%lu are "
                     "outstanding (without draw_marker_flush the fence does not wait for the "
-                    "draws' work, so the hung draw is at or before the marked one; the timestamp "
+                    "work, so the hang may be at or before the marked record; the timestamp "
                     "reports lag behind the fences; their oldest unpassed list is below)",
                     qi + 1, why, (unsigned long)done, dseq, (unsigned long)lo,
                     (unsigned long)hi);

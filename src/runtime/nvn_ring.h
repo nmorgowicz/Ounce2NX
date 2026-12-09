@@ -135,7 +135,7 @@ static inline int64_t list_of_rec(const QueueRing *r, uint64_t rec)
    some 8000 records short of where the GPU actually hung). */
 static inline int64_t newest_passed_any(uint32_t qi, const QueueRing *r)
 {
-    if (nvn_progress_marker_nkeys) {
+    if (nvn_progress_marker_nkeys || nvn_progress_op_mask) {
         uint64_t done;
         if (nvn_progress_marker_bracket(qi, &done)) {
             int64_t s = list_of_rec(r, done);

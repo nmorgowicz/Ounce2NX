@@ -245,6 +245,7 @@ void o2n_nvn_set_shader_depth_off(const uint64_t *keys, uint32_t n);
 /* game.ini draw_marker keys: actual draws using these diagnostic shaders get
    nonblocking completion markers. Boot, before the game. */
 void o2n_nvn_set_draw_markers(const uint64_t *keys, uint32_t n);
+void o2n_nvn_set_op_markers(uint32_t mask);
 /* game.ini draw_marker_flush: the markers' fences wait for the marked draw's
    work and its cache flush, instead of only the GPU's front end passing it.
    Boot, before the game. */
