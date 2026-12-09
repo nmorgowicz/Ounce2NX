@@ -2874,7 +2874,7 @@ static uint64_t range_gpu(uint32_t slot, uint64_t off, uint64_t size, bool data)
    reaches the GPU. Made from the GPU arena at the first need. */
 #define STANDIN_SIZE (8u << 20) /* run 30 had a 6.75 MiB buffer without memory */
 static DkMemBlock g_standin;
-static bool g_standin_tried;
+static bool g_standin_logged;
 static uint32_t g_standin_uses;
 
 static uint64_t standin_gpu(uint32_t slot, uint64_t off, uint64_t size)
@@ -2885,17 +2885,28 @@ static uint64_t standin_gpu(uint32_t slot, uint64_t off, uint64_t size)
              (unsigned long)size);
         return 0;
     }
-    if (!g_standin_tried) {
-        g_standin_tried = true;
+    if (!g_standin) {
+        /* Made again each call until one is made: the first need is often in
+           a memory low (the same one that left the buffer without memory),
+           where deko3d's block fails too, and a one-shot attempt would leave
+           every such buffer at address 0, which faults the GPU channel. The
+           block needs no pool memory of its own, so it goes once the low
+           passes. */
         DkMemBlockMaker mm;
         dkMemBlockMakerDefaults(&mm, g_nvn.dev, STANDIN_SIZE);
         mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
         g_standin = memblock_create(&mm);
         if (g_standin) {
             memset(dkMemBlockGetCpuAddr(g_standin), 0, STANDIN_SIZE);
-        } else {
-            O2N_ERR("NVN: the stand-in block for buffers without GPU memory failed");
+            if (g_standin_logged) {
+                O2N_INFO("NVN: the stand-in block for buffers without GPU memory is made after "
+                         "a failed attempt");
+            }
+        } else if (!g_standin_logged) {
+            O2N_ERR("NVN: the stand-in block for buffers without GPU memory failed; buffers "
+                    "without memory keep address 0 until one is made");
         }
+        g_standin_logged = true;
     }
     if (!g_standin) {
         return 0;
@@ -11194,7 +11205,7 @@ static uint32_t device_reset(void)
         dkMemBlockDestroy(g_standin);
         g_standin = NULL;
     }
-    g_standin_tried = false;
+    g_standin_logged = false;
     if (g_probe_grid) {
         dkMemBlockDestroy(g_probe_grid);
         g_probe_grid = NULL;
