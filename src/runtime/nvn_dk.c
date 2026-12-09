@@ -208,23 +208,36 @@ static void stall_env_log(void)
     uint64_t total = 0, used = 0;
     svcGetInfo(&total, InfoType_TotalMemorySize, INVALID_HANDLE, 0);
     svcGetInfo(&used, InfoType_UsedMemorySize, INVALID_HANDLE, 0);
+    /* o2n_vsnprintf has no FP conversions, so the sensor's float is turned
+       into whole degrees and tenths here. */
     float soc_c = -1000.0f;
     static bool ts_up;
     static TsSession ts_session;
+    static Result ts_rc = 0xffffffff;
     if (!ts_up) {
-        if (R_SUCCEEDED(tsInitialize()) &&
-            R_SUCCEEDED(tsOpenSession(&ts_session, TsDeviceCode_LocationExternal))) {
-            ts_up = true;
+        ts_rc = tsInitialize();
+        if (R_SUCCEEDED(ts_rc)) {
+            ts_rc = tsOpenSession(&ts_session, TsDeviceCode_LocationExternal);
+        }
+        ts_up = R_SUCCEEDED(ts_rc);
+        if (!ts_up) {
+            O2N_ERR("stall: the temperature sensor is unavailable (0x%x)", ts_rc);
         }
     }
     if (ts_up && R_FAILED(tsSessionGetTemperature(&ts_session, &soc_c))) {
         soc_c = -1000.0f;
     }
-    O2N_ERR("stall: free %lu MiB in the process, %lu MiB given back by the runtime, %lu MiB "
-            "of the game's own memory given back, SoC temperature %.1f C",
+    int32_t soc_tenths =
+        (int32_t)(soc_c * 10.0f + (soc_c < 0.0f ? -0.5f : 0.5f));
+    bool soc_ok = soc_tenths > -9990;
+    uint64_t upt_ns = armTicksToNs(armGetSystemTick());
+    O2N_ERR("stall at uptime %lu s: free %lu MiB in the process, %lu MiB given back by the "
+            "runtime, %lu MiB of the game's own memory given back, SoC temperature %d.%d C",
+            (unsigned long)(upt_ns / 1000000000ull),
             (unsigned long)(total > used ? (total - used) >> 20 : 0),
             (unsigned long)(__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED) >> 20),
-            (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20), soc_c);
+            (unsigned long)(o2n_reclaim_own_bytes() >> 20),
+            soc_ok ? soc_tenths / 10 : -100, soc_ok ? soc_tenths % 10 : 0);
 }
 static uint64_t g_ring_rec_lo[NVN_MAX_QUEUES];
 /* A queue's stall is reported once per GPU progress point: the newest list

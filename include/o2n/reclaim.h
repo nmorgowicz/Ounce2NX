@@ -38,6 +38,9 @@ void o2n_reclaim_tick(void);
    the bytes given back. Rate limited; never on a game thread. */
 uint64_t o2n_reclaim_now(uint64_t want, bool failed);
 
+/* The game's own memory (MapPhysicalMemory) given back in all (any thread). */
+uint64_t o2n_reclaim_own_bytes(void);
+
 /* Times the game's threads were paused for a reclaim so far (any thread). */
 uint64_t o2n_reclaim_pauses(void);
 /* Nanoseconds the game's threads were held for reclaim batches so far. */

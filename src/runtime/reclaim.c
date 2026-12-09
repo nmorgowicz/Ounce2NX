@@ -991,6 +991,11 @@ uint64_t o2n_reclaim_pauses(void)
     return __atomic_load_n(&g_stat.pauses, __ATOMIC_RELAXED);
 }
 
+uint64_t o2n_reclaim_own_bytes(void)
+{
+    return __atomic_load_n(&g_stat.own_bytes, __ATOMIC_RELAXED);
+}
+
 uint64_t o2n_reclaim_now(uint64_t want, bool failed)
 {
     if (!g_ready) {
