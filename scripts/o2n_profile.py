@@ -39,6 +39,10 @@ TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 # Only in profile.ini of a profile folder: make game reads them.
 TITLE_KEYS = ("name", "folder", "title_id", "version", "author", "display_version",
               "save_size", "save_journal_size", "module_id")
+# Only in profile.ini too, but not a title key: whether the game's movies
+# cannot play on the Switch 1 without a pack (docs/profile.md, "Movie packs").
+GAME_KEYS = ("movie_pack_required",)
+PROFILE_KEYS = TITLE_KEYS + GAME_KEYS
 # Only in local.ini of a profile folder: paths on this machine, the
 # handheld clocks asked for on this console (game.ini's handheld_clocks) and
 # how the movies are re-encoded (the desktop app's Movies row).
@@ -55,6 +59,11 @@ GONE_KEYS = {
     "gpu_compute_order": "the runtime no longer adds those barriers",
     "movie_max_rate": "the movie bitrate cap follows the chosen size and frame rate now",
 }
+
+
+def flag_problem(k, v):
+    """Why v is not a value of a yes/no profile key, or None."""
+    return None if v in ("yes", "no") else "%s must be yes or no" % k
 
 
 def movie_problem(k, v):
@@ -248,21 +257,35 @@ def lines(path, version=None):
                 if v not in CLOCKS:
                     raise ProfileError("%s: handheld_clocks must be %s or %s" %
                                        (at, ", ".join(CLOCKS[:-1]), CLOCKS[-1]))
+            if k in GAME_KEYS:
+                problem = flag_problem(k, line.split("=", 1)[1].split(" #", 1)[0].strip())
+                if problem:
+                    raise ProfileError("%s: %s" % (at, problem))
             if k in MOVIE_DEFAULTS:
                 problem = movie_problem(k, line.split("=", 1)[1].split(" #", 1)[0].strip())
                 if problem:
                     raise ProfileError("%s: %s" % (at, problem))
-            if kind == "patches" and k in TITLE_KEYS:
+            if kind == "patches" and k in PROFILE_KEYS:
                 raise ProfileError("%s: %s goes in %s" % (at, k, PROFILE_NAME))
             if kind == "title" and several and k in ("version",) + VERSION_TITLE_KEYS:
                 raise ProfileError("%s: %s goes in %s/<version>/%s of a profile with %s/ "
                                    "(the version is the folder's name)" % (
                                        at, k, VERSIONS_DIR, VERSION_NAME, VERSIONS_DIR))
-            if kind == "version" and k in TITLE_KEYS and k not in VERSION_TITLE_KEYS:
+            if kind == "version" and k in PROFILE_KEYS and k not in VERSION_TITLE_KEYS:
                 raise ProfileError("%s: %s goes in %s (shared by the versions)" % (
                     at, k, PROFILE_NAME))
             out.append((at, line))
     return out
+
+
+def movie_pack_required(path, version=None):
+    """Whether the game's movies cannot play on the Switch 1 without a pack
+    (profile.ini's movie_pack_required = yes)."""
+    for _at, line in lines(path, version):
+        k, v = line.split("=", 1)
+        if k.strip() == "movie_pack_required":
+            return v.split(" #", 1)[0].strip().lower() == "yes"
+    return False
 
 
 def local_from_template(exefs):

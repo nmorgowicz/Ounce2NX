@@ -108,9 +108,10 @@ class TestWindowsCompat(unittest.TestCase):
             f.write(b"PFS0")
         try:
             fake_pg = mock.Mock()
+            info = {"folder": "pokopia", "movie_pack_required": False}
             with mock.patch.object(o2n_engine, "profile_dir", return_value="games/pokopia"), \
                  mock.patch.object(o2n_engine, "check_output"), \
-                 mock.patch.object(o2n_engine, "game_info", return_value={"folder": "pokopia"}), \
+                 mock.patch.object(o2n_engine, "game_info", return_value=info), \
                  mock.patch.object(o2n_engine, "refuse_wrong_dump"), \
                  mock.patch.object(o2n_engine, "emit"), \
                  mock.patch.object(o2n_engine, "script", return_value=fake_pg), \

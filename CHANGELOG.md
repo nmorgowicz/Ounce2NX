@@ -15,6 +15,11 @@ a version's list into its release notes (`scripts/release-notes.sh`).
 - Games built with SDK 22, whose code is compressed with ZBIC (such as
   Fire Emblem: Fortune's Weave), can be copied to the console and their
   shaders found. Their code goes to the SD card uncompressed.
+- A game profile can require a movie pack (`movie_pack_required`). The
+  desktop app then re-encodes the movies during a title build and refuses
+  to build or copy the game without the pack. Fire Emblem: Fortune's
+  Weave needs one because its movies are AV1, which the runtime cannot
+  decode.
 
 ### Improved
 

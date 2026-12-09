@@ -62,6 +62,22 @@ These go into the title (NSP). After a change, build and install it again.
 | `author`, `display_version` | shown in the title's details |
 | `save_size`, `save_journal_size` | save data sizes in bytes |
 
+## Movie packs
+
+A game whose movies cannot play on the Switch 1 as shipped, for example
+AV1 movies, needs them re-encoded into a pack. Set this in `profile.ini`:
+
+| Key | Meaning |
+|---|---|
+| `movie_pack_required` | `yes`: the game needs a movie pack; `no` (the default): the pack is optional |
+
+With `yes`, the desktop app runs the movie step as part of building the
+title when no pack is chosen, or when the chosen pack was made with other
+`movie_size` or `movie_fps` choices (the `.json` beside the pack records
+them). A build or copy of the game without a current pack is refused: its
+movies cannot play on the Switch 1 without one. The size and frame rate
+choices stay in `local.ini`.
+
 ## Game keys
 
 Everything else goes to the console in `game.ini` (`sdftp.py push-ini`, no

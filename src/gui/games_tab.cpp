@@ -1374,6 +1374,9 @@ class GamesTab : public brls::Box
     {
         const json::Value& local = st["game"]["local"];
         std::string pack = local["movie_pack"].str();
+        bool required = st["game"]["movie_pack_required"].truthy();
+        const json::Value& movie = st["movie_pack"];
+        std::string movieDetail = movie["detail"].str();
         std::string size = shownChoice(open, "movie_size", local["movie_size"].str());
         std::string fps  = shownChoice(open, "movie_fps", local["movie_fps"].str());
         size             = size.empty() ? "1280x720" : size;
@@ -1414,6 +1417,9 @@ class GamesTab : public brls::Box
                             ")";
             }
         }
+        if (required) {
+            packLine = packLine.empty() ? "Required for this game" : packLine + " (required)";
+        }
         // The status line: progress, then the result. A failure says it
         // under it; a stop without a pack says "Stopped.".
         noteColor = color::text2();
@@ -1421,6 +1427,12 @@ class GamesTab : public brls::Box
         if (busy || failed) {
         } else if (!why.empty()) {
             note = why; // why the button waits, before an old stop
+        } else if (required && !movie["ok"].truthy()) {
+            note = "Required: this game's movies cannot play on the Switch 1 without a movie pack.";
+            if (!movieDetail.empty() && movieDetail != "Not made yet.") {
+                note += " " + movieDetail;
+            }
+            noteColor = color::warn();
         } else if (stopped) {
             note = packLine; // with a pack, its line says what stays
         } else if (own && t.ran && t.ok && t.result["count"].num() == 0 &&
@@ -2010,6 +2022,8 @@ class GamesTab : public brls::Box
         std::vector<bool> want(s.buttons.size(), true);
 
         if (s.id == "copy") {
+            bool movieMissing = st["movie_pack"]["required"].truthy() &&
+                                !st["movie_pack"]["ok"].truthy();
             done    = copy.all;
             blocked = noConsole;
             primary = isNow && !done && !blocked ? 0 : -1;
@@ -2028,14 +2042,18 @@ class GamesTab : public brls::Box
             } else if (card && !busy) {
                 waits = "SD card busy.";
             }
+            if (movieMissing) {
+                detail += std::string(detail.empty() ? "" : "\n") +
+                          "This game's movies cannot play on the Switch 1 without a movie pack.";
+            }
             fillParts(s, st);
             s.buttons[0]->setLabel(copy.any ? "Copy what changed" : "Copy to the console");
             // A new pack or settings file can go without a title. With
             // everything copied it stays on: another SD card gets it all
             // (the engine finds out), the same one hears "Nothing to copy."
             enable(s.buttons[0], (canCopy || copy.sendable > 0 || copy.any) && copy.known &&
-                                     !card && !noConsole);
-            enable(s.buttons[1], canStart && !card && !noConsole); // all of it needs the dump
+                                     !card && !noConsole && !movieMissing);
+            enable(s.buttons[1], canStart && !card && !noConsole && !movieMissing);
             want[0] = copy.known;
             want[1] = copy.any || !copy.known;
             if (!copy.known) {
@@ -2044,6 +2062,9 @@ class GamesTab : public brls::Box
             }
             if (t.ran && t.ok && !busy && !hidden) {
                 note = key.rfind("remove:", 0) == 0 ? removedText(t) : copiedText(key, nsp);
+            } else if (movieMissing) {
+                note = "Required: re-encode the movies before copying.";
+                noteColor = color::warn();
             }
         } else if (s.id == "clocks") {
             done          = true; // a choice is always in effect, the default too
@@ -2052,7 +2073,8 @@ class GamesTab : public brls::Box
                 clocks->setChosen(v == "memory_1600" ? 1 : v == "system" ? 2 : 0);
             }
         } else if (s.id == "movies") {
-            done  = !local["movie_pack"].str().empty();
+            done  = !local["movie_pack"].str().empty() &&
+                   (!st["movie_pack"]["required"].truthy() || st["movie_pack"]["ok"].truthy());
             ready = fillMovies(s, st, t, busy, failed, stopped, note, noteColor, showPath);
         } else if (step) {
             detail = tidy((*step)["detail"].str());

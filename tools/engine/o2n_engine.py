@@ -18,7 +18,9 @@ Commands:
                               shader_pack, movie_pack); an empty value
                               removes the key
   build-nsp <folder>          build/games/<name>.nsp (scripts/pack-game.py), or
-                              <O2N_OUTPUT>/titles/<name>.nsp
+                              <O2N_OUTPUT>/titles/<name>.nsp; a game whose
+                              profile requires a movie pack gets it first
+                              (docs/profile.md, "Movie packs")
   build-app                   the runtime and the settings app from source
                               (scripts/bootstrap.sh: its checks, borealis,
                               then make app): needs devkitPro; Linux and macOS
@@ -724,6 +726,9 @@ def game_info(folder):
         "version": version,
         "local": local,
         "has_local": os.path.isfile(os.path.join(d, profile_mod().LOCAL_NAME)),
+        # A game whose movies cannot play on the Switch 1 without a pack
+        # (profile.ini's movie_pack_required, docs/profile.md).
+        "movie_pack_required": profile_mod().movie_pack_required(d),
         # What the chosen movie pack was made with, when the app made it.
         "movie_pack_made": movie_pack_made(local["movie_pack"]) if local["movie_pack"] else None,
         # A game whose patches name a module it loads at run time (nro0+...)
@@ -1252,12 +1257,18 @@ def cmd_state(args):
     # Steps it waits for (cmd_shaders refuses to start without them).
     steps[-1]["waits"] = (["modules"] if info["loads_modules"] and not
                           (info["local"].get("exefs") and have_modules(info)) else [])
+    movies_ok, movies_detail = movie_pack_state(info)
+    movies = {"required": info["movie_pack_required"], "ok": movies_ok,
+              "detail": movies_detail}
     nxt = next((s["id"] for s in steps if s["status"] != "done"), None)
+    if nxt is None and movies["required"] and not movies["ok"]:
+        nxt = "movies"
     con = checks.get("console", {})
     copy = {"parts": copy_state(info, args[0]),
             "needs": [con["title"]] if con.get("status") not in ("ok", None) else []}
     return {"game": info, "steps": steps, "next": nxt, "job": job,
             "work": job_dir(args[0]), "copy": copy, "nsp": nsp_path(info),
+            "movie_pack": movies,
             "dump_choices": dump_choices(info),
             "pack_target": profile_mod().pack_path(args[0], work_version(args[0])) or
             os.path.join(job_dir(args[0]), "shaders.pack"),
@@ -1364,8 +1375,11 @@ def cmd_build_nsp(args):
     if REPO != OWN_REPO:
         raise Failure("other_repo", "build-nsp builds in this checkout only")
     d = profile_dir(args[0])
+    info = game_info(args[0])
     check_output()
-    refuse_wrong_dump(game_info(args[0]))
+    refuse_wrong_dump(info)
+    # A game whose profile requires a movie pack gets it before its title.
+    ensure_movies(args[0], info)
     emit("progress", task="nsp", done=0, total=1, unit="steps", text="Packing the title")
     pg = script("pack_game", "pack-game.py")
     with scripts_output():
@@ -1573,6 +1587,54 @@ def movie_pack_made(pack):
         return {"size": str(d["size"]), "fps": str(d["fps"])}
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+MOVIE_REQUIRED_TEXT = "This game's movies cannot play on the Switch 1 without a movie pack."
+
+
+def movie_choice(size, fps):
+    """How a movie_size and movie_fps pair reads in a message."""
+    return "%s at %s" % (size, "the original frame rate" if fps == "original" else fps + " fps")
+
+
+def movie_pack_state(info):
+    """(ok, detail) of the game's movie pack: chosen, there, and made with
+    the movie options the profile chooses now (the .json beside it)."""
+    pack = os.path.expanduser(info["local"].get("movie_pack") or "")
+    if not pack:
+        return False, "Not made yet."
+    if not os.path.isfile(pack):
+        return False, ("%s is not there. If it is on another drive, connect it, then "
+                       "Refresh." % pack)
+    keys = read_keys(profile_dir(info["folder"]))[0]
+    made = movie_pack_made(pack)
+    want = movie_options(keys)
+    if made is not None and made != want:
+        return False, ("%s was made for %s; the profile asks for %s now: re-encode the "
+                       "movies." % (pack, movie_choice(made["size"], made["fps"]),
+                                    movie_choice(want["size"], want["fps"])))
+    return True, pack
+
+
+def ensure_movies(folder, info):
+    """A game whose profile requires a movie pack gets one before its title
+    is built: the movie step runs when the pack is missing or out of date."""
+    if not info["movie_pack_required"]:
+        return
+    ok, detail = movie_pack_state(info)
+    if ok:
+        return
+    emit("log", level="info", text="Movie pack: %s Re-encoding the movies first." % detail)
+    try:
+        cmd_movies([folder])
+    except Failure as e:
+        raise Failure(e.code, "%s %s" % (MOVIE_REQUIRED_TEXT, e.text),
+                      e.fix or "The Movie pack step re-encodes them.")
+    ok, detail = movie_pack_state(game_info(folder))
+    if not ok:
+        raise Failure("movies_required", "%s %s" % (MOVIE_REQUIRED_TEXT, detail),
+                      "The Movie pack step re-encodes them; it needs the dump and ffmpeg "
+                      "with VP9 (Setup).")
 
 
 # --- NUP containers -----------------------------------------------------
@@ -3639,6 +3701,11 @@ def cmd_push(args, via):
     folder = args[0]
     d = profile_dir(folder)
     info = game_info(folder)
+    if info["movie_pack_required"] and args[1] in ("game", "changed"):
+        ok, detail = movie_pack_state(info)
+        if not ok:
+            raise Failure("movies_required", "%s %s" % (MOVIE_REQUIRED_TEXT, detail),
+                          "Build the title first: its build re-encodes the movies.")
     before = read_copied(folder)
     # The title copied before its file was removed on the card.
     removed_title = read_copied_doc(folder).get("removed_title")

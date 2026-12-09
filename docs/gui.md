@@ -79,6 +79,8 @@ To run a build from source instead: `make gui` on Linux or
   **Handheld clocks** (before the title) picks the clocks the game asks for
   in handheld mode. **Movie pack** (after the shader pack) re-encodes movies
   larger or faster than the size and frame rate you choose (needs ffmpeg).
+  A game whose profile requires a movie pack gets it when the title is
+  built, and a copy without a current pack is refused.
 
   **Remove…** at the top of a game's page deletes parts of the game on the
   SD card, or all of them (**Uninstall game**), and what the app made for it

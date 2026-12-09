@@ -32,8 +32,9 @@
 # GPU 307.2 MHz). Docked mode always keeps the system's clocks.
 # handheld_clocks = retail
 
-# Only for a game whose movies are larger than 1280x720: the re-encoded
-# movies from tools/host/o2n_movies.py (docs/usage.md, "Movies"). Uploaded by
+# Only for a game whose movies are larger than 1280x720, or whose profile
+# sets movie_pack_required: the re-encoded movies from
+# tools/host/o2n_movies.py (docs/usage.md, "Movies"). Uploaded by
 # push-game and push-movies.
 # movie_pack = /path/to/movies.pack
 

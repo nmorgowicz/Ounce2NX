@@ -57,7 +57,11 @@ them cannot be supported this way.
 - **DLSS.** The runtime's stand-in reads no motion vectors. Give the
   profile an FXAA or upscaling choice (`docs/profile.md`, "Options").
 - **Movies.** Larger than 1280x720 needs a movie pack (`docs/usage.md`,
-  "Movies"). Only VP8 and VP9 are decoded.
+  "Movies"). Only VP8 and VP9 are decoded. A game whose movies are another
+  codec, such as AV1, needs the pack every time: set
+  `movie_pack_required = yes` in its `profile.ini` (`docs/profile.md`,
+  "Movie packs"). The app then re-encodes the movies when it builds the
+  title, and will not build or copy the game without the pack.
 
 ## 3. First boot
 
