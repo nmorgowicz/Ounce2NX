@@ -2542,6 +2542,9 @@ static bool nvnSyncInitialize(NvnSync *s, void *d)
     }
     NvnSyncHost *h = &g_nvn.syncs[slot - 1];
     h->state = 0;
+    h->sig_queue = h->wait_queue = h->sig_kind = 0;
+    h->wait_pending = 0;
+    h->sig_rec = h->wait_rec = 0;
     o2n_memset(&h->fence, 0, sizeof(h->fence));
     s->magic = NVN_SYNC_MAGIC;
     s->slot = slot;
@@ -3864,20 +3867,30 @@ static void nvnTextureViewSetDepthStencilMode(NvnView *v, int m)
 
 static uint8_t *desc_slot(const NvnDescPool *dp, int id);
 
-/* The driver-reserved descriptors get the placeholders. */
-static void fill_reserved(NvnDescPool *dp, const void *desc)
+/* The driver-reserved descriptors get the placeholders. The first few
+   pools say how many (a zero texture/sampler handle from a zeroed uniform
+   bank reads descriptor 0, so its placeholder is what such a draw samples). */
+static void fill_reserved(NvnDescPool *dp, const void *desc, const char *what)
 {
-    if (!g_nvn_dummy_ok) {
-        return;
-    }
-    int n = dp->n < NVN_RESERVED_DESCRIPTORS ? dp->n : NVN_RESERVED_DESCRIPTORS;
-    for (int i = 0; i < n; i++) {
-        uint8_t *d = desc_slot(dp, i);
-        if (d) {
-            o2n_memcpy(d, desc, 32);
+    int n = 0;
+    if (g_nvn_dummy_ok) {
+        n = dp->n < NVN_RESERVED_DESCRIPTORS ? dp->n : NVN_RESERVED_DESCRIPTORS;
+        for (int i = 0; i < n; i++) {
+            uint8_t *d = desc_slot(dp, i);
+            if (d) {
+                o2n_memcpy(d, desc, 32);
+            }
         }
+        cache_flush(dp->pool, dp->off, (size_t)n * 32);
     }
-    cache_flush(dp->pool, dp->off, (size_t)n * 32);
+    static uint32_t told;
+    if (told < 8) {
+        told++;
+        O2N_INFO("NVN: %s pool at +0x%lx over %d descriptors: the first %d are the %s "
+                 "placeholder (a zero handle from a zeroed uniform bank reads descriptor 0)%s",
+                 what, (unsigned long)dp->off, dp->n, n, what,
+                 g_nvn_dummy_ok ? "" : "; the placeholder was not made");
+    }
 }
 
 static bool nvnTexturePoolInitialize(NvnDescPool *tp, const NvnPool *p, int64_t off, int n)
@@ -3888,7 +3901,7 @@ static bool nvnTexturePoolInitialize(NvnDescPool *tp, const NvnPool *p, int64_t 
     tp->off = off;
     tp->n = n;
     tp->magic = NVN_DPOOL_MAGIC;
-    fill_reserved(tp, &g_nvn_dummy_tex);
+    fill_reserved(tp, &g_nvn_dummy_tex, "texture");
     return true;
 }
 
@@ -4043,7 +4056,7 @@ static bool nvnSamplerPoolInitialize(NvnDescPool *sp, const NvnPool *p, int64_t 
     sp->off = off;
     sp->n = n;
     sp->magic = NVN_DPOOL_MAGIC;
-    fill_reserved(sp, &g_nvn_dummy_samp);
+    fill_reserved(sp, &g_nvn_dummy_samp, "sampler");
     return true;
 }
 

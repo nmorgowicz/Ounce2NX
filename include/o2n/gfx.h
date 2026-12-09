@@ -242,6 +242,9 @@ void o2n_nvn_set_shader_swaps(const uint64_t *from, const uint64_t *to, uint32_t
    shader_depth_off lines whose option is on, o2n/config.h). Boot, before
    the game. */
 void o2n_nvn_set_shader_depth_off(const uint64_t *keys, uint32_t n);
+/* game.ini draw_marker keys: actual draws using these diagnostic shaders get
+   nonblocking completion markers. Boot, before the game. */
+void o2n_nvn_set_draw_markers(const uint64_t *keys, uint32_t n);
 /* gpu_bisect (o2n/bisect.h): the listed shaders and the phase length. Boot,
    before the game. */
 void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);

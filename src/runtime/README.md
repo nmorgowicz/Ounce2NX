@@ -24,6 +24,9 @@ Everything from the title's start to the game's stop.
 | `gfx.c`, `gfx_service.c` | Graphics hooks (nv, vi) and the graphics service thread |
 | `nvn.c` | NVN entry points on game threads: objects, command buffer recording |
 | `nvn_dk.c` | NVN service thread on deko3d: memory, textures, shaders, submits, presents |
+| `nvn_pack_runtime.c`, `nvn_pack_runtime.h` | The shader pack's files and index: the fix pack searched before the parts, the load path's and the prefetch thread's separate file handles |
+| `nvn_progress.c`, `nvn_progress.h` | Diagnostic draw markers (game.ini draw_marker): a fence after each marked draw, moved to submitted at each submit and reported on a graphics stall |
+| `nvn_work.c`, `nvn_work_capture.c`, `nvn_work.h` | NVN work history a stall is in: the last draws and dispatches with their shader keys, captured at replay, dumped on a GPU fault |
 | `nvn_vpool.c` | NVN virtual memory pools: GPU ranges, page mappings, textures in them |
 | `nvn_selftest.c`, `nvn_cstest.c` | NVN self-test and console compute shader tests |
 | `saltynx.c` | Frame rate and resolutions for SaltyNX overlays: finds the NX-FPS block, updates it at each present |

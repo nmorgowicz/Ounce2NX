@@ -15,6 +15,7 @@
 
 #include <deko3d.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "o2n/gfx.h"
@@ -510,6 +511,15 @@ typedef struct {
     /* Fences of this sync queued by game threads, and of those the ones
        the service thread has run (queued queue work, NvnPost). */
     uint32_t posted, done;
+    /* Where the last fence of this sync and the last wait on it went
+       (nvn_dk.c): a stall report names the fence each stuck wait is on. */
+    uint8_t sig_queue, wait_queue; /* 0 none, else the queue's slot */
+    uint8_t sig_kind;              /* 0 none, 1 a command buffer's fence, 2 a queue fence */
+    /* A wait that arrived while the sync had no fence yet (nvn_dk.c): bit
+       1 << (queue slot - 1) per queue still to be made to wait. Only the
+       service thread touches it. */
+    uint8_t wait_pending;
+    uint64_t sig_rec, wait_rec;    /* the queue's record counts there */
 } NvnSyncHost;
 
 /* What a translated shader binds, from the shader pack. */
@@ -598,6 +608,17 @@ typedef struct {
        program for the stages of a mask, so each stage can come from another
        program), 0 none. */
     uint32_t gprog[DkStage_MaxGraphics];
+    /* The keys of the shaders those programs bound at each graphics stage
+       (0 none), and of the compute program: a stall's work report
+       (nvn_work_note, nvn_work_capture.c) names a draw's or dispatch's shaders even when
+       the game has reused the command memory the record was in. */
+    uint64_t gkey[DkStage_MaxGraphics];
+    uint64_t ckey;
+    /* The hardware uniform banks (0..31) the last graphics [0] and compute
+       [1] binding pass took from the zero page because the game left the
+       slot empty: a draw's or dispatch's work entry keeps it, so a stall
+       says which banks read zeroes there. */
+    uint32_t zero_banks[2];
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
     uint64_t tex_pool[2];    /* last texture/sampler descriptor sets: addr, count (for */
@@ -756,6 +777,20 @@ static inline NvnProgHost *nvn_prog_host(uint32_t slot)
     NvnProgHost *b = __atomic_load_n(&g_nvn.prog[(slot - 1) / NVN_PROG_BLOCK], __ATOMIC_ACQUIRE);
     return b ? &b[(slot - 1) % NVN_PROG_BLOCK] : 0;
 }
+
+/* nvn_dk.c: the shader bound at deko3d graphics stage st, NULL none (or not
+   loaded). */
+NvnShader *stage_shader(const NvnReplayState *rs, uint32_t st);
+
+/* nvn_dk.c: the CPU address of a GPU address (a pool's blocks and windows),
+   NULL none. Service thread only. */
+const uint8_t *cap_cpu(uint64_t gpu, uint64_t size);
+
+/* nvn_dk.c: "w0 w1 ..." of up to n words of w. */
+void cap_words(char *out, size_t cap, const uint32_t *w, uint32_t n);
+
+/* nvn_dk.c: NVN stage -> deko3d stage. */
+extern const uint8_t k_dk_stage[NVN_STAGES];
 
 /* --- service-thread operations (nvn_dk.c), called through o2n_gfx_run ------ */
 

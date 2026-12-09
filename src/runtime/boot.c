@@ -1330,6 +1330,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "declared above, a key of 16 hex digits no line above names, at most %u lines)",
              O2N_GAME_INFO_NAME, gi->shader_depth_off_bad_line, O2N_SHADER_DEPTH_OFF_MAX);
     }
+    if (gi->draw_marker_bad_line) {
+        FAIL("%s line %u: draw_marker must be a unique 16-digit shader key [note], at most %u "
+             "lines",
+             O2N_GAME_INFO_NAME, gi->draw_marker_bad_line, O2N_DRAW_MARKER_MAX);
+    }
     if (gi->timestamps_bad_line) {
         FAIL("%s line %u: gpu_timestamps must be ns or raw", O2N_GAME_INFO_NAME,
              gi->timestamps_bad_line);
@@ -2001,6 +2006,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  "depth output",
                  O2N_GAME_INFO_NAME, n, gi->shader_depth_off_count);
         o2n_nvn_set_shader_depth_off(keys, n);
+    }
+    {
+        uint64_t keys[O2N_DRAW_MARKER_MAX];
+        for (uint32_t i = 0; i < gi->draw_marker_count; i++) {
+            keys[i] = gi->draw_marker[i].key;
+        }
+        if (gi->draw_marker_count) {
+            O2N_INFO("%s: GPU draw completion markers enabled for %u diagnostic shader key(s) "
+                     "(game.ini draw_marker)",
+                     O2N_GAME_INFO_NAME, gi->draw_marker_count);
+        }
+        o2n_nvn_set_draw_markers(keys, gi->draw_marker_count);
     }
     if (gi->timestamps == O2N_TS_RAW) {
         O2N_INFO("%s: GPU counter report timestamps stay in Switch 1 ticks, 614.4 a "

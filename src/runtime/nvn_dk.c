@@ -30,6 +30,11 @@
 #include <unistd.h>
 
 #include "nvn_priv.h"
+#include "nvn_progress.h"
+#include "nvn_work.h"
+
+const uint8_t k_dk_stage[NVN_STAGES] = {DkStage_Vertex,   DkStage_Fragment, DkStage_Geometry,
+                                        DkStage_TessCtrl, DkStage_TessEval, DkStage_Compute};
 #include "o2n/arena.h"
 #include "o2n/boot.h"
 #include "o2n/commit.h"
@@ -46,6 +51,7 @@
 #include "o2n/reclaim.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_pack.h"
+#include "nvn_pack_runtime.h"
 #include "o2n/dksh_edit.h"
 #include "o2n/nvn_vmap.h"
 #include "o2n/fpsblock.h"
@@ -69,6 +75,10 @@
 #define CODE_ARENAS 64
 #define CODE_SHADER_MAX (64u << 20)
 #define SUPPORT_SIZE 0x1000u
+/* The largest uniform buffer the hardware takes (deko3d's
+   DK_UNIFORM_BUF_MAX_SIZE): a whole zero page this size stands in for a
+   uniform bank a shader reads but the game has not bound. */
+#define UBO_ZERO_SIZE 0x10000u
 #define GPU_ARENA_STEP (8ull << 20)
 /* Queue scratch comes from here: the game queues (the first sized from the
    shader pack, 26 MiB for packs that do not say), and
@@ -130,7 +140,6 @@ _Static_assert(QUEUE_SCRATCH_CEIL % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scr
    is made (make_device opens the pack), and fixed from then on. */
 static uint32_t g_queue_scratch = QUEUE_SCRATCH_DEFAULT;
 /* The largest graphics need the opened parts state (0: none opened). */
-static uint32_t g_pack_gfx_scratch;
 _Static_assert(BIG_SCRATCH_MAX % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scratch align");
 _Static_assert(BIG_SCRATCH_MID % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scratch align");
 _Static_assert(SMALL_SCRATCH_PER_WARP % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scratch align");
@@ -168,6 +177,23 @@ static bool gpu_channel_signalled(DkQueue dq)
 }
 static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo);
 static uint64_t g_ring_rec_lo[NVN_MAX_QUEUES];
+/* A queue's stall is reported once per GPU progress point: the newest list
+   the GPU had passed when it was written. Returning to the wait, or the
+   ring reusing slices the GPU passed long ago, does not repeat the dump
+   while that progress is the same. */
+static bool g_gpu_stuck_reported[NVN_MAX_QUEUES];
+/* Written once per channel failure: a dead channel passes nothing new, and
+   the reports its ring waits kept writing again only grew the log. Reset
+   when the queue's slot is re-inited. */
+static bool g_chan_fail_reported[NVN_MAX_QUEUES];
+static int64_t g_gpu_stuck_prog[NVN_MAX_QUEUES];
+/* The newest list the GPU had passed at the last check, and when it last
+   changed (gpu_progress_check). */
+static uint64_t g_gpu_move_tick[NVN_MAX_QUEUES];
+static int64_t g_gpu_move_seq[NVN_MAX_QUEUES];
+static bool gpu_stuck_report(uint32_t qi, const char *why);
+static void gpu_stuck_report_all(const char *why);
+static void gpu_peer_summary(uint32_t skip_qi, const char *why);
 
 static bool arena_grow(size_t need)
 {
@@ -619,15 +645,6 @@ uint32_t o2n_nvn_dk_errors(void)
 
 /* --- shader pack ---------------------------------------------------------------- */
 
-typedef struct {
-    FILE *f;
-    O2nPackIndex *index;
-    uint32_t count;
-    char *path; /* for the prefetch thread's own handle */
-} PackPart;
-static PackPart g_packs[O2N_PACK_PARTS + 1]; /* the fix pack, then the parts */
-static uint32_t g_npacks;
-static bool g_fix_open; /* g_packs[0] is the fix pack */
 static bool g_pack_tried;
 static DkMemBlock g_code[CODE_ARENAS];
 static uint32_t g_code_used[CODE_ARENAS], g_code_size[CODE_ARENAS];
@@ -653,50 +670,6 @@ const char *o2n_nvn_game_dir(void)
     return g_game_dir;
 }
 
-/* One part; false when it is missing or unreadable (logged unless missing
-   and optional). */
-static bool pack_open_part(const char *path, bool required, PackPart *pp)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        if (required) {
-            O2N_ERR("NVN: no shader pack at %s; nothing will be drawn", path);
-        }
-        return false;
-    }
-    O2nPackHeader h;
-    if (fread(&h, sizeof(h), 1, f) != 1 || memcmp(h.magic, O2N_PACK_MAGIC, 8) != 0 ||
-        h.count == 0 || h.count > O2N_PACK_MAX) {
-        O2N_ERR("NVN: %s is not a shader pack", path);
-        fclose(f);
-        return false;
-    }
-    O2nPackIndex *index = malloc((size_t)h.count * sizeof(O2nPackIndex));
-    if (!index || fread(index, sizeof(O2nPackIndex), h.count, f) != h.count) {
-        O2N_ERR("NVN: shader pack index of %s (%u entries) unreadable", path, h.count);
-        free(index);
-        fclose(f);
-        return false;
-    }
-    pp->f = f;
-    pp->index = index;
-    pp->count = h.count;
-    pp->path = strdup(path);
-    bool said = (h.gfx_scratch & O2N_PACK_SCRATCH_SET) != 0;
-    uint32_t want = said ? h.gfx_scratch & ~O2N_PACK_SCRATCH_SET : QUEUE_SCRATCH_DEFAULT;
-    if (want > g_pack_gfx_scratch) {
-        g_pack_gfx_scratch = want;
-    }
-    if (said) {
-        O2N_INFO("NVN: shader pack %s: %u shaders, graphics scratch at most 0x%x per warp", path,
-                 h.count, want);
-    } else {
-        O2N_INFO("NVN: shader pack %s: %u shaders (an older pack: graphics scratch taken as "
-                 "0x%x per warp)",
-                 path, h.count, want);
-    }
-    return true;
-}
 
 /* Storage buffer slot corrections for the pack (nvn_pack.h O2N_SBUF_NAME),
    optional. */
@@ -767,31 +740,11 @@ static void pack_open(void)
     g_pack_tried = true;
     sbuf_fix_open();
     warm_read();
-    char path[O2N_PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/%s", g_game_dir, O2N_PACK_FIX_NAME) < (int)sizeof(path) &&
-        pack_open_part(path, false, &g_packs[g_npacks])) {
-        g_npacks++; /* searched first: its entries replace the parts' */
-        g_fix_open = true;
-    }
-    for (uint32_t n = 0; n < O2N_PACK_PARTS; n++) {
-        char name[32];
-        if (n == 0) {
-            snprintf(name, sizeof(name), "%s", O2N_PACK_NAME);
-        } else {
-            snprintf(name, sizeof(name), O2N_PACK_PART_FMT, n);
-        }
-        if (snprintf(path, sizeof(path), "%s/%s", g_game_dir, name) >= (int)sizeof(path)) {
-            O2N_ERR("NVN: shader pack path too long");
-            return;
-        }
-        if (!pack_open_part(path, n == 0, &g_packs[g_npacks])) {
-            break; /* parts are read until one is missing */
-        }
-        g_npacks++;
-    }
-    if (g_pack_gfx_scratch) {
+    o2n_pack_runtime_open(g_game_dir, QUEUE_SCRATCH_DEFAULT);
+    uint32_t scratch = o2n_pack_runtime_gfx_scratch();
+    if (scratch) {
         uint32_t a = DK_PER_WARP_SCRATCH_MEM_ALIGNMENT;
-        uint32_t want = (g_pack_gfx_scratch + a - 1) & ~(a - 1);
+        uint32_t want = (scratch + a - 1) & ~(a - 1);
         g_queue_scratch = want < SMALL_SCRATCH_PER_WARP ? SMALL_SCRATCH_PER_WARP
                           : want > QUEUE_SCRATCH_CEIL  ? QUEUE_SCRATCH_CEIL
                                                        : want;
@@ -852,27 +805,6 @@ static bool depth_off_key(uint64_t key)
     return false;
 }
 
-/* The entry for key in the first part that has it, and that part. */
-static const O2nPackIndex *pack_find(uint64_t key, PackPart **part)
-{
-    for (uint32_t n = 0; n < g_npacks; n++) {
-        PackPart *pp = &g_packs[n];
-        uint32_t lo = 0, hi = pp->count;
-        while (lo < hi) {
-            uint32_t mid = lo + (hi - lo) / 2;
-            if (pp->index[mid].key < key) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if (lo < pp->count && pp->index[lo].key == key) {
-            *part = pp;
-            return &pp->index[lo];
-        }
-    }
-    return NULL;
-}
 
 static bool code_alloc(uint32_t size, DkMemBlock *mb, uint32_t *off)
 {
@@ -975,8 +907,10 @@ static uint32_t g_ndump;
 
 bool o2n_nvn_pack_lacks(uint64_t key)
 {
-    PackPart *part;
-    return key && g_npacks && !pack_find(key, &part) && !pack_find(swap_key(key), &part);
+    uint32_t part;
+    return key && o2n_pack_runtime_count() &&
+           !o2n_pack_runtime_find(key, &part) &&
+           !o2n_pack_runtime_find(swap_key(key), &part);
 }
 
 /* Service thread: shader i of program p, which the pack lacks, to its file
@@ -1236,18 +1170,13 @@ static void pf_main(void *arg)
         e->state = PF_READING; /* nobody else changes it until it is done */
         uint64_t key = e->key;
         mutexUnlock(&g_pf.lock);
-        PackPart *part = NULL;
-        const O2nPackIndex *ix = pack_find(key, &part);
+        uint32_t part = 0;
+        const O2nPackIndex *ix = o2n_pack_runtime_find(key, &part);
         uint8_t *buf = NULL;
         uint32_t size = ix ? ix->size : 0;
         if (ix) {
-            uint32_t n = (uint32_t)(part - g_packs);
-            if (!g_pf.f[n] && part->path) {
-                g_pf.f[n] = fopen(part->path, "rb");
-            }
-            buf = g_pf.f[n] ? malloc(size) : NULL;
-            if (buf && (fseek(g_pf.f[n], (long)ix->off, SEEK_SET) != 0 ||
-                        fread(buf, 1, size, g_pf.f[n]) != size)) {
+            buf = malloc(size);
+            if (buf && !o2n_pack_runtime_read(part, ix->off, buf, size, true)) {
                 free(buf);
                 buf = NULL;
             }
@@ -1300,10 +1229,11 @@ static void pf_request(uint64_t key)
 {
     seen_note(key);
     pack_open();
-    PackPart *part = NULL;
+    uint32_t part;
     uint64_t game_key = key;
     key = swap_key(key); /* the module that is read */
-    if (g_pf.failed || !warm_has(game_key) || sh_kept(game_key) || !pack_find(key, &part)) {
+    if (g_pf.failed || !warm_has(game_key) || sh_kept(game_key) ||
+        !o2n_pack_runtime_find(key, &part)) {
         return;
     }
     if (!g_pf.up && !pf_start()) {
@@ -1402,7 +1332,7 @@ static uint8_t *pf_take(uint64_t key, uint32_t size)
     return buf;
 }
 
-static void note_loaded(uint64_t key, const PackPart *part)
+static void note_loaded(uint64_t key, uint32_t part)
 {
     if (!key || g_loaded_n >= LOADED_SET / 2) {
         return;
@@ -1427,11 +1357,11 @@ static void note_loaded(uint64_t key, const PackPart *part)
             return;
         }
     }
-    uint32_t n = (uint32_t)(part - g_packs);
-    if (g_fix_open && n == 0) {
+    if (o2n_pack_runtime_is_fix(part)) {
         fprintf(g_loaded_file, "%016lx fix\n", (unsigned long)key);
     } else {
-        fprintf(g_loaded_file, "%016lx %u\n", (unsigned long)key, n - (g_fix_open ? 1u : 0u));
+        fprintf(g_loaded_file, "%016lx %u\n", (unsigned long)key,
+                part - (o2n_pack_runtime_is_fix(0) ? 1u : 0u));
     }
     if ((g_loaded_n & 63) == 1) {
         fflush(g_loaded_file);
@@ -1600,20 +1530,20 @@ static NvnShader *load_shader(uint64_t key)
         return kept;
     }
     pack_open();
-    PackPart *part = NULL;
+    uint32_t part = 0;
     /* src: the module read for the game's shader key (a shader swap). */
     uint64_t src = swap_key(key);
-    const O2nPackIndex *e = pack_find(src, &part);
+    const O2nPackIndex *e = o2n_pack_runtime_find(src, &part);
     if (!e && src != key) {
         O2N_ERR("NVN: shader %016lx: its replacement %016lx (shader_swap) is not in the shader "
                 "pack; the game's own shader is used",
                 (unsigned long)key, (unsigned long)src);
         src = key;
-        e = pack_find(key, &part);
+        e = o2n_pack_runtime_find(key, &part);
     } else if (src != key) {
         O2N_INFO("NVN: shader %016lx is loaded as %016lx from %s (shader_swap)", (unsigned long)key,
                  (unsigned long)src,
-                 g_fix_open && part == &g_packs[0] ? O2N_PACK_FIX_NAME : O2N_PACK_NAME);
+                 o2n_pack_runtime_is_fix(part) ? O2N_PACK_FIX_NAME : O2N_PACK_NAME);
     }
     if (!e) {
         note_missing(key);
@@ -1628,8 +1558,7 @@ static NvnShader *load_shader(uint64_t key)
     bool read_ok = buf != NULL;
     if (!buf) {
         buf = malloc(e->size);
-        read_ok = buf && fseek(part->f, (long)e->off, SEEK_SET) == 0 &&
-                  fread(buf, 1, e->size, part->f) == e->size;
+        read_ok = buf && o2n_pack_runtime_read(part, e->off, buf, e->size, false);
     }
     g_ld_read_ticks += armGetSystemTick() - t0;
     if (!read_ok) {
@@ -1767,7 +1696,7 @@ static NvnShader *load_shader(uint64_t key)
     }
     free(buf);
     g_shaders_loaded++;
-    if (g_fix_open && part == &g_packs[0]) {
+    if (o2n_pack_runtime_is_fix(part)) {
         g_shaders_fix++;
     }
     note_loaded(key, part);
@@ -1780,11 +1709,6 @@ static NvnShader *load_shader(uint64_t key)
     }
     return s;
 }
-
-/* NVN stage -> deko3d stage. */
-static const uint8_t k_dk_stage[NVN_STAGES] = {DkStage_Vertex,   DkStage_Fragment,
-                                               DkStage_Geometry, DkStage_TessCtrl,
-                                               DkStage_TessEval, DkStage_Compute};
 
 /* The shaders' own constants (constant bank 1: the c1 segment of the game's
    shader code, which the translated code reads where it indexes it), copied
@@ -2154,7 +2078,8 @@ static bool prog_load(NvnProgHost *p)
 
 /* --- device and memory blocks ------------------------------------------------------ */
 
-static DkMemBlock g_support, g_dummy_mem;
+static DkMemBlock g_support, g_dummy_mem, g_zero_ubo;
+static DkGpuAddr g_zero_ubo_gpu;
 
 /* The driver's constant bank 0 (c0): the words of it translated shaders read,
    at the offsets GLSLC uses. Each stage's storage buffer table, 16 rows of
@@ -2529,6 +2454,22 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
         memcpy(p + 0x90, vp, 16);
         float sz[4] = {SC_WIDTH, SC_HEIGHT, 1.0f, 0.0f};
         memcpy(p + 0xA0, sz, 16);
+    }
+    /* A zero page for a uniform bank a shader reads but the game has not
+       bound (a slot it set to address 0/size 0). deko3d keeps the previous
+       draw's descriptor for a binding that is not sent, so a draw would read
+       the last one's data. The runtime binds this instead: a valid
+       descriptor whose 64 KiB (the hardware's uniform limit) are zero, so
+       no stale address or size stays visible and no access the shader can
+       make leaves it. */
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, UBO_ZERO_SIZE);
+    g_zero_ubo = memblock_create(&mm);
+    if (g_zero_ubo) {
+        memset(dkMemBlockGetCpuAddr(g_zero_ubo), 0, UBO_ZERO_SIZE);
+        g_zero_ubo_gpu = dkMemBlockGetGpuAddr(g_zero_ubo);
+    } else {
+        O2N_ERR("NVN: the zero page for unbound uniform buffers failed (a shader reading a bank "
+                "the game has not bound reads the previous binding)");
     }
     /* Bank 0 (c0_stage): the compute ring, zeroed (the graphics blocks are
        the queues', queue_init). */
@@ -5125,6 +5066,8 @@ typedef struct {
     volatile ProgSlot *prog_cpu;
     DkGpuAddr prog_gpu;
     uint32_t seq;                    /* lists ended so far */
+    uint32_t sent_seq;               /* the newest list whose kickoff was accepted */
+    uint64_t sent_rec;               /* that list's last record (a fault's bracket) */
     uint8_t prog_ok[PROG_N];         /* that list's slot got its report */
     uint64_t list_rec[PROG_N];       /* that list's last record (a GPU fault's bracket) */
     uint32_t slice_seq[RING_SLICES]; /* the list a slice was last in */
@@ -5210,22 +5153,138 @@ static int list_passed(const QueueRing *r, uint32_t seq)
     return r->prog_cpu[seq % PROG_N].ts != 0;
 }
 
+/* The newest list of ring r whose progress report is in: the GPU has
+   finished at least up to it. -1: none (nothing sent, or reports off). */
+static int64_t newest_passed(const QueueRing *r)
+{
+    for (uint32_t back = 1; back <= PROG_N && back <= r->seq; back++) {
+        uint32_t s = r->seq - back;
+        if (list_passed(r, s) == 1) {
+            return (int64_t)s;
+        }
+    }
+    return -1;
+}
+
+/* The list of ring r that record rec is in (its index), or -1 when the ring
+   does not reach back to it. */
+static int64_t list_of_rec(const QueueRing *r, uint64_t rec)
+{
+    for (uint32_t back = 0; back < PROG_N && back < r->seq; back++) {
+        uint32_t s = r->seq - 1 - back;
+        if (r->list_rec[s % PROG_N] >= rec &&
+            (s == 0 || r->list_rec[(s - 1) % PROG_N] < rec)) {
+            return (int64_t)s;
+        }
+    }
+    return -1;
+}
+
+/* The newest list the GPU has finished, by the best evidence there is: the
+   draw markers' fences first (they signal where they were queued, so they
+   are stream-ordered), the crop unit's end-of-list timestamp reports only
+   when no marker has passed. The reports are written when the 3D pipeline
+   drains, and with a deep pipeline they can trail the fences — and real
+   completion — by dozens of lists (a stuck queue 1 named lists the GPU had
+   passed long before, and the fatal report's bracket ended 40 lists and
+   some 8000 records short of where the GPU actually hung). */
+static int64_t newest_passed_any(uint32_t qi, const QueueRing *r)
+{
+    if (nvn_progress_marker_nkeys) {
+        uint64_t done;
+        if (nvn_progress_marker_bracket(qi, &done)) {
+            int64_t s = list_of_rec(r, done);
+            if (s >= 0) {
+                return s;
+            }
+            /* The ring's list records no longer reach the marker: every
+               list it names has passed. */
+            return (int64_t)r->seq - 1;
+        }
+    }
+    return newest_passed(r);
+}
+
+/* A ring wait that lasts is looked at while it lasts: each wait is a slice
+   this long, and after RING_STALL_NS without the fence passing (the GPU is
+   not moving) the queue's unpassed list is reported. The wait itself still
+   has no deadline. */
+#define RING_WAIT_SLICE_NS 100000000ull  /* 100 ms */
+#define RING_STALL_NS 1000000000ull      /* 1 s */
+
 static void ring_take(NvnQueueHost *q, QueueRing *r)
 {
     uint32_t s = r->slice;
+    uint32_t qi = (uint32_t)(q - g_nvn.queues);
     if (r->armed[s]) {
         if (r->slice_prog[s] && list_passed(r, r->slice_seq[s]) == 1) {
             g_prog_skipped++;
         } else {
-            uint64_t t0 = armGetSystemTick();
-            if (r->slice_fenced[s]) {
-                dkFenceWait(&r->fence[s], -1);
+            uint64_t t0 = armGetSystemTick(), last_move = t0;
+            int64_t passed = newest_passed_any(qi, r);
+            bool stalled = false, failed = false;
+            /* A queue in its error state passes no fence: do not wait on
+               one (deko3d's wait would fail at once, but an unsent fence
+               reads as empty and "passes"), and do not reuse this slice as
+               if the GPU had finished it without saying so once. */
+            if (!q->in_error && !dkQueueIsInErrorState(q->q)) {
+                if (r->slice_fenced[s]) {
+                    for (;;) {
+                        DkResult w = dkFenceWait(&r->fence[s], (int64_t)RING_WAIT_SLICE_NS);
+                        if (w == DkResult_Success) {
+                            break;
+                        }
+                        if (w != DkResult_Timeout) {
+                            failed = true;
+                            break;
+                        }
+                        /* A GPU that is behind but working passes lists: the
+                           clock of "no movement" starts again whenever one
+                           goes by. */
+                        if (r->prog_cpu) {
+                            uint64_t now = armGetSystemTick();
+                            int64_t p = newest_passed_any(qi, r);
+                            if (p != passed) {
+                                passed = p;
+                                last_move = now;
+                                stalled = false; /* a new stall is reported again */
+                            }
+                            if (!stalled &&
+                                armTicksToNs(now - last_move) >= RING_STALL_NS) {
+                                stalled = true;
+                                if (gpu_stuck_report(qi, "a command slice's fence is not passed "
+                                                         "and no list has moved for a second")) {
+                                    gpu_peer_summary(qi, "another queue's work has not moved "
+                                                         "for a second");
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    /* Only the list's last report came after this slice (the
+                       report itself needed it): nothing to wait on but the
+                       queue. Only when the ring comes round to it before the
+                       GPU passed that list. */
+                    dkQueueWaitIdle(q->q);
+                    if (dkQueueIsInErrorState(q->q)) {
+                        failed = true;
+                    }
+                }
             } else {
-                /* Only the list's last report came after this slice (the
-                   report itself needed it): nothing to wait on but the
-                   queue. Only when the ring comes round to it before the
-                   GPU passed that list. */
-                dkQueueWaitIdle(q->q);
+                failed = true;
+            }
+            if (failed) {
+                if (dkQueueIsInErrorState(q->q)) {
+                    __atomic_store_n(&q->in_error, 1, __ATOMIC_RELEASE);
+                }
+                /* The dead channel passes nothing from here on: the report
+                   of the failure is written once (the repeats the log grew
+                   by named the same work again). */
+                if (!g_chan_fail_reported[qi]) {
+                    g_chan_fail_reported[qi] = true;
+                    gpu_stuck_report_all("the GPU channel failed while the replay waited for a "
+                                         "command slice");
+                }
             }
             g_ringwait_ticks += armGetSystemTick() - t0;
             g_prog_waited++;
@@ -5277,6 +5336,7 @@ static void ring_begin(NvnQueueHost *q)
 static void ts_submitted(const NvnQueueHost *q, DkFence *f, uint32_t seq, bool prog);
 static void ts_poll(void);
 
+
 static void ring_submit(NvnQueueHost *q)
 {
     QueueRing *r = &g_rings[q - g_nvn.queues];
@@ -5322,6 +5382,13 @@ static void ring_submit(NvnQueueHost *q)
     g_ring_rec_lo[q - g_nvn.queues] = q->records;
     dkQueueSubmitCommands(q->q, list);
     dkQueueFlush(q->q);
+    if (nvn_progress_marker_nkeys) {
+        nvn_progress_marker_submitted(q);
+    }
+    /* From here on the list may run on the GPU: a later failed kickoff (or
+       a stuck fence wait) brackets the fault in what was sent by now. */
+    r->sent_seq = r->seq - 1;
+    r->sent_rec = q->records;
     q->submits++;
     static bool error_logged;
     if (!q->in_error && dkQueueIsInErrorState(q->q)) {
@@ -5510,6 +5577,13 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
         g_push_cs_slot_gen[slot - 1] = 0;
     }
     q->in_error = 0;
+    /* A new queue starts without the stall report and progress of the one
+       whose slot it takes (its records start at 0 again). */
+    g_gpu_stuck_reported[slot - 1] = false;
+    g_gpu_stuck_prog[slot - 1] = 0;
+    g_chan_fail_reported[slot - 1] = false;
+    g_gpu_move_seq[slot - 1] = 0;
+    g_gpu_move_tick[slot - 1] = 0;
     bool main_taken = false;
     for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
         if (i != slot - 1 && g_nvn.queues[i].q && g_nvn.queues[i].main) {
@@ -5764,7 +5838,14 @@ static bool target_view(const RecTarget *t, DkImageView *v)
    0, then each translated binding from the game slot it stands for. cb is the
    queue's own command buffer, or the big-scratch queue's for a dispatch
    there. */
-static uint32_t g_unbound_cbuf, g_unbound_sbuf;
+static uint32_t g_unbound_sbuf;
+/* Lines told about an unbound uniform bank, per bank: a game that leaves
+   several slots empty must not have all the lines taken by the first one
+   (bank 7 filled the old global cap in this title, hiding banks 3 and 10). */
+static uint8_t g_unbound_cbuf[32];
+/* Uniform bindings taken from the zero page because the game left the slot
+   empty (all of them, for the frame pacing line; the first few are logged). */
+static uint64_t g_ubo_zero;
 
 /* gpu_bind_cache (o2n/config.h): with it on, a draw's graphics bindings are
    compared with what this queue's command stream bound last and only the
@@ -6234,6 +6315,8 @@ static void bind_tex(DkCmdBuf cb, StageBinds *want, DkStage st, uint32_t b, DkRe
 
 static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_t qi)
 {
+    /* Banks this pass takes from the zero page (a draw keeps the set). */
+    rs->zero_banks[compute ? 1 : 0] = 0;
     /* Each stage's shader from the program bound at that stage. */
     uint32_t st0 = compute ? DkStage_Compute : 0;
     uint32_t st1 = compute ? DkStage_Compute + 1u : DkStage_MaxGraphics;
@@ -6293,15 +6376,45 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
             }
             if (e.addr && e.size) {
                 bind_ubo(cb, want, st, s->cbuf[k].binding, e);
-            } else if (bank && g_unbound_cbuf < 8) {
-                g_unbound_cbuf++;
-                O2N_INFO("NVN: shader %016lx (deko3d stage %u) reads constant bank %u: %s",
-                         (unsigned long)s->key, s->dk_stage, bank,
-                         bank == O2N_PACK_CBUF_OWN  ? "its own constants were not kept"
-                         : bank == O2N_PACK_CBUF_C2 ? "the block for it failed"
-                         : bank == O2N_PACK_CBUF_PUSH
-                             ? "the queue's push constant region is missing"
-                             : "the game bound no uniform buffer at that slot (bank - 3)");
+            } else {
+                /* The pack reads this bank, and there is nothing at the
+                   game's slot for it (or the runtime's block for it is
+                   missing). deko3d keeps the previous draw's descriptor for
+                   a binding that is not sent, so a draw would read the last
+                   one's uniform data: bind the zero page (a valid 64 KiB,
+                   the hardware's largest uniform buffer, so the shader's
+                   read stays inside it and sees zeroes). */
+                if (g_zero_ubo) {
+                    bind_ubo(cb, want, st, s->cbuf[k].binding,
+                             (DkBufExtents){g_zero_ubo_gpu, UBO_ZERO_SIZE});
+                    g_ubo_zero++;
+                    if (bank < 32) {
+                        rs->zero_banks[compute ? 1 : 0] |= 1u << bank;
+                    }
+                } else {
+                    /* No zero page: deko3d's own unbind (size 0 leaves the
+                       selector without Valid) is still better than the
+                       previous draw's descriptor. */
+                    bind_ubo(cb, want, st, s->cbuf[k].binding, (DkBufExtents){0, 0});
+                }
+                if (bank < sizeof(g_unbound_cbuf)) {
+                    /* Three lines per bank, then counted only: enough to name
+                       each bank's shaders without one bank hiding the rest. */
+                    uint8_t told = g_unbound_cbuf[bank];
+                    if (told < 3) {
+                        g_unbound_cbuf[bank] = (uint8_t)(told + 1);
+                        O2N_INFO("NVN: shader %016lx (deko3d stage %u) reads constant bank %u: "
+                                 "%s%s%s",
+                                 (unsigned long)s->key, s->dk_stage, bank,
+                                 bank == O2N_PACK_CBUF_OWN  ? "its own constants were not kept"
+                                 : bank == O2N_PACK_CBUF_C2 ? "the block for it failed"
+                                 : bank == O2N_PACK_CBUF_PUSH
+                                     ? "the queue's push constant region is missing"
+                                     : "the game bound no uniform buffer at that slot (bank - 3)",
+                                 g_zero_ubo ? "; the binding reads the zero page" : "",
+                                 told == 2 ? " (later ones at this bank are not logged)" : "");
+                    }
+                }
             }
         }
         for (uint32_t k = 0; k < s->nsbuf; k++) {
@@ -6702,7 +6815,7 @@ static void oq_end(NvnQueueHost *q);
 static void oq_big(void);
 
 /* The shader bound at deko3d graphics stage st, NULL none (or not loaded). */
-static NvnShader *stage_shader(const NvnReplayState *rs, uint32_t st)
+NvnShader *stage_shader(const NvnReplayState *rs, uint32_t st)
 {
     NvnProgHost *p = rs->gprog[st] ? nvn_prog_host(rs->gprog[st]) : NULL;
     if (!p || p->state != 1) {
@@ -6790,6 +6903,7 @@ static bool draw_ready(NvnQueueHost *q)
     compute_order(q);
     q->draws++;
     fp_draw(q);
+    nvn_work_note(q, NVN_WORK_DRAW, 0);
     return true;
 }
 
@@ -6840,6 +6954,29 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
         }
         rs->dirty |= NVN_DIRTY_GFX;
         rs->gs_check = 1;
+    }
+    /* What a stall report names: the key of each stage's shader this bind
+       puts there. A stage the mask names but the program has no shader for
+       keeps the key it had (deko3d keeps the earlier shader too). */
+    if (p) {
+        for (uint32_t i = 0; i < p->n; i++) {
+            uint32_t st = p->sh[i]->dk_stage;
+            if (st == DkStage_Compute) {
+                if (mask & DkStageFlag_Compute) {
+                    rs->ckey = p->sh[i]->key;
+                }
+            } else if (st < DkStage_MaxGraphics && (mask & (1u << st))) {
+                rs->gkey[st] = p->sh[i]->key;
+            }
+        }
+    }
+    /* The bind as replayed, with the keys, for a stall's work report: the
+       program record itself lives in the game's command memory, which may
+       be reused before the report is written. */
+    if (mask & DkStageFlag_Compute) {
+        nvn_work_note(q, NVN_WORK_PROGRAM_CS, rs->ckey);
+    } else if (mask & DkStageFlag_GraphicsMask) {
+        nvn_work_note(q, NVN_WORK_PROGRAM, 0);
     }
     if (!loaded) {
         return;
@@ -7126,7 +7263,7 @@ static const char *const k_op_name[OP_COUNT] = {
 /* The CPU address of a GPU address: a pool's whole block, or one of its
    partial blocks (windows). Service thread only (it walks the range lists
    the service thread builds). */
-static const uint8_t *cap_cpu(uint64_t gpu, uint64_t size)
+const uint8_t *cap_cpu(uint64_t gpu, uint64_t size)
 {
     const uint8_t *p = o2n_nvn_gpu_to_cpu(gpu, size);
     if (p) {
@@ -7147,7 +7284,7 @@ static const uint8_t *cap_cpu(uint64_t gpu, uint64_t size)
 }
 
 /* "w0 w1 ..." of up to n words. */
-static void cap_words(char *out, size_t cap, const uint32_t *w, uint32_t n)
+void cap_words(char *out, size_t cap, const uint32_t *w, uint32_t n)
 {
     size_t len = 0;
     out[0] = 0;
@@ -8001,22 +8138,6 @@ static void dd_kept(uint32_t slot, const NvnTexHost *h)
     }
 }
 
-/* Whether the draw's vertex or fragment program has shader key k. */
-/* Whether the bound vertex or fragment program has shader key k. */
-static bool prog_has(const NvnReplayState *rs, uint64_t k)
-{
-    const uint32_t st[2] = {DkStage_Vertex, DkStage_Fragment};
-    for (uint32_t j = 0; j < 2; j++) {
-        const NvnProgHost *p = nvn_prog_host(rs->gprog[st[j]]);
-        for (uint32_t i = 0; p && p->state == 1 && i < p->n; i++) {
-            if (p->sh[i] && p->sh[i]->key == k) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 /* Trigger 4: 1 when both sticks are pressed in on a connected controller
    (players 1 to 8 or handheld; Pro Controller, handheld or two Joy-Con), 0
    when not, -1 when no state is readable: the game mapped no HID shared
@@ -8328,7 +8449,7 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
     if (g_dd.state == 1 && g_dd.trig == 2 && g_presents_seen >= g_dd.not_before &&
         (op == OP_DRAW || op == OP_DRAW_IDX || op == OP_DRAW_INDIRECT ||
          op == OP_DRAW_IDX_INDIRECT) &&
-        prog_has(&q->rs, g_dd.key)) {
+        nvn_prog_has(&q->rs, g_dd.key)) {
         dd_start(g_presents_seen);
     }
     if (g_dd.state != 2) {
@@ -8604,6 +8725,23 @@ static void fr_dump_range(uint32_t qi, uint64_t lo, uint64_t hi, const char *why
             continue;
         }
         const char *name = op < OP_COUNT && k_op_name[op] ? k_op_name[op] : "?";
+        if (op == OP_PROGRAM) {
+            /* Not the program slot's keys now (it may hold another program
+               since): the keys this record had at replay, if they are still
+               in the work ring. */
+            char d[192];
+            bool have = nvn_work_keys(qi, i, d, sizeof(d));
+            if (k == 1 && kept >= sizeof(RecProgram)) {
+                const RecProgram *pr = (const RecProgram *)buf;
+                O2N_INFO("NVN fr q%u #%lu program: slot %u stages 0x%x%s%s",
+                         qi + 1, (unsigned long)i, pr->prog, pr->stages, have ? ";" : "", d);
+            } else {
+                O2N_INFO("NVN fr q%u #%lu program: %u payload bytes (the game has reused that "
+                         "command memory since)%s%s",
+                         qi + 1, (unsigned long)i, size, have ? ";" : "", d);
+            }
+            continue;
+        }
         if (k == 2) {
             O2N_INFO("NVN fr q%u #%lu %s: %u payload bytes (the game has reused that command "
                      "memory since)",
@@ -10314,6 +10452,7 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
         } else {
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, a);
         }
+        nvn_progress_draw_bound(q);
     }
 }
 
@@ -11409,6 +11548,22 @@ static __attribute__((noinline)) void rec_extras(NvnQueueHost *q, uint32_t rx, u
     }
 }
 
+/* Makes every queue that waited on this sync while it had no fence yet wait
+   for the fence now (nvnQueueWaitFence appends the GPU acquire where it is
+   called, so the queues' later work runs only once the fence passes). Only
+   for a fence that exists; called from the service thread alone. */
+static void sync_pending_waits_run(NvnSyncHost *h)
+{
+    while (h->wait_pending) {
+        uint32_t qi = __builtin_ctz(h->wait_pending);
+        h->wait_pending &= h->wait_pending - 1;
+        DkQueue wq = g_nvn.queues[qi].q;
+        if (wq) {
+            dkQueueWaitFence(wq, &h->fence);
+        }
+    }
+}
+
 /* Inlined into the walk's loop (replay_list): the prologue and the call
    come once a list, not once a record. */
 static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t op,
@@ -11795,6 +11950,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             c0_base_instance(cb, rs, r->base_instance);
             dkCmdBufDraw(cb, (DkPrimitive)r->prim, r->count, r->instances, r->first,
                          r->base_instance);
+            nvn_progress_draw_bound(q);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -11815,6 +11971,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             c0_base_instance(cb, rs, r->base_instance);
             dkCmdBufDrawIndexed(cb, (DkPrimitive)r->prim, r->count, r->instances, 0,
                                 r->base_vertex, r->base_instance);
+            nvn_progress_draw_bound(q);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -11829,6 +11986,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            nvn_progress_draw_bound(q);
         }
         break;
     }
@@ -11837,6 +11995,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (draw_ready(q)) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
+            nvn_progress_draw_bound(q);
         }
         break;
     }
@@ -11869,6 +12028,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             oq_big();
             if (big_dispatch(q, cs, r->words)) {
                 q->draws++;
+                nvn_work_note(q, NVN_WORK_DISPATCH, cs->key);
             } else {
                 q->skipped_draws++;
             }
@@ -11881,10 +12041,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         fp_dispatch(q, cs ? cs->key : 0, r->words);
         bool oq = oq_start(q, cs ? cs->key : 0);
         dkCmdBufDispatchCompute(cb, r->words[0], r->words[1], r->words[2]);
+        nvn_progress_dispatch_mark(q, cs ? cs->key : 0);
         if (oq) {
             oq_end(q);
         }
         q->draws++;
+        nvn_work_note(q, NVN_WORK_DISPATCH, cs ? cs->key : 0);
         compute_open(q, cs ? cs->key : 0);
         break;
     }
@@ -11900,14 +12062,36 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (s && s <= NVN_MAX_SYNCS) {
             dkCmdBufSignalFence(cb, &g_nvn.syncs[s - 1].fence, true);
             __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
+            g_nvn.syncs[s - 1].sig_queue = (uint8_t)(q - g_nvn.queues) + 1;
+            g_nvn.syncs[s - 1].sig_kind = 1;
+            g_nvn.syncs[s - 1].sig_rec = q->records;
         }
         break;
     }
     case OP_WAIT: {
         const RecWords *r = pl;
         uint32_t s = r->words[0];
-        if (s && s <= NVN_MAX_SYNCS && g_nvn.syncs[s - 1].state == 1) {
-            dkCmdBufWaitFence(cb, &g_nvn.syncs[s - 1].fence);
+        if (s && s <= NVN_MAX_SYNCS) {
+            NvnSyncHost *sy = &g_nvn.syncs[s - 1];
+            sy->wait_queue = (uint8_t)(q - g_nvn.queues) + 1;
+            sy->wait_rec = q->records;
+            if (__atomic_load_n(&sy->state, __ATOMIC_ACQUIRE) == 1) {
+                dkCmdBufWaitFence(cb, &sy->fence);
+            } else {
+                /* No fence yet: deko3d reads the fence's value only when it
+                   reaches this control command (at the submit), and a fence
+                   that no signal made yet would wait for nothing, so a wait
+                   here cannot name it. The queue is made to wait at the
+                   fence instead (sync_pending_waits_run); work already sent
+                   by then ran without the wait, so ordering may be lost. */
+                sy->wait_pending |= (uint8_t)(1u << (q - g_nvn.queues));
+                static uint32_t lines;
+                if (lines++ < 16) {
+                    O2N_ERR("NVN: wait on sync %u from queue %u arrived before the sync was "
+                            "fenced; the GPU wait is deferred until the fence is signaled",
+                            s, sy->wait_queue);
+                }
+            }
         }
         break;
     }
@@ -12211,6 +12395,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             oq_end(q);
         }
         q->draws++;
+        nvn_work_note(q, NVN_WORK_DISPATCH, cs ? cs->key : 0);
         compute_open(q, cs ? cs->key : 0);
         break;
     }
@@ -12401,6 +12586,15 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     q->rs.unshown = 0;
     cs_submit_edge();
     ring_submit(q);
+    /* A fence signaled inside the submit (OP_FENCE) names its value only
+       once the queue has walked the control commands (in ring_submit), so
+       waits that arrived first are made to wait only now. */
+    for (uint32_t s = 0; s < NVN_MAX_SYNCS; s++) {
+        NvnSyncHost *sy = &g_nvn.syncs[s];
+        if (sy->wait_pending && __atomic_load_n(&sy->state, __ATOMIC_ACQUIRE) == 1) {
+            sync_pending_waits_run(sy);
+        }
+    }
     if (q->submits <= 3 || (q->submits & (q->submits - 1)) == 0) {
         O2N_INFO("NVN: queue %u submit %lu: %lu records, %lu draws, %lu skipped (no shader) so "
                  "far; %u deko3d errors",
@@ -13550,6 +13744,11 @@ static uint32_t device_reset(void)
     if (g_support) {
         dkMemBlockDestroy(g_support);
         g_support = NULL;
+    }
+    if (g_zero_ubo) {
+        dkMemBlockDestroy(g_zero_ubo);
+        g_zero_ubo = NULL;
+        g_zero_ubo_gpu = 0;
     }
     if (g_probe) {
         dkMemBlockDestroy(g_probe);
@@ -14716,9 +14915,10 @@ static void fp_pass_log(uint64_t n)
              X10(g_co_open[1] * 10 / n), X10(g_co_open[2] * 10 / n), X10(g_co_waited * 10 / n),
              X10(g_co_cs * 10 / n));
     O2N_INFO("frame pacing: graphics bind calls %lu.%lu a frame, %lu.%lu bindings a frame left "
-             "out as unchanged; the bind cache was on in %lu of these %lu frames "
+             "out as unchanged, %lu.%lu uniform bindings a frame read the zero page (the game "
+             "left the slot empty); the bind cache was on in %lu of these %lu frames "
              "(gpu_bind_cache %s)",
-             X10(g_bc_calls * 10 / n), X10(g_bc_skipped * 10 / n),
+             X10(g_bc_calls * 10 / n), X10(g_bc_skipped * 10 / n), X10(g_ubo_zero * 10 / n),
              (unsigned long)g_fp.w.bc_frames, (unsigned long)n,
              g_bind_cache_mode == O2N_BIND_CACHE_ON          ? "on"
              : g_bind_cache_mode == O2N_BIND_CACHE_ALTERNATE ? "alternate"
@@ -15430,6 +15630,7 @@ static void fp_window_log(void)
     memset(g_co_open, 0, sizeof(g_co_open));
     g_co_waited = g_co_cs = 0;
     g_bc_calls = g_bc_skipped = 0;
+    g_ubo_zero = 0;
     if (g_bind_cache_mode == O2N_BIND_CACHE_ALTERNATE && ALT_FLIP()) {
         /* The bindings sent while it was off are not in the cache. */
         g_bind_cache = !g_bind_cache;
@@ -16270,16 +16471,27 @@ static void gpu_error_report(void)
         char who[16];
         snprintf(who, sizeof(who), "queue %u", i + 1);
         gpu_channel_log(who, q->q);
-        O2N_ERR("NVN: queue %u: last record replayed: %lu (op %u); the channel was first seen "
-                "failed before submit %lu (records %lu-%lu of the one before)",
-                i + 1, (unsigned long)g_rec_index, g_rec_op, (unsigned long)g_gpu_err_submit[i],
-                (unsigned long)g_gpu_err_recs[i][0], (unsigned long)g_gpu_err_recs[i][1]);
+        if (g_gpu_err_submit[i]) {
+            O2N_ERR("NVN: queue %u: last record replayed: %lu (op %u); the channel was first "
+                    "seen failed before submit %lu (records %lu-%lu of the one before)",
+                    i + 1, (unsigned long)g_rec_index, g_rec_op,
+                    (unsigned long)g_gpu_err_submit[i], (unsigned long)g_gpu_err_recs[i][0],
+                    (unsigned long)g_gpu_err_recs[i][1]);
+        } else {
+            /* Found at a submit, not by the poll before one: the fault is
+               in what was sent, and the progress reports bracket it. */
+            O2N_ERR("NVN: queue %u: last record replayed: %lu (op %u); the channel failed "
+                    "while a submit was sent, after the poll before it had found nothing; the "
+                    "last list sent ended at record %lu",
+                    i + 1, (unsigned long)g_rec_index, g_rec_op,
+                    (unsigned long)g_rings[i].sent_rec);
+        }
         if (g_cap_on) {
             cap_stop("the GPU channel failed");
         }
-        if (!g_gpu_err_submit[i]) {
-            fr_dump(i, q->records > 400 ? q->records - 400 : 1, q->records,
-                    "the last records before the GPU channel was found failed");
+        if (!g_chan_fail_reported[i]) {
+            g_chan_fail_reported[i] = true;
+            gpu_stuck_report_all("a GPU channel failed");
         }
     }
 }
@@ -16304,6 +16516,69 @@ static uint32_t lists_behind(const QueueRing *r, uint32_t cap)
     return behind;
 }
 
+/* Where a record stands on its queue, for the sync report below. */
+static const char *sync_rec_pos(uint32_t qi, uint64_t rec)
+{
+    if (!qi || qi > NVN_MAX_QUEUES) {
+        return "";
+    }
+    const QueueRing *r = &g_rings[qi - 1];
+    if (!r->seq || rec > r->sent_rec) {
+        return ", not sent yet";
+    }
+    int64_t s = list_of_rec(r, rec);
+    if (s < 0) {
+        return ", sent";
+    }
+    int p = list_passed(r, (uint32_t)s);
+    return p == 1 ? ", the GPU passed its list" : p == 0 ? ", not passed" : ", sent";
+}
+
+/* A stall report's cross-queue picture: one line per sync whose last fence
+   or last wait has not fully passed, naming the fence each stuck wait is
+   on, the queue it was fenced on, and whether that fence's list went out.
+   A GPU-side wait on a fence the GPU has not been sent holds its channel
+   until the fence's queue flushes, so an unsent fence behind a stuck wait
+   is the cross-queue signature to look for. */
+static void sync_stall_report(void)
+{
+    uint32_t lines = 0, more = 0;
+    for (uint32_t s = 0; s < NVN_MAX_SYNCS; s++) {
+        const NvnSyncHost *sy = &g_nvn.syncs[s];
+        if (!__atomic_load_n(&sy->used, __ATOMIC_ACQUIRE) || !sy->state) {
+            continue;
+        }
+        const char *sp = sync_rec_pos(sy->sig_queue, sy->sig_rec);
+        const char *wp = sync_rec_pos(sy->wait_queue, sy->wait_rec);
+        bool sig_pending = strstr(sp, "not sent") || strstr(sp, "not passed");
+        bool wait_pending = strstr(wp, "not sent") || strstr(wp, "not passed");
+        if (!sig_pending && !wait_pending) {
+            continue;
+        }
+        if (lines < 40) {
+            if (sy->sig_queue) {
+                O2N_ERR("NVN: sync %u: last fence on queue %u (%s) at record %lu%s; last wait "
+                        "on queue %u at record %lu%s",
+                        s + 1, sy->sig_queue,
+                        sy->sig_kind == 2 ? "a queue fence, flushed at once"
+                                          : "a command buffer's fence, sent with its submit",
+                        (unsigned long)sy->sig_rec, sp,
+                        sy->wait_queue, (unsigned long)sy->wait_rec, wp);
+            } else {
+                O2N_ERR("NVN: sync %u: no fence seen, last wait on queue %u at record %lu%s",
+                        s + 1, sy->wait_queue, (unsigned long)sy->wait_rec, wp);
+            }
+            lines++;
+        } else {
+            more++;
+        }
+    }
+    if (more) {
+        O2N_ERR("NVN: sync report: %u more syncs with pending fences or waits are left out",
+                more);
+    }
+}
+
 /* A fault report: the queue's last 16 lists, the newest first, with their
    records, whether the GPU passed each (its report), and the report's raw
    GPU timestamp. */
@@ -16324,6 +16599,201 @@ static void list_table_log(uint32_t qi, const QueueRing *r)
     }
 }
 
+/* The faults the submit poll does not see: a ring wait that does not end
+   (the GPU is stuck) or a failed submit (the channel went down while the
+   replay waited for it). A queue's lists run in order, so the work the GPU
+   is stuck in follows the newest list whose end the GPU has passed — by
+   stream-ordered draw-marker fences when they are set, otherwise the crop
+   unit's progress reports; its records are dumped. The report is written
+   once per GPU progress point: while the newest list the GPU passed is the
+   same, returning to the wait (or the ring reusing slices it passed long
+   ago) does not repeat it. True when it wrote the report. */
+static bool gpu_stuck_report(uint32_t qi, const char *why)
+{
+    const QueueRing *r = &g_rings[qi];
+    const NvnQueueHost *q = &g_nvn.queues[qi];
+    int64_t prog = r->prog_cpu ? newest_passed_any(qi, r) : -2;
+    if (g_gpu_stuck_reported[qi] && g_gpu_stuck_prog[qi] == prog) {
+        return false;
+    }
+    g_gpu_stuck_reported[qi] = true;
+    g_gpu_stuck_prog[qi] = prog;
+    if (nvn_progress_marker_nkeys) {
+        nvn_progress_marker_report();
+    }
+    if (!r->sent_rec) {
+        O2N_ERR("NVN: queue %u: %s: no list was sent before the fault", qi + 1, why);
+        list_table_log(qi, r);
+        sync_stall_report();
+        fr_dump(qi, q->records > 400 ? q->records - 400 : 1, q->records,
+                "the last records before the fault (none was sent)");
+        return true;
+    }
+    uint64_t hi = r->sent_rec, done = 0;
+    uint32_t dseq = 0, ahead = 0;
+    bool known = false, by_markers = false;
+    if (nvn_progress_marker_nkeys) {
+        uint64_t mrec;
+        if (nvn_progress_marker_bracket(qi, &mrec)) {
+            known = by_markers = true;
+            done = mrec;
+            int64_t s = list_of_rec(r, mrec);
+            dseq = s >= 0 ? (uint32_t)s : r->sent_seq;
+        }
+    }
+    if (!known) {
+        for (uint32_t back = 1; back <= PROG_N && back <= r->sent_seq + 1; back++) {
+            uint32_t s = r->sent_seq + 1 - back;
+            if (list_passed(r, s) == 1) {
+                done = r->list_rec[s % PROG_N];
+                dseq = s;
+                known = true;
+                break;
+            }
+            ahead++;
+        }
+    }
+    if (known && done < hi) {
+        /* Everything from the last finished record to the newest one sent is
+           outstanding: the whole window gets dumped, its program binds,
+           draws and dispatches with their shader keys included — with
+           markers the GPU may have died anywhere in it, and the fence bracket
+           names only where it had got to. */
+        uint64_t lo = done + 1;
+        if (by_markers) {
+            O2N_ERR("NVN: queue %u: %s: the GPU's last passed draw-marker fence is at record "
+                    "%lu (in list %u): everything up to there is done, records %lu-%lu are "
+                    "outstanding (the timestamp reports lag behind the fences; their oldest "
+                    "unpassed list is below)",
+                    qi + 1, why, (unsigned long)done, dseq, (unsigned long)lo,
+                    (unsigned long)hi);
+        } else {
+            O2N_ERR("NVN: queue %u: %s: the GPU had finished list %u (records up to %lu) by its "
+                    "last progress report, with %u newer list(s) still outstanding; records "
+                    "%lu-%lu are outstanding",
+                    qi + 1, why, dseq, (unsigned long)done, ahead, (unsigned long)lo,
+                    (unsigned long)hi);
+        }
+        list_table_log(qi, r);
+        /* The newest FR_FAULT_MAX records of the outstanding window
+           (fr_dump_range keeps the tail when there are more): the state the
+           GPU was left in. */
+        fr_dump_range(qi, lo, hi, "the records of the work the GPU has not passed",
+                      FR_FAULT_MAX, false);
+        nvn_work_dump(qi, lo, hi);
+    } else if (known) {
+        O2N_ERR("NVN: queue %u: %s: the GPU had finished every list sent (the last, list %u, "
+                "ends at record %lu) by its %s: the fault came after them",
+                qi + 1, why, dseq, (unsigned long)done,
+                by_markers ? "draw-marker fences" : "progress reports");
+        list_table_log(qi, r);
+        fr_dump(qi, hi > 400 ? hi - 400 : 1, hi,
+                "the last records sent; the GPU had passed every list's end");
+    } else {
+        O2N_ERR("NVN: queue %u: %s: no list progress report brackets the fault (the GPU may be "
+                "behind the oldest list whose report is still to come)",
+                qi + 1, why);
+        list_table_log(qi, r);
+        fr_dump(qi, hi > 400 ? hi - 400 : 1, hi,
+                "the last records sent before the fault; no report brackets them");
+        nvn_work_dump(qi, 0, hi);
+    }
+    sync_stall_report();
+    return true;
+}
+
+/* A GPU-wide fault brackets every queue that may hold work the GPU is not
+   finishing: the queue whose submit failed is one, and a compute queue
+   whose shader is why it stopped is another. Queues whose sent lists the
+   GPU had all passed are left out (their table would say so anyway, and
+   they cannot be what stopped it). */
+static void gpu_stuck_report_all(const char *why)
+{
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        NvnQueueHost *q = &g_nvn.queues[i];
+        const QueueRing *r = &g_rings[i];
+        if (!q->q || !r->sent_rec) {
+            continue;
+        }
+        if (!q->in_error && !dkQueueIsInErrorState(q->q) &&
+            newest_passed_any(i, r) >= (int64_t)r->sent_seq) {
+            continue; /* everything sent was passed */
+        }
+        gpu_stuck_report(i, why);
+    }
+}
+
+/* One line per other queue with sent work the GPU has not passed: a queue
+   waiting behind a stuck compute shader names that queue's record range
+   this way, without dumping its records too. */
+static void gpu_peer_summary(uint32_t skip_qi, const char *why)
+{
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        if (i == skip_qi) {
+            continue;
+        }
+        NvnQueueHost *q = &g_nvn.queues[i];
+        const QueueRing *r = &g_rings[i];
+        if (!q->q || !r->sent_rec || !r->prog_cpu) {
+            continue;
+        }
+        int64_t p = newest_passed_any(i, r);
+        bool dead = q->in_error || dkQueueIsInErrorState(q->q);
+        if (!dead && p >= (int64_t)r->sent_seq) {
+            continue; /* nothing sent is outstanding */
+        }
+        if (p >= (int64_t)r->sent_seq) {
+            O2N_ERR("NVN: queue %u: %s: the GPU passed every list sent (up to record %lu); the "
+                    "fault came after them",
+                    i + 1, why, (unsigned long)r->sent_rec);
+        } else if (p >= 0) {
+            O2N_ERR("NVN: queue %u: %s: records %lu-%lu were sent and the GPU has not passed "
+                    "them (it reached list %u)",
+                    i + 1, why, (unsigned long)r->list_rec[(uint32_t)p % PROG_N] + 1,
+                    (unsigned long)r->sent_rec, (unsigned)p);
+        } else {
+            O2N_ERR("NVN: queue %u: %s: records up to %lu were sent and no progress report is "
+                    "in",
+                    i + 1, why, (unsigned long)r->sent_rec);
+        }
+    }
+}
+
+/* The game waits for a sync (NC_SYNC_POLL): a GPU that has not finished a
+   list for a second is not working on it, and the list it is in is
+   reported even when no submit comes after the fault. Four times a second
+   at most, and only for queues with a sent list still outstanding. */
+static void gpu_progress_check(void)
+{
+    static uint64_t last;
+    uint64_t now = armGetSystemTick();
+    if (last && armTicksToNs(now - last) < 250000000ull) {
+        return;
+    }
+    last = now;
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        NvnQueueHost *q = &g_nvn.queues[i];
+        QueueRing *r = &g_rings[i];
+        if (!q->q || !r->sent_rec) {
+            continue;
+        }
+        if (q->in_error || dkQueueIsInErrorState(q->q) || !r->prog_cpu) {
+            continue; /* reported once, or no progress reports to read */
+        }
+        int64_t p = newest_passed_any(i, r);
+        if (p != g_gpu_move_seq[i] || !g_gpu_move_tick[i]) {
+            g_gpu_move_seq[i] = p;
+            g_gpu_move_tick[i] = now;
+        }
+        if (p < (int64_t)r->sent_seq &&
+            armTicksToNs(now - g_gpu_move_tick[i]) >= RING_STALL_NS &&
+            gpu_stuck_report(i, "the game waits for a sync and no list has moved for a "
+                                "second")) {
+            gpu_peer_summary(i, "another queue's work has not moved for a second");
+        }
+    }
+}
+
 /* Before each submit: whether the queue's channel has signalled its error
    event, without clearing it (deko3d reads it only when a kickoff fails).
    The first submit that finds it set brackets the work that failed. */
@@ -16339,6 +16809,11 @@ static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo)
         g_gpu_err_submit[i] = q->submits + 1;
         g_gpu_err_recs[i][0] = g_gpu_last_recs[i][0];
         g_gpu_err_recs[i][1] = g_gpu_last_recs[i][1];
+        /* The bracket below is this queue's report at this progress: the
+           all-queue report after it must not repeat it. */
+        g_gpu_stuck_reported[i] = true;
+        g_gpu_stuck_prog[i] =
+            g_rings[i].prog_cpu ? newest_passed(&g_rings[i]) : -2;
         O2N_ERR("NVN: queue %u: its GPU channel has signalled an error, seen before submit %lu "
                 "(the one before held records %lu-%lu)",
                 i + 1, (unsigned long)(q->submits + 1), (unsigned long)g_gpu_err_recs[i][0],
@@ -16422,7 +16897,13 @@ uint32_t o2n_nvn_service(void *arg)
         guard_log(n);
         if (c->op == NC_SUBMIT) {
             uint32_t qs = (uint32_t)c->a[0];
-            DkQueue dq = qs && qs <= NVN_MAX_QUEUES ? g_nvn.queues[qs - 1].q : NULL;
+            NvnQueueHost *qh = qs && qs <= NVN_MAX_QUEUES ? &g_nvn.queues[qs - 1] : NULL;
+            DkQueue dq = qh ? qh->q : NULL;
+            if (dq && dkQueueIsInErrorState(dq)) {
+                /* The submit found the channel down: no later ring wait may
+                   read a fence the GPU will never pass as one it may reuse. */
+                __atomic_store_n(&qh->in_error, 1, __ATOMIC_RELEASE);
+            }
             O2N_ERR("NVN: ... at record %lu of queue %u (record op %u); the rest of this submit "
                     "is dropped; the GPU channel %s",
                     (unsigned long)g_rec_index, qs, g_rec_op,
@@ -16818,13 +17299,18 @@ static uint32_t service_call(NvnCall *c)
     case NC_QUEUE_FENCE: {
         uint32_t s = (uint32_t)c->a[1];
         if (qok && g_nvn.queues[q - 1].q && s && s <= NVN_MAX_SYNCS) {
-            dkQueueSignalFence(g_nvn.queues[q - 1].q, &g_nvn.syncs[s - 1].fence, true);
+            NvnSyncHost *sy = &g_nvn.syncs[s - 1];
+            dkQueueSignalFence(g_nvn.queues[q - 1].q, &sy->fence, true);
             /* dkQueueSignalFence only writes into the queue's own command
                buffer; until a flush sends it, a CPU wait on the fence never
                ends. nvnQueueFlush does nothing here (every submit flushes),
                so the fence is sent now. */
             queue_flush(g_nvn.queues[q - 1].q);
-            __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&sy->state, 1, __ATOMIC_RELEASE);
+            sy->sig_queue = (uint8_t)q;
+            sy->sig_kind = 2;
+            sy->sig_rec = g_nvn.queues[q - 1].records;
+            sync_pending_waits_run(sy);
         }
         break;
     }
@@ -16838,9 +17324,11 @@ static uint32_t service_call(NvnCall *c)
             fq = g_nvn.queues[i].q;
         }
         if (fq && s && s <= NVN_MAX_SYNCS) {
-            dkQueueSignalFence(fq, &g_nvn.syncs[s - 1].fence, true);
+            NvnSyncHost *sy = &g_nvn.syncs[s - 1];
+            dkQueueSignalFence(fq, &sy->fence, true);
             queue_flush(fq); /* sent now, as for NC_QUEUE_FENCE */
-            __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&sy->state, 1, __ATOMIC_RELEASE);
+            sync_pending_waits_run(sy);
         } else {
             r = k_fail;
         }
@@ -16848,9 +17336,24 @@ static uint32_t service_call(NvnCall *c)
     }
     case NC_QUEUE_WAIT: {
         uint32_t s = (uint32_t)c->a[1];
-        if (qok && g_nvn.queues[q - 1].q && s && s <= NVN_MAX_SYNCS &&
-            g_nvn.syncs[s - 1].state == 1) {
-            dkQueueWaitFence(g_nvn.queues[q - 1].q, &g_nvn.syncs[s - 1].fence);
+        if (qok && g_nvn.queues[q - 1].q && s && s <= NVN_MAX_SYNCS) {
+            NvnSyncHost *sy = &g_nvn.syncs[s - 1];
+            sy->wait_queue = (uint8_t)q;
+            sy->wait_rec = g_nvn.queues[q - 1].records;
+            if (__atomic_load_n(&sy->state, __ATOMIC_ACQUIRE) == 1) {
+                dkQueueWaitFence(g_nvn.queues[q - 1].q, &sy->fence);
+            } else {
+                /* No fence yet: there is nothing to wait on (nvn_dk.c
+                   OP_WAIT). The queue is made to wait at the fence instead;
+                   work queued before then ran without the wait. */
+                sy->wait_pending |= (uint8_t)(1u << (q - 1));
+                static uint32_t lines;
+                if (lines++ < 16) {
+                    O2N_ERR("NVN: queue %u waits on sync %u before the sync was fenced; the "
+                            "GPU wait is deferred until the fence is signaled",
+                            q, s);
+                }
+            }
         }
         break;
     }
@@ -16879,6 +17382,13 @@ static uint32_t service_call(NvnCall *c)
                every report before the sync is done, and converted now,
                before the game reads it. */
             ts_poll();
+        } else if (r == NVN_SYNC_FAILED) {
+            /* deko3d fails a fence wait whose queue went down (it learns of
+               it inside the wait): bracket the list the GPU stopped in, even
+               when no submit came after the fault. */
+            gpu_error_report();
+        } else {
+            gpu_progress_check();
         }
         break;
     case NC_TEX_INIT:

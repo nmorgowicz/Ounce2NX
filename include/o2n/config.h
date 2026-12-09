@@ -328,6 +328,12 @@ typedef struct {
    The shader still computes its depth; the GPU does not read it. Which
    shaders is per game (the profile); the mechanism is not. */
 #define O2N_SHADER_DEPTH_OFF_MAX 64
+#define O2N_DRAW_MARKER_MAX 64
+/* Diagnostic shader keys whose actual draws get nonblocking GPU completion markers. */
+typedef struct {
+    uint64_t key;
+} O2nDrawMarker;
+
 typedef struct {
     uint64_t key;
     uint8_t option; /* index into option + 1; 0: always */
@@ -585,6 +591,11 @@ typedef struct {
     O2nShaderDepthOff shader_depth_off[O2N_SHADER_DEPTH_OFF_MAX];
     uint32_t shader_depth_off_count;
     uint32_t shader_depth_off_bad_line;
+    /* draw_marker = <key> [note]: diagnostic-only shader keys to mark after
+       actual draws; malformed, duplicate or excess lines refuse boot. */
+    O2nDrawMarker draw_marker[O2N_DRAW_MARKER_MAX];
+    uint32_t draw_marker_count;
+    uint32_t draw_marker_bad_line;
     /* upscale = <group> [<value>]: the option group of the game's
        upscalers. The player's upscaling setting picks a member; with none,
        the member "<group>:<value>" (upscale_plain, a simple stretch) is on,

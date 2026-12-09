@@ -1,0 +1,75 @@
+#pragma once
+
+/*
+ * Restricted diagnostic draw markers (game.ini draw_marker) and their report
+ * when a graphics stall is reported, private to the NVN runtime
+ * (nvn_progress.c). The draw path reads nvn_progress_marker_nkeys through
+ * nvn_progress_draw_bound: one load and a branch while no key is set.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "nvn_priv.h"
+
+/* The keys set at boot (0: markers off). Read on every draw, so a plain load. */
+extern uint32_t nvn_progress_marker_nkeys;
+
+/* Whether the bound vertex or fragment program has shader key k. */
+static inline bool nvn_prog_has(const NvnReplayState *rs, uint64_t k)
+{
+    const uint32_t st[2] = {DkStage_Vertex, DkStage_Fragment};
+    for (uint32_t j = 0; j < 2; j++) {
+        const NvnProgHost *p = nvn_prog_host(rs->gprog[st[j]]);
+        for (uint32_t i = 0; p && p->state == 1 && i < p->n; i++) {
+            if (p->sh[i] && p->sh[i]->key == k) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Out of line, with markers set: a fence after the draw for each key the
+   draw's program has. */
+void nvn_progress_marker_bound(NvnQueueHost *q, const NvnReplayState *rs);
+
+/* At each submit (nvn_dk.c ring_submit), after the list is flushed and before
+   the list's sequence is published: the list's fences move to submitted. With
+   markers set. */
+void nvn_progress_marker_submitted(NvnQueueHost *q);
+
+/* The marker lines of a graphics stall report (nvn_dk.c gpu_stuck_report).
+   With markers set. */
+void nvn_progress_marker_report(void);
+
+/* The newest record of queue qi whose marker fence the GPU passed: fences
+   are stream-ordered, so the GPU finished everything of the queue up to
+   that record, however far behind the crop unit's end-of-list timestamp
+   reports lag. False when no marker fence of the queue has passed yet.
+   Polls the queue's pending markers first. With markers set. */
+bool nvn_progress_marker_bracket(uint32_t qi, uint64_t *done_rec);
+
+/* After each real draw. */
+static inline __attribute__((always_inline)) void nvn_progress_draw_bound(NvnQueueHost *q)
+{
+    if (!nvn_progress_marker_nkeys) {
+        return;
+    }
+    nvn_progress_marker_bound(q, &q->rs);
+}
+
+/* Out of line, with markers set: a fence after a compute dispatch whose
+   shader key is in the diagnostic key set (game.ini draw_marker keys match
+   compute shaders too, so the same keys give dispatch markers). */
+void nvn_progress_dispatch_bound(NvnQueueHost *q, uint64_t key);
+
+/* After each real compute dispatch that stays on its own queue. */
+static inline __attribute__((always_inline)) void nvn_progress_dispatch_mark(
+    NvnQueueHost *q, uint64_t key)
+{
+    if (!nvn_progress_marker_nkeys || !key) {
+        return;
+    }
+    nvn_progress_dispatch_bound(q, key);
+}

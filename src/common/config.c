@@ -324,6 +324,22 @@ static bool parse_shader_depth_off(const O2nGameInfo *gi, const char *v, O2nShad
     }
     return true;
 }
+/* "draw_marker = <key> [note]" identifies a diagnostic shader without
+   changing its binding or draw. */
+static bool parse_draw_marker(const O2nGameInfo *gi, const char *v, O2nDrawMarker *d)
+{
+    const char *e;
+    if (!parse_key16(v, &d->key, &e) || (*e != 0 && *e != ' ' && *e != '\t')) {
+        return false;
+    }
+    for (uint32_t i = 0; i < gi->draw_marker_count; i++) {
+        if (gi->draw_marker[i].key == d->key) {
+            return false;
+        }
+    }
+    return true;
+}
+
 
 /* The option named by the first n bytes of v: its index + 1, 0 if none. */
 static uint32_t option_ref(const O2nGameInfo *gi, const char *v, size_t n)
@@ -1303,6 +1319,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->shader_depth_off_count++;
             } else if (!gi->shader_depth_off_bad_line) {
                 gi->shader_depth_off_bad_line = lineno;
+            }
+        } else if (strcmp(key, "draw_marker") == 0) {
+            if (gi->draw_marker_count < O2N_DRAW_MARKER_MAX &&
+                parse_draw_marker(gi, val, &gi->draw_marker[gi->draw_marker_count])) {
+                gi->draw_marker_count++;
+            } else if (!gi->draw_marker_bad_line) {
+                gi->draw_marker_bad_line = lineno;
             }
         } else if (strcmp(key, "stall_dump") == 0) {
             if (gi->stall_dump_count < O2N_PEEK_MAX &&
