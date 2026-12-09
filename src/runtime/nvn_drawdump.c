@@ -831,6 +831,20 @@ void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32_t size
             }
         }
     }
+    /* A shader-triggered dump starts at this draw. Preserve the descriptor
+       sets as well as the UBOs: bindless handles need not appear in an
+       OP_TEXTURE record. Flush now so a later GPU hang cannot lose them. */
+    if (g_dd.trig == 2 && !g_dd.draws) {
+        const uint64_t *pools[] = {q->rs.tex_pool, q->rs.samp_pool};
+        const uint32_t kinds[] = {DD_MEM_TEXTURE, DD_MEM_SAMPLER};
+        for (uint32_t i = 0; i < 2; i++) {
+            if (pools[i][0] && pools[i][1] <= UINT32_MAX / 32u) {
+                dd_mem(q, kinds[i], UINT32_MAX, pools[i][0],
+                       (uint32_t)pools[i][1] * 32u, 0, 0);
+            }
+        }
+        dd_flush();
+    }
     /* What it reads in its fragment stage and draws into: read back at the end. */
     const NvnProgHost *fp = nvn_prog_host(q->rs.gprog[DkStage_Fragment]);
     for (uint32_t i = 0; fp && fp->state == 1 && i < fp->n; i++) {
