@@ -1543,11 +1543,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 strcpy(rerr, tmp);
             }
         }
-        /* The SDK functions the nn::nifm profile hook calls (s2only.c). */
+        /* The SDK functions the nn::nifm profile hook and the nn::audio
+           output device notification hook call (s2only.c). */
         if (wrc == 0) {
             O2nS2Nifm nifm = {find_sym(O2N_S2_NIFM_GENERAL_SERVICE, false),
                               find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
             o2n_s2_nifm_set_sdk(&nifm);
+            O2nS2Audio audio = {find_sym(O2N_S2_AUDIO_CREATE_EVENT, false)};
+            o2n_s2_audio_set_sdk(&audio);
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for

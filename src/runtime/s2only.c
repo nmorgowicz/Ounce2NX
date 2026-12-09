@@ -250,6 +250,44 @@ void o2n_s2_nmouse_config(const void *config)
     FIRST("nn::hid::SetNmouseButtonConfigJoy*Jcms: no sensor to configure");
 }
 
+/* --- nn::audio output device notification -------------------------------------- */
+
+/* AcquireAudioOutputDeviceNotification asks the Switch 2 audio device service
+   for an event that signals when the active output device changes, and the
+   SDK attaches the service's handle to the caller's nn::os::SystemEvent. A
+   Switch 1's audren:u has no IAudioDevice device-notification command, so the
+   request answers an error. The game ignores that error, marks its audio
+   device manager ready, and later calls nn::os::TryWaitSystemEvent on the
+   event the SDK never made; the event's type byte (SystemEventType + 0x28) is
+   still 0, and the SDK's TryWaitSystemEvent aborts on an unknown type
+   (sdk+0x162290, through sdk+0x1622b0 and nn::diag::detail::AbortImpl()).
+   The SDK's own CreateSystemEvent makes the in-process event the game was
+   going to get a handle for, the shape TryWaitSystemEvent and
+   DestroySystemEvent handle. Nothing signals it, which is the Switch 1
+   answer: it has no audio output device notifications. */
+static O2nS2Audio g_audio;
+
+void o2n_s2_audio_set_sdk(const O2nS2Audio *sdk)
+{
+    g_audio = *sdk;
+}
+
+uint32_t o2n_s2_audio_out_notification(void *event)
+{
+    typedef uint32_t (*CreateFn)(void *, int, bool);
+    if (!g_audio.create_system_event) {
+        FIRST("nn::audio::AcquireAudioOutputDeviceNotification: the SDK's "
+              "nn::os::CreateSystemEvent was not found; answered with an error (a Switch 1 has "
+              "no audio output device notifications)");
+        return O2N_IPC_RC_UNKNOWN_COMMAND;
+    }
+    FIRST("nn::audio::AcquireAudioOutputDeviceNotification: no audio output device notifications "
+          "on a Switch 1; the event is made and never signals");
+    /* EventClearMode_ManualClear (0, as in vdec.c); an event that never
+       signals has nothing to clear. */
+    return ((CreateFn)(uintptr_t)g_audio.create_system_event)(event, 0, false);
+}
+
 /* --- nn::nifm network profile ------------------------------------------------- */
 
 /* The Switch 2 SDK's nn::nifm::GetCurrentNetworkProfile asks IGeneralService

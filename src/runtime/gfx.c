@@ -879,9 +879,10 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
                             FN(hk_vi_vrr_supported)},
 
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
-       guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever
-       in sm for a service that is never registered, or sends hid commands
-       the Switch 1 lacks. Opening a matchmaking session ends with no guest;
+       guest, no Joy-Con 2 mouse sensor, no audio output device notifications.
+       Unhooked, their SDK code waits forever in sm for a service that is never
+       registered, or sends hid commands the Switch 1 lacks. Opening a
+       matchmaking session ends with no guest;
        the calls that need an open session (and the connection event, which
        needs an SDK SystemEvent) stop the game and name themselves. */
     {"_ZN2nn10streamplay21GetRequiredMemorySizeENS0_14StreamPlayTypeENS0_13StreamingModeEi",
@@ -938,6 +939,11 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
      FN(o2n_s2_nmouse_config)},
     {"_ZN2nn3hid33SetNmouseButtonConfigJoyRightJcmsERKNS0_30NmouseButtonConfigJoyRightJcmsE",
      FN(o2n_s2_nmouse_config)},
+    /* The Switch 2 audio device service's event for output device changes, which
+       a Switch 1 lacks (s2only.c); the SDK's TryWaitSystemEvent aborts on the
+       event it never made. */
+    {"_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE",
+     FN(o2n_s2_audio_out_notification)},
     /* Sends Switch 2 IGeneralService command 101, which Switch 1 nifm lacks
        (s2only.c); GetCurrentProxySetting calls it. */
     {"_ZN2nn4nifm24GetCurrentNetworkProfileEPNS0_20NetworkProfileDataV2E",
