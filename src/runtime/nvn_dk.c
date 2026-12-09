@@ -1656,6 +1656,20 @@ static NvnShader *load_shader(uint64_t key)
         free(buf);
         return NULL;
     }
+    /* A constant buffer pair must fit one of deko3d's uniform buffer slots;
+       binding 0 is every stage's support block, so the shader's own pairs
+       take the others. A pack written by tools/host/o2n_shpack.py keeps
+       this; a hand-made one must not make deko3d bind past its table. */
+    for (uint32_t i = 0; i < pe->ncbuf; i++) {
+        uint32_t binding = pe->bind[2 * i];
+        if (!binding || binding >= DK_NUM_UNIFORM_BUFS) {
+            O2N_ERR("NVN: shader %016lx: constant buffer binding %u outside deko3d's %u slots "
+                    "(binding 0 is the support block)",
+                    (unsigned long)key, binding, (unsigned)DK_NUM_UNIFORM_BUFS);
+            free(buf);
+            return NULL;
+        }
+    }
     /* The module's program header: type, entrypoint, num_gprs, constbuf1
        offset and size, then per_warp_scratch_sz (deko3d's dksh.h). */
     uint32_t scratch = 0;
@@ -2193,8 +2207,33 @@ static uint64_t g_c0_groups_sent, g_c0_groups_copied;
 #define C2_SIZE 0xA00u /* O2N_PACK_C2_END rounded up to a uniform buffer's 0x100 */
 #define C2_GFX_BASE (DkStage_MaxGraphics * C0_GFX_SIZE)
 #define C0_GFX_BLOCK (C2_GFX_BASE + DkStage_MaxGraphics * C2_SIZE)
+/* NVN2 push constants (nvn_pack.h O2N_PACK_CBUF_PUSH): the bytes
+   nvnCommandBufferPush{Graphics,Compute}Constants copied into their
+   block+offset at record time. The domains are separate: a compute push
+   never reaches a graphics shader. Graphics: in the queue's own block, six
+   blocks at block * 0x100, replayed in command order with
+   dkCmdBufPushConstants (a partial write touches only its bytes), so a draw
+   replayed earlier keeps the bytes it read. Compute: the 3D engine's
+   constant updates do not order with compute jobs (c0_stage's comment), and
+   the big-scratch queue has no 3D engine at all, so each queue's latest
+   bytes are kept on the CPU and a dispatch that reads bank 24 binds a slot
+   of the compute ring holding them, written like the bank 0 and 2 tables.
+   A shader that reads bank 24 binds its domain's whole region as one
+   uniform buffer. */
+#define PUSH_GFX_SIZE (NVN_PUSH_BLOCKS_GFX * NVN_PUSH_SIZE)
+#define PUSH_CS_SIZE (NVN_PUSH_BLOCKS_COMPUTE * NVN_PUSH_SIZE)
+#define PUSH_CS_WORDS (PUSH_CS_SIZE / 4)
+#define PUSH_GFX_BASE C0_GFX_BLOCK
+#define C0_BLOCK_SIZE (PUSH_GFX_BASE + PUSH_GFX_SIZE)
 static DkGpuAddr g_c2_cs_slot; /* the ring slot holding g_c2_cs_words, 0 none */
 static uint32_t g_c2_cs_words[O2N_PACK_C2_END / 4];
+/* Per queue: the compute push constants the game's records so far set, a
+   generation that changes with each push, and the ring slot holding them
+   (0: none yet) with the generation it holds. */
+static uint32_t g_push_cs[NVN_MAX_QUEUES][PUSH_CS_WORDS];
+static uint64_t g_push_cs_gen[NVN_MAX_QUEUES];
+static DkGpuAddr g_push_cs_slot[NVN_MAX_QUEUES];
+static uint64_t g_push_cs_slot_gen[NVN_MAX_QUEUES];
 
 /* Space for a compute constant block in the ring. When the ring comes
    round, no bank keeps using a slot it wrote before: each writes its next
@@ -2206,10 +2245,38 @@ static uint32_t cs_ring_take(uint32_t size)
         g_c0_ring_off = 0;
         g_c0_cs_slot = 0;
         g_c2_cs_slot = 0;
+        /* The push slots written before the wrap are not known to hold a
+           queue's bytes any more. */
+        for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+            g_push_cs_slot[i] = 0;
+        }
     }
     uint32_t off = g_c0_ring_off;
     g_c0_ring_off += size;
     return off;
+}
+
+/* The extents of the compute push constants for queue qi: a ring slot
+   holding the bytes its push records set, written now if the slot was made
+   for an earlier generation (a partial push with no dispatch after it costs
+   no slot). The invalidate makes the CPU write visible to the compute job; a
+   slot is not written again until the ring has come round. */
+static DkBufExtents push_cs_stage(DkCmdBuf cb, uint32_t qi)
+{
+    if (!g_c0_ring || qi >= NVN_MAX_QUEUES) {
+        return (DkBufExtents){0, 0};
+    }
+    if (g_push_cs_slot[qi] && g_push_cs_slot_gen[qi] == g_push_cs_gen[qi]) {
+        return (DkBufExtents){g_push_cs_slot[qi], PUSH_CS_SIZE};
+    }
+    uint32_t off = cs_ring_take(PUSH_CS_SIZE);
+    uint8_t *cpu = dkMemBlockGetCpuAddr(g_c0_ring);
+    memcpy(cpu + off, g_push_cs[qi], PUSH_CS_SIZE);
+    g_push_cs_slot[qi] = dkMemBlockGetGpuAddr(g_c0_ring) + off;
+    g_push_cs_slot_gen[qi] = g_push_cs_gen[qi];
+    /* The slot may have been read before the ring came round. */
+    dkCmdBufBarrier(cb, DkBarrier_None, DkInvalidateFlags_Shader);
+    return (DkBufExtents){g_push_cs_slot[qi], PUSH_CS_SIZE};
 }
 
 /* The word the driver keeps at byte off of bank 2 for NVN stage ns: the
@@ -5436,6 +5503,12 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     QueueRing *r = &g_rings[slot - 1];
     memset(r, 0, sizeof(*r));
     memset(&q->rs, 0, sizeof(q->rs));
+    if (slot >= 1 && slot <= NVN_MAX_QUEUES) {
+        memset(g_push_cs[slot - 1], 0, sizeof(g_push_cs[0]));
+        g_push_cs_gen[slot - 1] = 0;
+        g_push_cs_slot[slot - 1] = 0;
+        g_push_cs_slot_gen[slot - 1] = 0;
+    }
     q->in_error = 0;
     bool main_taken = false;
     for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
@@ -5447,10 +5520,10 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     DkMemBlockMaker mm;
     dkMemBlockMakerDefaults(&mm, g_nvn.dev, r->nslices * RING_SLICE);
     r->ring = memblock_create(&mm);
-    /* Banks 0 and 2 for the graphics stages, zeroed: words nothing sets
-       read 0. */
+    /* Banks 0 and 2 for the graphics stages and their push constant region,
+       zeroed: words nothing sets read 0. */
     dkMemBlockMakerDefaults(&mm, g_nvn.dev,
-                            (C0_GFX_BLOCK + DK_MEMBLOCK_ALIGNMENT - 1) &
+                            (C0_BLOCK_SIZE + DK_MEMBLOCK_ALIGNMENT - 1) &
                                 ~(DK_MEMBLOCK_ALIGNMENT - 1));
     r->c0 = memblock_create(&mm);
     dkMemBlockMakerDefaults(&mm, g_nvn.dev,
@@ -5468,11 +5541,11 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
                 slot);
     }
     if (r->c0) {
-        memset(dkMemBlockGetCpuAddr(r->c0), 0, C0_GFX_BLOCK);
+        memset(dkMemBlockGetCpuAddr(r->c0), 0, C0_BLOCK_SIZE);
         q->rs.c0_gpu = dkMemBlockGetGpuAddr(r->c0);
     } else {
-        O2N_ERR("NVN: deko3d queue %u: its constant bank 0 and 2 block failed (graphics "
-                "shaders reading them read nothing)",
+        O2N_ERR("NVN: deko3d queue %u: its constant bank block failed (graphics shaders "
+                "reading banks 0, 2 or 24 read nothing)",
                 slot);
     }
     DkCmdBufMaker cm;
@@ -6208,6 +6281,15 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                 e = c0_stage(cb, rs, st, ns);
             } else if (bank == O2N_PACK_CBUF_C2) {
                 e = c2_stage(cb, rs, st, ns);
+            } else if (bank == O2N_PACK_CBUF_PUSH) {
+                /* NVN2 push constants: the queue's graphics block, kept by
+                   OP_PUSH_CONSTANTS in command order, or a compute ring slot
+                   holding the bytes this queue's compute pushes set. */
+                if (st == DkStage_Compute) {
+                    e = push_cs_stage(cb, qi);
+                } else if (rs->c0_gpu) {
+                    e = (DkBufExtents){rs->c0_gpu + PUSH_GFX_BASE, PUSH_GFX_SIZE};
+                }
             }
             if (e.addr && e.size) {
                 bind_ubo(cb, want, st, s->cbuf[k].binding, e);
@@ -6217,8 +6299,9 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                          (unsigned long)s->key, s->dk_stage, bank,
                          bank == O2N_PACK_CBUF_OWN  ? "its own constants were not kept"
                          : bank == O2N_PACK_CBUF_C2 ? "the block for it failed"
-                                                    : "the game bound no uniform buffer at that "
-                                                      "slot (bank - 3)");
+                         : bank == O2N_PACK_CBUF_PUSH
+                             ? "the queue's push constant region is missing"
+                             : "the game bound no uniform buffer at that slot (bank - 3)");
             }
         }
         for (uint32_t k = 0; k < s->nsbuf; k++) {
@@ -6556,7 +6639,7 @@ static bool big_dispatch(NvnQueueHost *q, const NvnShader *cs, const uint32_t gr
     }
     const DkShader *sh = &cs->shader;
     dkCmdBufBindShaders(cb, DkStageFlag_Compute, &sh, 1);
-    emit_bindings(cb, rs, true, NVN_MAX_QUEUES); /* compute: no cache */
+    emit_bindings(cb, rs, true, qi); /* compute: no bind cache */
     dkCmdBufDispatchCompute(cb, groups[0], groups[1], groups[2]);
     dkCmdBufSignalFence(cb, &b->done[qi], true);
     dkCmdBufSignalFence(cb, &b->slice_done[si], false);
@@ -7033,6 +7116,7 @@ static const char *const k_op_name[OP_COUNT] = {
     [OP_STATE] = "state",                   [OP_CLEAR_TEX] = "clear texture",
     [OP_DISPATCH_INDIRECT] = "DISPATCH indirect",
     [OP_UPDATE_UBO] = "uniform buffer update",
+    [OP_PUSH_CONSTANTS] = "push constants",
     [OP_REPORT_VALUE] = "report value",     [OP_RESOLVE] = "multisample resolve",
     [OP_EVENT] = "event",                   [OP_CLEAR_BUF] = "clear buffer",
     [OP_MULTI_DRAW_COUNT] = "DRAW indirect count",
@@ -8478,6 +8562,7 @@ static bool fr_state_only(uint32_t op)
     case OP_STATE:
     case OP_SAMP_POOL:
     case OP_SEP_SAMPLER:
+    case OP_PUSH_CONSTANTS:
         return true;
     default:
         return false;
@@ -12142,6 +12227,60 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             break;
         }
         dkCmdBufPushConstants(cb, r->ubo, usz, r->off, r->size, r->data);
+        break;
+    }
+    case OP_PUSH_CONSTANTS: {
+        const RecPush *r = pl;
+        uint32_t blocks;
+        if (size < sizeof(*r)) {
+            ONCE("NVN: a push constant record is truncated; skipped");
+            break;
+        }
+        if (r->size > size - (uint32_t)sizeof(*r) || (r->off & 3) || (r->size & 3) ||
+            r->off > NVN_PUSH_SIZE || r->size > NVN_PUSH_SIZE - r->off) {
+            /* deko3d counts the copy in 4-byte words. */
+            ONCE("NVN: a push constant record deko3d cannot do (block %u, offset 0x%x, 0x%x "
+                 "bytes: outside its 0x%x-byte block or not word-aligned); skipped",
+                 r->block, r->off, r->size, (unsigned)NVN_PUSH_SIZE);
+            break;
+        }
+        if (r->domain == 0) {
+            blocks = NVN_PUSH_BLOCKS_GFX;
+        } else if (r->domain == 1) {
+            blocks = NVN_PUSH_BLOCKS_COMPUTE;
+        } else {
+            ONCE("NVN: a push constant record names domain %u; skipped", r->domain);
+            break;
+        }
+        if (!r->size || r->block >= blocks) {
+            ONCE("NVN: a %s push constant write (block %u, %u bytes) is outside its blocks; "
+                 "skipped",
+                 r->domain ? "compute" : "graphics", r->block, r->size);
+            break;
+        }
+        if (r->domain == 1) {
+            /* The compute job's bank 24: kept here, and written to a ring slot
+               when a dispatch that reads it is replayed (push_cs_stage). */
+            if (qi >= NVN_MAX_QUEUES) {
+                ONCE("NVN: a compute push constant record on an unknown queue; skipped");
+                break;
+            }
+            memcpy((uint8_t *)g_push_cs[qi] + r->block * NVN_PUSH_SIZE + r->off, r->data,
+                   r->size);
+            /* The next dispatch binds a ring slot holding these bytes. */
+            g_push_cs_gen[qi]++;
+            rs->dirty |= NVN_DIRTY_COMPUTE;
+            break;
+        }
+        if (!rs->c0_gpu) {
+            ONCE("NVN: a graphics push constant write has no region; skipped");
+            break;
+        }
+        /* In command order into this queue's own region: a partial write
+           changes only its bytes, and a draw replayed earlier keeps the
+           bytes it read. */
+        dkCmdBufPushConstants(cb, rs->c0_gpu + PUSH_GFX_BASE, PUSH_GFX_SIZE,
+                              r->block * NVN_PUSH_SIZE + r->off, r->size, r->data);
         break;
     }
     case OP_REPORT_VALUE: {

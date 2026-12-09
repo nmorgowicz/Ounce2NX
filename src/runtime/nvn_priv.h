@@ -20,6 +20,10 @@
 #include "o2n/gfx.h"
 #include "o2n/nvn_abi.h"
 #include "o2n/nvn_cmd.h" /* IWYU pragma: export */
+/* nvn_dk.c names the push record's block geometry without the O2N_ prefix. */
+#define NVN_PUSH_SIZE O2N_NVN_PUSH_SIZE
+#define NVN_PUSH_BLOCKS_GFX O2N_NVN_PUSH_BLOCKS_GFX
+#define NVN_PUSH_BLOCKS_COMPUTE O2N_NVN_PUSH_BLOCKS_COMPUTE
 #include "o2n/pgate.h"
 #include "o2n/spanset.h"
 #include "o2n/spin.h"
@@ -96,6 +100,7 @@ enum {
     OP_MULTI_DRAW_COUNT, /* nvnCommandBufferMultiDraw{Arrays,Elements}IndirectCount */
     OP_SEP_TEXTURE, /* nvnCommandBufferBindSeparateTexture(s): RecHandle */
     OP_SEP_SAMPLER, /* nvnCommandBufferBindSeparateSampler(s): RecHandle */
+    OP_PUSH_CONSTANTS, /* nvnCommandBufferPush{Graphics,Compute}Constants: RecPush */
     OP_COUNT
 };
 

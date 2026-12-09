@@ -17,9 +17,15 @@
  *
  * Pair slots: textures, images and storage buffers name the game's slot. A
  * uniform buffer pair names the hardware constant bank the shader reads:
- * banks O2N_PACK_CBUF_GAME and up are the game's uniform buffer slots (bank
- * - O2N_PACK_CBUF_GAME), O2N_PACK_CBUF_OWN is the shader's own constants
- * (the c1 segment of its code: control +0x40..+0x44), bank 0 the driver's.
+ * banks O2N_PACK_CBUF_GAME to O2N_PACK_CBUF_GAME + 15 are the game's
+ * uniform buffer slots (bank - O2N_PACK_CBUF_GAME), O2N_PACK_CBUF_OWN is
+ * the shader's own constants (the c1 segment of its code: control
+ * +0x40..+0x44), bank 0 the driver's, and O2N_PACK_CBUF_PUSH the NVN2 push
+ * constants (below). The banks between the game's slots and 24, and those
+ * past it, are not hardware constant banks a pack may bind: the runtime
+ * binds exactly the ones named here. A stage also has only deko3d's 16
+ * uniform buffer slots (DK_NUM_UNIFORM_BUFS); binding 0 is the support
+ * block, so a shader's pairs take bindings 1 to 15.
  * Storage buffer slots in packs written before tools/host/o2n_shpack.py
  * mapped them are the translator's order; O2N_SBUF_NAME corrects them.
  * A storage pair whose slot has O2N_PACK_SBUF_FROM_UBO set reads the
@@ -67,6 +73,13 @@
 #define O2N_PACK_CBUF_OWN 1u
 #define O2N_PACK_CBUF_C2 2u
 #define O2N_PACK_CBUF_GAME 3u
+/* NVN2 push constants: the bytes nvnCommandBufferPushGraphicsConstants and
+   nvnCommandBufferPushComputeConstants copy into their block+offset at record
+   time. A shader pair with this bank is bound to the runtime's push region
+   instead of a game slot: graphics 6 blocks of 0x100 bytes, compute 2
+   (independent of the graphics region), block b at b * 0x100. Only this bank
+   past the game's slots (and none of the unused ones) is bindable. */
+#define O2N_PACK_CBUF_PUSH 24u
 
 /* Bank 2: one 32-bit handle word every 8 bytes, the second word 0.
    Combined handles (nvnCommandBufferBindTexture) from O2N_PACK_C2_TEX,

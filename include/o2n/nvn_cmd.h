@@ -39,6 +39,25 @@
 #define O2N_NVN_PIECE_MAX (((1ull << 18) - 1) * 8)
 #define O2N_NVN_REC_MAX 0x10000u /* largest record, header included */
 
+/* NVN2 push constants (nvnCommandBufferPush{Graphics,Compute}Constants).
+   The game pushes bytes into blocks: graphics has six blocks, compute two,
+   each O2N_NVN_PUSH_SIZE bytes. A record snapshots the pushed bytes at
+   record time. domain 0 is graphics, 1 compute; off is the byte offset
+   inside the block. off and size are multiples of 4: deko3d's constant
+   pushes take 32-bit words. */
+#define O2N_NVN_PUSH_SIZE 0x100u
+#define O2N_NVN_PUSH_BLOCKS_GFX 6u
+#define O2N_NVN_PUSH_BLOCKS_COMPUTE 2u
+
+typedef struct {
+    uint32_t domain; /* 0 graphics, 1 compute */
+    uint32_t block;
+    uint32_t off;  /* byte offset inside the block */
+    uint32_t size; /* bytes in data */
+    uint8_t data[];
+} RecPush;
+_Static_assert(sizeof(RecPush) == 16, "push constant record header");
+
 typedef void (*O2nNvnMemCb)(void *cmdbuf, int event, size_t min_size, void *data);
 
 typedef struct {
@@ -83,6 +102,19 @@ uint64_t o2n_nvn_cmd_end(O2nNvnCmd *c);
 /* Room for a record of op with payload bytes; returns the payload (8-byte
    aligned) or NULL (not recording, or no memory: counted in drops). */
 void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload);
+/* One nvnCommandBufferPush{Graphics,Compute}Constants call. Valid calls are
+   recorded as RecPush with the caller's bytes inline; invalid ones
+   (including off or size not a multiple of 4) are dropped without a
+   record. Returns one of O2N_NVN_PUSH_*. */
+enum {
+    O2N_NVN_PUSH_OK = 0,
+    O2N_NVN_PUSH_BAD_DOMAIN, /* domain is not 0 or 1 */
+    O2N_NVN_PUSH_BAD_BLOCK,  /* block past the domain's block count */
+    O2N_NVN_PUSH_BAD_RANGE,  /* off/size outside the block, unaligned, or no data */
+    O2N_NVN_PUSH_DROPPED,    /* not recording, or out of command memory */
+};
+int o2n_nvn_cmd_push(O2nNvnCmd *c, uint32_t op, uint32_t domain, uint64_t block,
+                     uint64_t off, uint64_t size, const void *data);
 /* nvnCommandBufferCallCommands: the recording at handle runs here. Its
    pieces join this recording's control list (its command memory must stay
    as it is until the list is submitted, as in NVN). Returns false when the

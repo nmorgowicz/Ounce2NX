@@ -37,10 +37,16 @@ it outside the source tree and never commit it.
 
 Binding rules (resource file -> pack):
   cbufs     {binding, slot}: slot is the hardware constant bank the shader
-            reads, stored as it is. The runtime maps it: banks 3 and up are
+            reads, stored as it is. The runtime maps it: banks 3 to 18 are
             the game's uniform buffer slots (bank - 3), bank 1 the shader's
             own constants (the c1 segment of its code), bank 0 the driver's,
-            bank 2 its texture handle tables.
+            bank 2 its texture handle tables, and bank 24 the NVN2 push
+            constants (nvnCommandBufferPush{Graphics,Compute}Constants: six
+            graphics blocks or two compute blocks of 0x100 bytes). Only bank
+            24 is bindable past the game's slots; the unused banks 19 to 23
+            and those past 24 are dropped. A deko3d stage has 16 uniform
+            buffer slots (DK_NUM_UNIFORM_BUFS); binding 0 is the support
+            block, so a shader's cbuf pairs take bindings 1 to 15.
   sbufs     {binding, slot, cb_slot, cb_offset}: the translator's slot only
             numbers a shader's storage buffers in order of first use; the
             game's slot is where the buffer's descriptor (16 bytes) is in
@@ -134,14 +140,28 @@ def slot_of(handle, base, limit):
 
 # Uniform pairs name the hardware constant bank (include/o2n/nvn_pack.h): 0 the
 # driver's, 1 the shader's own constants, 2 the driver's texture handle tables,
-# 3 + s the game's uniform slot s < 16.
+# 3 + s the game's uniform slot s < 16, 24 the NVN2 push constants. Banks 19 to
+# 23 and those past 24 are not bindable.
 CBUF_BANKS = 3 + 16
+PUSH_BANK = 24  # O2N_PACK_CBUF_PUSH
+# deko3d's DK_NUM_UNIFORM_BUFS. Binding 0 is every stage's support block, so a
+# shader's cbuf pairs must take the other 15 slots.
+UBO_BINDINGS = 16
+CBUF_FIRST_BINDING = 1
 
 
 def buffers(lst):
-    """The {binding, bank} pairs the runtime can bind, and how many it cannot."""
-    ok = [(c["binding"], c["slot"]) for c in lst
-          if 0 <= c.get("binding", -1) < MAX_BUF and 0 <= c.get("slot", -1) < CBUF_BANKS]
+    """The {binding, bank} pairs the runtime can bind, and how many it cannot.
+    A pair needs its own physical uniform buffer slot (binding 0 is the support
+    block), and its bank is one the runtime resolves: a game slot, a driver
+    bank, or exactly the push constants' bank 24."""
+    ok, seen = [], set()
+    for c in lst:
+        b, s = c.get("binding", -1), c.get("slot", -1)
+        if (CBUF_FIRST_BINDING <= b < UBO_BINDINGS and b not in seen and
+                (0 <= s < CBUF_BANKS or s == PUSH_BANK)):
+            seen.add(b)
+            ok.append((b, s))
     return ok, len(lst) - len(ok)
 
 

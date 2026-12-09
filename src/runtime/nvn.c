@@ -5797,6 +5797,46 @@ static void nvnCommandBufferUpdateUniformBuffer(O2nNvnCmd *c, uint64_t ubo, size
     }
 }
 
+/* NVN2 push constants: (command buffer, block, byte offset, size, data).
+   The bytes form a constant block the graphics stages or compute read as
+   c[24]: graphics has six blocks (block 1 + i holds stage i's buffer
+   entries) and compute two (its own constants, then its stage's entries).
+   A record keeps a copy of the pushed bytes, in order with the draws and
+   dispatches around it. The bounds are checked per block and both ends are
+   4-byte aligned (deko3d pushes constant words); invalid calls are dropped
+   and named once. The deferred forms have no established ABI, so they stay
+   unimplemented rather than aliasing these. */
+static void push_const(O2nNvnCmd *c, int compute, uint64_t block, uint64_t off, uint64_t n,
+                       const void *data)
+{
+    int rc = o2n_nvn_cmd_push(c, OP_PUSH_CONSTANTS, compute ? 1u : 0u, block, off, n, data);
+    if (rc == O2N_NVN_PUSH_BAD_BLOCK) {
+        ONCE("NVN: %s push constants into block 0x%lx (0x%lx + 0x%lx): the host keeps %u, "
+             "dropped", compute ? "compute" : "graphics", (unsigned long)block,
+             (unsigned long)off, (unsigned long)n,
+             compute ? O2N_NVN_PUSH_BLOCKS_COMPUTE : O2N_NVN_PUSH_BLOCKS_GFX);
+    } else if (rc == O2N_NVN_PUSH_BAD_RANGE) {
+        static uint32_t logged;
+        if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 8) {
+            O2N_ERR("NVN: push constants at 0x%lx + 0x%lx: outside the host's 0x%x-byte "
+                    "block or not 4-byte aligned, dropped", (unsigned long)off,
+                    (unsigned long)n, O2N_NVN_PUSH_SIZE);
+        }
+    }
+}
+
+static void nvnCommandBufferPushGraphicsConstants(O2nNvnCmd *c, uint64_t block, uint64_t off,
+                                                  uint64_t n, const void *data)
+{
+    push_const(c, 0, block, off, n, data);
+}
+
+static void nvnCommandBufferPushComputeConstants(O2nNvnCmd *c, uint64_t block, uint64_t off,
+                                                 uint64_t n, const void *data)
+{
+    push_const(c, 1, block, off, n, data);
+}
+
 static void resolve(O2nNvnCmd *c, const NvnTex *s, const NvnView *sv, const NvnTex *d,
                     const NvnView *dv)
 {
@@ -6932,6 +6972,7 @@ static void nvnCommandBufferEvaluateDlss(O2nNvnCmd *c, NvnDlssNet *n, const NvnD
 #define S2_SUB "no shader subroutines on the Switch 1 backend"
 #define S2_HINT "a Switch 2 scheduling hint with no Switch 1 counterpart"
 #define S2_S2U "a Switch 2 call whose prototype is not known"
+#define S2_PUSH_DEF "the deferred push-constant layout and data lifetime are not established"
 
 S2(nvnCommandBufferBeginDeviceCommands, S2_DEVCMD)
 S2(nvnCommandBufferBindAccelerationStructure, S2_RT)
@@ -6965,10 +7006,8 @@ S2(nvnCommandBufferMultiDrawMeshTasks3DIndirectCount, S2_MESH)
 S2(nvnCommandBufferMultiDrawMeshTasksIndirect, S2_MESH)
 S2(nvnCommandBufferMultiDrawMeshTasksIndirectCount, S2_MESH)
 S2(nvnCommandBufferOverrideSubtileSize, S2_DTM)
-S2(nvnCommandBufferPushComputeConstants, S2_S2U)
-S2(nvnCommandBufferPushComputeConstantsDeferred, S2_S2U)
-S2(nvnCommandBufferPushGraphicsConstants, S2_S2U)
-S2(nvnCommandBufferPushGraphicsConstantsDeferred, S2_S2U)
+S2(nvnCommandBufferPushComputeConstantsDeferred, S2_PUSH_DEF)
+S2(nvnCommandBufferPushGraphicsConstantsDeferred, S2_PUSH_DEF)
 S2(nvnCommandBufferRelocateAccelerationStructure, S2_RT)
 S2(nvnCommandBufferResetDeviceMessageBuffer, S2_DEVCMD)
 S2(nvnCommandBufferResetDeviceMessageBufferDeferred, S2_DEVCMD)

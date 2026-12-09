@@ -203,6 +203,34 @@ void *o2n_nvn_cmd_put(O2nNvnCmd *c, uint32_t op, uint32_t payload)
     return h + 2;
 }
 
+int o2n_nvn_cmd_push(O2nNvnCmd *c, uint32_t op, uint32_t domain, uint64_t block,
+                     uint64_t off, uint64_t size, const void *data)
+{
+    if (domain > 1) {
+        return O2N_NVN_PUSH_BAD_DOMAIN;
+    }
+    uint64_t blocks = domain == 0 ? O2N_NVN_PUSH_BLOCKS_GFX : O2N_NVN_PUSH_BLOCKS_COMPUTE;
+    if (block >= blocks) {
+        return O2N_NVN_PUSH_BAD_BLOCK;
+    }
+    /* off + size cannot wrap: off must be inside the block first. deko3d
+       pushes constant words, so both ends are 4-byte aligned. */
+    if (!data || off > O2N_NVN_PUSH_SIZE || size > O2N_NVN_PUSH_SIZE - off ||
+        (off & 3) || (size & 3)) {
+        return O2N_NVN_PUSH_BAD_RANGE;
+    }
+    RecPush *r = o2n_nvn_cmd_put(c, op, (uint32_t)(sizeof(RecPush) + size));
+    if (!r) {
+        return O2N_NVN_PUSH_DROPPED;
+    }
+    r->domain = domain;
+    r->block = (uint32_t)block;
+    r->off = (uint32_t)off;
+    r->size = (uint32_t)size;
+    o2n_memcpy(r->data, data, (size_t)size);
+    return O2N_NVN_PUSH_OK;
+}
+
 bool o2n_nvn_cmd_call(O2nNvnCmd *c, uint64_t handle)
 {
     if (!c->recording || !handle || (handle & 7)) {
