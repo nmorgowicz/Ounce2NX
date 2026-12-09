@@ -176,6 +176,56 @@ static bool gpu_channel_signalled(DkQueue dq)
            svcWaitSynchronizationSingle(ch->error_event.revent, 0) == 0;
 }
 static void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo);
+
+/* The channel watchdog timeout to request instead of the driver's default
+   (milliseconds). The driver's own default is not documented; each run's
+   channel has died with error type 4 (its timeout) while fully sent lists
+   sat unpassed, so the runtime asks for a much longer one. If a wedge still
+   ends in a type 4 within this window, the timeout value is not what ends
+   the run. */
+#define O2N_CHANNEL_TIMEOUT_MS 10000u
+
+/* Asks the channel's watchdog for a longer timeout than the driver's
+   default. deko3d and libnx never set one, so every channel so far ran on
+   whatever nvdrv picks by default. */
+static void channel_watchdog_set(DkQueue dq, uint32_t slot)
+{
+    NvGpuChannel *ch = (NvGpuChannel *)((uint8_t *)dq + DK_QUEUE_CHANNEL_OFFSET);
+    if (!ch->base.has_init) {
+        return;
+    }
+    Result rc = nvChannelSetTimeout(&ch->base, O2N_CHANNEL_TIMEOUT_MS);
+    O2N_INFO("NVN: queue %u: channel watchdog set to %u ms: 0x%x", slot,
+             O2N_CHANNEL_TIMEOUT_MS, rc);
+}
+
+/* What the machine looked like when a GPU stall was written: free process
+   memory, what the runtime had given back, and the SoC temperature. The
+   runs stall in a heavy scene at a memory low, and thermal or memory
+   pressure has not been ruled out from the logs alone. */
+static void stall_env_log(void)
+{
+    uint64_t total = 0, used = 0;
+    svcGetInfo(&total, InfoType_TotalMemorySize, INVALID_HANDLE, 0);
+    svcGetInfo(&used, InfoType_UsedMemorySize, INVALID_HANDLE, 0);
+    float soc_c = -1000.0f;
+    static bool ts_up;
+    static TsSession ts_session;
+    if (!ts_up) {
+        if (R_SUCCEEDED(tsInitialize()) &&
+            R_SUCCEEDED(tsOpenSession(&ts_session, TsDeviceCode_LocationExternal))) {
+            ts_up = true;
+        }
+    }
+    if (ts_up && R_FAILED(tsSessionGetTemperature(&ts_session, &soc_c))) {
+        soc_c = -1000.0f;
+    }
+    O2N_ERR("stall: free %lu MiB in the process, %lu MiB given back by the runtime, %lu MiB "
+            "of the game's own memory given back, SoC temperature %.1f C",
+            (unsigned long)(total > used ? (total - used) >> 20 : 0),
+            (unsigned long)(__atomic_load_n(&g_o2n_gb.out, __ATOMIC_RELAXED) >> 20),
+            (unsigned long)(o2n_commit_bytes(&g_o2n_commit) >> 20), soc_c);
+}
 static uint64_t g_ring_rec_lo[NVN_MAX_QUEUES];
 /* A queue's stall is reported once per GPU progress point: the newest list
    the GPU had passed when it was written. Returning to the wait, or the
@@ -5634,6 +5684,9 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     qm.commandMemorySize = main_taken ? SMALL_QUEUE_CMDMEM : QUEUE_CMDMEM;
     qm.flushThreshold = qm.commandMemorySize;
     q->q = q->cb ? dkQueueCreate(&qm) : NULL;
+    if (q->q) {
+        channel_watchdog_set(q->q, slot);
+    }
     q->scratch = q->q ? scratch : 0;
     q->main = q->q && !main_taken;
     if (q->q) {
@@ -6680,6 +6733,9 @@ static bool big_ready(BigQueue *b, const NvnShader *cs)
     } else {
         b->q = b->cb ? dkQueueCreate(&qm) : NULL;
         GUARD_END(&g);
+    }
+    if (b->q) {
+        channel_watchdog_set(b->q, 0);
     }
     g_side_tier = -1;
     if (!b->q) {
@@ -16621,6 +16677,7 @@ static bool gpu_stuck_report(uint32_t qi, const char *why)
     if (nvn_progress_marker_nkeys) {
         nvn_progress_marker_report();
     }
+    stall_env_log();
     if (!r->sent_rec) {
         O2N_ERR("NVN: queue %u: %s: no list was sent before the fault", qi + 1, why);
         list_table_log(qi, r);
@@ -17096,6 +17153,9 @@ static bool texel_queue(void)
         } else {
             g_texel_q = dkQueueCreate(&qm);
             GUARD_END(&g);
+        }
+        if (g_texel_q) {
+            channel_watchdog_set(g_texel_q, 0);
         }
     }
     if (!g_texel_q) {
