@@ -4285,6 +4285,10 @@ static void nvnWindowFinalize(NvnWin *w)
 static int nvnWindowAcquireTexture(NvnWin *w, NvnSync *s, int *idx)
 {
     if (w->magic != NVN_WIN_MAGIC || !idx) {
+        if (w->magic != NVN_WIN_MAGIC) {
+            NOTE_ONCE("NVN: the game takes a texture from a window that failed to initialize "
+                      "or was finalized; NVN has nothing to give it");
+        }
         return NVN_WINDOW_ACQUIRE_ERROR;
     }
     NvnWinHost *h = &g_nvn.wins[w->slot - 1];
@@ -4585,6 +4589,10 @@ static void nvnQueuePresentTexture(NvnQueue *q, NvnWin *w, int idx)
 {
     FIRST("nvnQueuePresentTexture");
     if (!queue_ok(q) || w->magic != NVN_WIN_MAGIC) {
+        if (w->magic != NVN_WIN_MAGIC) {
+            NOTE_ONCE("NVN: a present on a window that failed to initialize or was finalized "
+                      "is dropped");
+        }
         return;
     }
     w->presents++;

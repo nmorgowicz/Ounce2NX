@@ -47,6 +47,11 @@ static Framebuffer g_boot_fb;
 static Framebuffer g_game_fb;
 static NWindow g_game_win;
 static ViLayer g_game_layer;
+/* The game's layer, its window and framebuffer exist (g_cur only names the
+   framebuffer while the runtime presents on it). NVN takes the window and
+   keeps it: a game that finalizes its window and makes another one gives the
+   new one this same window (o2n_gfx_take_window). */
+static bool g_game_layer_open;
 static Framebuffer *g_cur; /* where SHOW presents */
 static u64 g_aruid;
 static Thread g_thread;
@@ -164,10 +169,14 @@ static void record_start(void)
 }
 
 /* The game's layer: am creates it for the game's applet, vi opens it for the
-   runtime's window. */
+   runtime's window. Made once per process: vi refuses a second OpenLayer of a
+   layer this session already has open (0x272, no parcel), and am hands the
+   same layer id back for the applet anyway. A game that finalizes its NVN
+   window and makes another one gets this layer's window again, as on the
+   console, where the layer outlives the window. */
 static Result open_game_layer(void)
 {
-    if (g_cur == &g_game_fb) {
+    if (g_game_layer_open) {
         return 0;
     }
     record_start();
@@ -231,6 +240,7 @@ static Result open_game_layer(void)
         nwindowClose(&g_game_win);
         return rc;
     }
+    g_game_layer_open = true;
     g_cur = &g_game_fb;
     g_o2n_gfx.window = &g_game_win;
     O2N_INFO("gfx: game layer %lu open (binder %u), %ux%u framebuffer x%u, uptime %lu ms",
@@ -240,7 +250,7 @@ static Result open_game_layer(void)
 
 void *o2n_gfx_take_window(void)
 {
-    if (g_cur != &g_game_fb && R_FAILED(open_game_layer())) {
+    if (R_FAILED(open_game_layer())) {
         return NULL;
     }
     if (g_cur == &g_game_fb) {
@@ -250,6 +260,18 @@ void *o2n_gfx_take_window(void)
         O2N_INFO("gfx: the game layer's framebuffer is closed; NVN presents on it from now on "
                  "(uptime %lu ms)",
                  uptime_ms());
+    } else {
+        /* A window after the first: its swapchain is made on the layer's
+           window, which stays open for it. The old swapchain gave the
+           window's buffer slots back when it was destroyed (dk_swapchain.o
+           calls nwindowReleaseBuffers), so a new one can configure its own. */
+        static bool told;
+        if (!__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
+            O2N_INFO("gfx: a later NVN window gets the game layer's window again (layer %lu "
+                     "stays open; the old swapchain gave the window's buffers back), uptime "
+                     "%lu ms",
+                     (unsigned long)g_game_layer.layer_id, uptime_ms());
+        }
     }
     return &g_game_win;
 }
