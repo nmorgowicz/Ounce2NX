@@ -26,6 +26,11 @@ static uint64_t g_draw_marker_seq;
 static uint32_t g_draw_marker_next, g_draw_marker_overflow;
 static uint64_t g_draw_marker_keys[O2N_DRAW_MARKER_MAX];
 uint32_t nvn_progress_marker_nkeys;
+/* draw_marker_flush: the markers' fences flush (deko3d SignalFence flush):
+   the fence's syncpoint increment waits for the work before it to finish and
+   its caches to flush, so a passed fence means the draw's work is done, not
+   only that the GPU's front end passed it. */
+bool nvn_progress_marker_flush;
 
 void o2n_nvn_set_draw_markers(const uint64_t *keys, uint32_t n)
 {
@@ -33,6 +38,11 @@ void o2n_nvn_set_draw_markers(const uint64_t *keys, uint32_t n)
     for (uint32_t i = 0; i < nvn_progress_marker_nkeys; i++) {
         g_draw_marker_keys[i] = keys[i];
     }
+}
+
+void o2n_nvn_set_draw_marker_flush(bool flush)
+{
+    nvn_progress_marker_flush = flush;
 }
 
 static void draw_marker_poll(uint32_t i)
@@ -79,7 +89,7 @@ static void draw_marker_after(NvnQueueHost *q, uint64_t key)
         m->key = key;
         m->queue = qi;
         m->seq = ++g_draw_marker_seq;
-        dkCmdBufSignalFence(q->cb, &m->fence, false);
+        dkCmdBufSignalFence(q->cb, &m->fence, nvn_progress_marker_flush);
         __atomic_store_n(&m->state, 1, __ATOMIC_RELEASE);
         g_draw_marker_next = (i + 1) % DRAW_MARKER_RING;
         return;

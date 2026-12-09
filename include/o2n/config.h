@@ -596,6 +596,11 @@ typedef struct {
     O2nDrawMarker draw_marker[O2N_DRAW_MARKER_MAX];
     uint32_t draw_marker_count;
     uint32_t draw_marker_bad_line;
+    /* draw_marker_flush = on: the markers' fences wait for the GPU to finish
+       the marked draw's work and flush its caches (deko3d's fence flush),
+       instead of only the front end passing it. Off by default: a flush per
+       marker costs GPU time. */
+    bool draw_marker_flush;
     /* upscale = <group> [<value>]: the option group of the game's
        upscalers. The player's upscaling setting picks a member; with none,
        the member "<group>:<value>" (upscale_plain, a simple stretch) is on,

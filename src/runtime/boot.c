@@ -2018,6 +2018,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      O2N_GAME_INFO_NAME, gi->draw_marker_count);
         }
         o2n_nvn_set_draw_markers(keys, gi->draw_marker_count);
+        if (gi->draw_marker_flush) {
+            O2N_INFO("%s: the markers' fences wait for the marked draw's work and its cache "
+                     "flush (game.ini draw_marker_flush)",
+                     O2N_GAME_INFO_NAME);
+            o2n_nvn_set_draw_marker_flush(true);
+        }
     }
     if (gi->timestamps == O2N_TS_RAW) {
         O2N_INFO("%s: GPU counter report timestamps stay in Switch 1 ticks, 614.4 a "

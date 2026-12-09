@@ -43,10 +43,10 @@ void nvn_progress_marker_submitted(NvnQueueHost *q);
    With markers set. */
 void nvn_progress_marker_report(void);
 
-/* The newest record of queue qi whose marker fence the GPU passed: fences
-   are stream-ordered, so the GPU finished everything of the queue up to
-   that record, however far behind the crop unit's end-of-list timestamp
-   reports lag. False when no marker fence of the queue has passed yet.
+/* The newest record of queue qi whose marker fence the GPU passed: fences are
+   stream-ordered, so the GPU's front end got past that record (with
+   draw_marker_flush, also that the work before it is done). False when no
+   marker fence of the queue has passed yet.
    Polls the queue's pending markers first. With markers set. */
 bool nvn_progress_marker_bracket(uint32_t qi, uint64_t *done_rec);
 

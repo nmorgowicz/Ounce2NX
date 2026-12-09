@@ -245,6 +245,10 @@ void o2n_nvn_set_shader_depth_off(const uint64_t *keys, uint32_t n);
 /* game.ini draw_marker keys: actual draws using these diagnostic shaders get
    nonblocking completion markers. Boot, before the game. */
 void o2n_nvn_set_draw_markers(const uint64_t *keys, uint32_t n);
+/* game.ini draw_marker_flush: the markers' fences wait for the marked draw's
+   work and its cache flush, instead of only the GPU's front end passing it.
+   Boot, before the game. */
+void o2n_nvn_set_draw_marker_flush(bool flush);
 /* gpu_bisect (o2n/bisect.h): the listed shaders and the phase length. Boot,
    before the game. */
 void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);

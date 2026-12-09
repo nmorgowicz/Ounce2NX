@@ -1327,6 +1327,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->draw_marker_bad_line) {
                 gi->draw_marker_bad_line = lineno;
             }
+        } else if (strcmp(key, "draw_marker_flush") == 0) {
+            int i = lookup(val, k_onoff, 2);
+            if (i >= 0) {
+                gi->draw_marker_flush = i == 1;
+            } else if (!gi->draw_marker_bad_line) {
+                gi->draw_marker_bad_line = lineno;
+            }
         } else if (strcmp(key, "stall_dump") == 0) {
             if (gi->stall_dump_count < O2N_PEEK_MAX &&
                 o2n_peek_parse(val, &gi->stall_dump[gi->stall_dump_count])) {
