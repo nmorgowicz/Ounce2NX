@@ -25,6 +25,7 @@ Everything here builds on the PC too.
 | `util.c` | Freestanding string/format helpers and the spinlock yield |
 | `movie_core.c` | The movie decoder's queues, slots and deferred events (no locks, no clock) |
 | `yuv.c` | VP8 / VP9 key frame size, I420 to NV12, NV12 to RGBA (NEON on the console) |
+| `native_image.c` | Native image handles and pitch-linear descriptors shared by the decoder and NVN (`include/o2n/native_image.h`) |
 
 `log.c`, `util.c`, `romfs.c`, `commit.c` and `nvn_cmd.c` also run on game
 threads. They must stay free of newlib calls and floating point (see

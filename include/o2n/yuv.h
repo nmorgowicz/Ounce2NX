@@ -44,6 +44,10 @@ typedef enum {
 void o2n_nv12_to_rgba(const uint8_t *nv12, int w, int h, uint8_t *dst, int ow, int oh,
                       O2nYuvMatrix m, bool full, bool bgr);
 
+/* The same, at dst's row stride in bytes (at least ow * 4). */
+void o2n_nv12_to_rgba_strided(const uint8_t *nv12, int w, int h, uint8_t *dst, int stride, int ow,
+                              int oh, O2nYuvMatrix m, bool full, bool bgr);
+
 /* The portable code alone (the NEON paths' reference). */
 void o2n_i420_to_nv12_c(const uint8_t *y, int ys, const uint8_t *u, int us, const uint8_t *v,
                         int vs, int pw, int ph, uint8_t *dst, int w, int h);

@@ -227,6 +227,11 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
     if (reopen) {
         codec_close(k); /* a new stream starts at the next key frame */
     }
+    /* The image this picture will most likely land in: written here, on the
+       worker, so the game's sync is not held up by a copy under g_vd.lk. */
+    uint32_t ibuf = 0, igen = 0;
+    VdImageTarget it;
+    bool direct = vd_image_target(d, &ibuf, &igen, &it);
     uint32_t pic = O2N_VD_NO_PIC;
     uint16_t pw = 0, ph = 0;
     if (p->size && (g_vpx_on[k] || codec_open(d, k))) {
@@ -284,6 +289,9 @@ static void decode_one(VdDec *d, uint32_t k, uint32_t slot, const O2nVdPacket *p
                 f->bt709 = last->cs == VPX_CS_BT_709 || (last->cs == VPX_CS_UNKNOWN && ph >= 720);
                 f->full = last->range == VPX_CR_FULL_RANGE;
                 pic = (uint32_t)fi;
+                if (direct) {
+                    vd_image_publish(d, &it, ibuf, igen, pic);
+                }
                 d->cvt_ns += now_ns() - t1;
             }
         } else {
@@ -373,6 +381,8 @@ static void do_request(VdDec *d, uint32_t k, uint32_t req)
         memset(d->in, 0, sizeof(d->in));
         memset(d->in_cap, 0, sizeof(d->in_cap));
         d->ev_pend = false;
+        d->pub_valid = false;
+        d->pub_buf = d->pub_gen = d->pub_pic = 0;
         d->key = 0;
         /* With no decoder left, the pictures' memory goes too. */
         uint8_t *mem[VD_MAX_FRAMES];

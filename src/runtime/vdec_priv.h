@@ -8,14 +8,24 @@
  *    pictures to NV12 and owns every allocation (game threads never
  *    allocate or free: they ask the worker, and wait).
  *
+ * Pictures live as NV12 frames; an image pool's native images (RGBA8 or
+ * NV12, o2n/native_image.h) are written from them, in the pool's format,
+ * before the sync event that announces the picture fires. The image memory
+ * is the client's; the decoder only writes it.
+ *
  * One spinlock (g_vd.lk) guards decoders, pools, pictures and sync point
- * events. Nothing slow runs under it: decoding, converting and the copies
- * out to the game happen outside, with the picture referenced.
+ * events. Nothing slow runs under it in the usual path: decoding,
+ * converting and the copies out to the game happen outside, with the
+ * picture referenced, and the worker writes the picture into the image it
+ * expects to fill before it takes the lock. Only when a picture waits for a
+ * buffer and is delivered to a different image later does that copy run
+ * under the lock (before the sync event fires).
  */
 
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/native_image.h"
 #include "o2n/spin.h"
 #include "o2n/vdec.h"
 #include "o2n/vdec_core.h"
@@ -62,7 +72,26 @@ typedef struct {
     uint16_t w, h;
     uint32_t fmt, count;
     void *type; /* the client's pool type */
+    /* The pool's native images (o2n/native_image.h): a block of handles and
+       the pitch-linear layout the decoder writes and the GPU samples. The
+       memory is the client's (InitializeDecoderImagePool's buffer), or an
+       alias pool's images made elsewhere; the decoder only writes it. */
+    uint32_t ni_base;
+    uint8_t *mem;
+    uint32_t kind; /* O2N_NI_* */
+    uint32_t stride, cstride;
+    uint64_t img_size;
+    uint64_t size; /* bytes the client gave (not for an alias pool) */
+    bool alias;    /* the handles are another owner's: do not unregister */
 } VdPool;
+
+/* One image of a pool, as the worker needs it outside the lock while it
+   writes a picture into it. */
+typedef struct {
+    uint8_t *mem;
+    uint32_t kind, stride, cstride;
+    uint16_t w, h;
+} VdImageTarget;
 
 /* In the client's decoder type. */
 typedef struct {
@@ -103,6 +132,11 @@ typedef struct {
     /* Picture properties asked for before the picture came (game threads,
        g_vd.lk): with the SDK's movie player, its frame read then fails. */
     uint32_t props_early;
+    /* Worker: the image it wrote before o2n_vd_done (vd_image_publish), so
+       vd_apply does not write the same picture into the same image again.
+       The worker alone touches these. */
+    bool pub_valid;
+    uint32_t pub_buf, pub_gen, pub_pic;
 } VdDec;
 
 typedef struct {
@@ -133,5 +167,14 @@ extern VdState g_vd;
 bool vd_apply(VdDec *d, const O2nVdFilled *f, const O2nVdDropped *drop, int ev, bool sdk);
 void vd_wake_worker(void);
 void vd_wake_notifier(void);
+/* vdec.c, worker: the pool image the picture of the packet just taken will
+   most likely land in (the oldest waiting buffer's, with no picture held
+   back), for the worker to write during the decode and so keep the write
+   off g_vd.lk. False when it cannot tell or that image is in use. */
+bool vd_image_target(VdDec *d, uint32_t *buf, uint32_t *gen, VdImageTarget *t);
+/* vdec.c, worker: writes pic's picture into t (the image vd_image_target
+   gave), cleans the cache over it and remembers it for vd_apply. */
+void vd_image_publish(VdDec *d, const VdImageTarget *t, uint32_t buf, uint32_t gen,
+                      uint32_t pic);
 /* vdec_vpx.c, launcher thread at boot. */
 bool vd_worker_start(void);

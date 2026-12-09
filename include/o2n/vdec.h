@@ -21,8 +21,18 @@
  * runtime's too, and so is nn::gs::TryWaitNativeSync.
  *
  * Not served, each with a typed error logged once: H.264 and AV1 decoders,
- * encrypted input, alias image pools, HDR readback and native image handles
- * of a pool (the GPU route to a picture).
+ * encrypted input, and HDR readback.
+ *
+ * Image pools: the game allocates a pitch-linear image buffer
+ * (CalculateDecoderImagePoolBuffer's size), fills an image preference, and
+ * gets a pool whose native images the decoder writes in place
+ * (GetDecoderImagePoolNativeImageHandle answers the pool's base handle;
+ * image i is base + i). The NVN layer turns such a handle into a texture
+ * by looking the memory, pitch and format up in o2n/native_image.h, where
+ * this file and src/common/native_image.c keep the registry. Alias pools
+ * (InitializeDecoderAliasImagePool) write into native images another owner
+ * registered there. The decoder never frees image memory: it is the
+ * client's.
  *
  * The hooks are installed only when every required function below is
  * found, so the game never mixes the SDK's decoder with the runtime's; the

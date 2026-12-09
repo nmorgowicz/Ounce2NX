@@ -295,6 +295,52 @@ typedef struct {
 } NvnTex;
 _Static_assert(sizeof(NvnTex) <= 0x80, "NVNtexture");
 
+/* NVNnativeImageBuilder: 0x18 bytes (the SDK's SetDefaults clears +8 and
+   +16, SetNativeImageHandle stores a 32-bit nn::gs::NativeImageHandle at +8,
+   SetMemoryPermission a word at +12, SetFormat a word at +16). */
+typedef struct {
+    void *dev;
+    uint32_t handle;
+    uint32_t permission;
+    uint32_t format;
+    uint32_t reserved;
+} NvnNativeImageBuilder;
+_Static_assert(sizeof(NvnNativeImageBuilder) <= 0x18, "NVNnativeImageBuilder");
+
+/* NVNnativeImage: 0x1a0 bytes in the SDK. The runtime's record keeps the
+   image's geometry and the memory pool over its (pitch-linear) storage, so
+   nvnTextureInitializeFromNativeImage can make the game's NVNtexture. */
+#define NVN_NI_MAGIC NVN_MAGIC('O', 'N', 'I', 'M')
+#define NVN_NATIVE_IMAGE_BYTES 0x1a0
+typedef struct {
+    uint32_t magic;
+    uint32_t handle;
+    uint32_t format, permission;
+    int32_t width, height;
+    uint32_t stride;
+    uint32_t reserved;
+    uint64_t bytes; /* the image's page-sized storage */
+    NvnPool pool;   /* over the decoder's image, which it does not own */
+} NvnNativeImage;
+_Static_assert(offsetof(NvnNativeImage, pool) + sizeof(NvnPool) <= NVN_NATIVE_IMAGE_BYTES,
+               "NVNnativeImage");
+
+/* nvn.c's entries for the NVN native image API. gfx.c hooks the imported C
+   names (nvnNativeImageBuilder…, nvnNativeImage…, nvnTexture…) to these; the
+   NVN bootstrap table also names them. */
+void nvnNativeImageBuilderSetDefaults(NvnNativeImageBuilder *b);
+void nvnNativeImageBuilderSetDevice(NvnNativeImageBuilder *b, void *dev);
+void nvnNativeImageBuilderSetNativeImageHandle(NvnNativeImageBuilder *b, uint32_t handle);
+void nvnNativeImageBuilderSetMemoryPermission(NvnNativeImageBuilder *b, uint32_t permission);
+void nvnNativeImageBuilderSetFormat(NvnNativeImageBuilder *b, uint32_t format);
+void *nvnNativeImageBuilderGetDevice(const NvnNativeImageBuilder *b);
+uint32_t nvnNativeImageBuilderGetNativeImageHandle(const NvnNativeImageBuilder *b);
+uint32_t nvnNativeImageBuilderGetMemoryPermission(const NvnNativeImageBuilder *b);
+uint32_t nvnNativeImageBuilderGetFormat(const NvnNativeImageBuilder *b);
+bool nvnNativeImageInitialize(NvnNativeImage *img, const NvnNativeImageBuilder *b);
+void nvnNativeImageFinalize(NvnNativeImage *img);
+bool nvnTextureInitializeFromNativeImage(NvnTex *t, NvnNativeImage *img);
+
 /* NVNtextureView: 16 bytes in newer SDKs (a game kept one in a 16-byte stack
    slot). */
 #define NVN_VIEW_LEVELS 0x01u

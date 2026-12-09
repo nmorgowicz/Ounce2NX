@@ -160,8 +160,8 @@ static inline uint8_t clamp8(int32_t v)
     return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
 }
 
-static void nv12_to_rgba(const uint8_t *nv12, int w, int h, uint8_t *dst, int ow, int oh,
-                         O2nYuvMatrix m, bool full, bool bgr, bool fast)
+static void nv12_to_rgba(const uint8_t *nv12, int w, int h, uint8_t *dst, int stride, int ow,
+                         int oh, O2nYuvMatrix m, bool full, bool bgr, bool fast)
 {
     if (w < 2 || h < 2 || ow <= 0 || oh <= 0) {
         return;
@@ -177,7 +177,7 @@ static void nv12_to_rgba(const uint8_t *nv12, int w, int h, uint8_t *dst, int ow
         int cr = r >> 1 < h / 2 ? r >> 1 : h / 2 - 1;
         const uint8_t *py = nv12 + (size_t)r * (size_t)w;
         const uint8_t *puv = uvp + (size_t)cr * (size_t)w;
-        uint8_t *o = dst + (size_t)r * (size_t)ow * 4;
+        uint8_t *o = dst + (size_t)r * (size_t)stride;
         int x = 0;
 #if YUV_NEON
         if (fast) {
@@ -239,13 +239,19 @@ static void nv12_to_rgba(const uint8_t *nv12, int w, int h, uint8_t *dst, int ow
 void o2n_nv12_to_rgba(const uint8_t *nv12, int w, int h, uint8_t *dst, int ow, int oh,
                       O2nYuvMatrix m, bool full, bool bgr)
 {
-    nv12_to_rgba(nv12, w, h, dst, ow, oh, m, full, bgr, true);
+    nv12_to_rgba(nv12, w, h, dst, ow * 4, ow, oh, m, full, bgr, true);
+}
+
+void o2n_nv12_to_rgba_strided(const uint8_t *nv12, int w, int h, uint8_t *dst, int stride, int ow,
+                              int oh, O2nYuvMatrix m, bool full, bool bgr)
+{
+    nv12_to_rgba(nv12, w, h, dst, stride, ow, oh, m, full, bgr, true);
 }
 
 void o2n_nv12_to_rgba_c(const uint8_t *nv12, int w, int h, uint8_t *dst, int ow, int oh,
                         O2nYuvMatrix m, bool full, bool bgr)
 {
-    nv12_to_rgba(nv12, w, h, dst, ow, oh, m, full, bgr, false);
+    nv12_to_rgba(nv12, w, h, dst, ow * 4, ow, oh, m, full, bgr, false);
 }
 
 /* --- self-test ------------------------------------------------------------------------ */

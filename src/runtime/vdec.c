@@ -68,6 +68,9 @@ enum {
     ONCE_PREF = 1u << 10,
     ONCE_FIFO = 1u << 11,
     ONCE_NO_WORKER = 1u << 12,
+    ONCE_LAYOUT = 1u << 13,
+    ONCE_PIDX = 1u << 14,
+    ONCE_DUP = 1u << 15,
 };
 
 static bool once(uint32_t bit)
@@ -317,6 +320,189 @@ static bool spt_fire(const VdDec *d, uint32_t idx, bool sdk)
     return left;
 }
 
+/* --- pictures into the pool's native images ----------------------------------- */
+
+static void dcache_clean(const void *p, uint64_t n);
+
+/* A black row of w packed pixels, opaque: video black after conversion. */
+static void rgba_row_black(uint8_t *row, uint32_t w)
+{
+    memset(row, 0, (size_t)w * 4u);
+    for (uint32_t x = 0; x < w; x++) {
+        row[x * 4u + 3u] = 255;
+    }
+}
+
+static uint32_t min_u32(uint32_t a, uint32_t b)
+{
+    return a < b ? a : b;
+}
+
+/* The decoded picture f into the pool image t: converted to the image's
+   format and cropped or padded (black) to its size. */
+static void image_put_frame(const VdImageTarget *t, const VdFrame *f)
+{
+    uint32_t w = t->w, h = t->h;
+    if (!w || !h) {
+        return;
+    }
+    if (t->kind == O2N_NI_RGBA8) {
+        uint32_t ow = min_u32(f->w, w), oh = min_u32(f->h, h);
+        if (ow && oh) {
+            o2n_nv12_to_rgba_strided(f->mem, f->w, f->h, t->mem, (int)t->stride, (int)ow,
+                                     (int)oh, f->bt709 ? O2N_YUV_BT709 : O2N_YUV_BT601,
+                                     f->full, false);
+        }
+        for (uint32_t r = 0; r < h; r++) {
+            uint8_t *row = t->mem + (size_t)r * t->stride;
+            if (r >= oh) {
+                rgba_row_black(row, w);
+            } else {
+                for (uint32_t x = ow; x < w; x++) {
+                    uint8_t *px = row + (size_t)x * 4u;
+                    px[0] = px[1] = px[2] = 0;
+                    px[3] = 255;
+                }
+            }
+        }
+        return;
+    }
+    /* NV12: the frame's planes at its own (tight) pitch into the image's.
+       An odd width still has both bytes of its last chroma pair. */
+    uint32_t yw = min_u32(f->w, w), yh = min_u32(f->h, h);
+    uint32_t ch = (h + 1u) / 2u, sch = f->h / 2u;
+    uint32_t cw = w + (w & 1u);
+    const uint8_t *sy = f->mem;
+    const uint8_t *suv = f->mem + (size_t)f->w * f->h;
+    for (uint32_t r = 0; r < h; r++) {
+        uint8_t *row = t->mem + (size_t)r * t->stride;
+        uint32_t n = r < yh ? yw : 0;
+        if (n) {
+            memcpy(row, sy + (size_t)r * f->w, n);
+        }
+        memset(row + n, 16, w - n);
+    }
+    uint8_t *duv = t->mem + (size_t)t->stride * h;
+    for (uint32_t r = 0; r < ch; r++) {
+        uint8_t *row = duv + (size_t)r * t->cstride;
+        uint32_t n = r < sch ? min_u32(f->w, cw) : 0;
+        if (n) {
+            memcpy(row, suv + (size_t)r * f->w, n);
+        }
+        memset(row + n, 128, cw - n);
+    }
+}
+
+/* The image a picture-less fill (the end of the stream) shows. */
+static void image_put_black(const VdImageTarget *t)
+{
+    if (t->kind == O2N_NI_RGBA8) {
+        for (uint32_t r = 0; r < t->h; r++) {
+            rgba_row_black(t->mem + (size_t)r * t->stride, t->w);
+        }
+    } else {
+        for (uint32_t r = 0; r < t->h; r++) {
+            memset(t->mem + (size_t)r * t->stride, 16, t->w);
+        }
+        uint8_t *uv = t->mem + (size_t)t->stride * t->h;
+        uint32_t cw = t->w + (t->w & 1u);
+        for (uint32_t r = 0; r < (t->h + 1u) / 2u; r++) {
+            memset(uv + (size_t)r * t->cstride, 128, cw);
+        }
+    }
+}
+
+/* The pool image buffer idx now shows: its picture, or black when the fill
+   had none. g_vd.lk held. */
+static void image_put_buf(VdDec *d, uint32_t idx)
+{
+    const O2nVdBuf *b = &d->c.buf[idx];
+    if (!b->pool || b->pool > VD_MAX_POOL) {
+        return;
+    }
+    VdPool *p = &g_vd.pool[b->pool - 1];
+    if (p->magic != VD_MAGIC || !p->mem || !p->img_size || b->pidx >= p->count) {
+        return;
+    }
+    VdImageTarget t = {.mem = p->mem + (uint64_t)b->pidx * p->img_size,
+                       .kind = p->kind,
+                       .stride = p->stride,
+                       .cstride = p->cstride,
+                       .w = p->w,
+                       .h = p->h};
+    if (b->pic < VD_MAX_FRAMES && g_vd.frm[b->pic].mem && g_vd.frm[b->pic].w &&
+        g_vd.frm[b->pic].h) {
+        image_put_frame(&t, &g_vd.frm[b->pic]);
+    } else {
+        image_put_black(&t);
+    }
+    dcache_clean(t.mem, p->img_size);
+}
+
+bool vd_image_target(VdDec *d, uint32_t *buf, uint32_t *gen, VdImageTarget *t)
+{
+    bool ok = false;
+    o2n_spin_lock(&g_vd.lk);
+    /* Only when no picture waits for a buffer: then the oldest waiting
+       buffer is the next one the picture goes into. With one held back, the
+       destination is decided later, at the fill. */
+    if (d->c.nheld == 0 && d->c.pcount) {
+        uint32_t i = d->c.pend[d->c.phead];
+        const O2nVdBuf *b = &d->c.buf[i];
+        uint32_t n = b->pool;
+        if (b->reg && n && n <= VD_MAX_POOL) {
+            const VdPool *p = &g_vd.pool[n - 1];
+            if (p->magic == VD_MAGIC && p->mem && p->img_size && b->pidx < p->count) {
+                /* The image must not be showing a picture another buffer
+                   still holds (a client sharing one image across buffers). */
+                bool used = false;
+                for (uint32_t k = 0; k < VD_MAX_DEC && !used; k++) {
+                    const VdDec *o = &g_vd.dec[k];
+                    if (!o->key) {
+                        continue;
+                    }
+                    for (uint32_t q = 0; q < O2N_VD_BUFS; q++) {
+                        const O2nVdBuf *x = &o->c.buf[q];
+                        if (x->reg && x->filled && x->pool == n && x->pidx == b->pidx) {
+                            used = true;
+                            break;
+                        }
+                    }
+                }
+                if (!used) {
+                    *t = (VdImageTarget){.mem = p->mem + (uint64_t)b->pidx * p->img_size,
+                                         .kind = p->kind,
+                                         .stride = p->stride,
+                                         .cstride = p->cstride,
+                                         .w = p->w,
+                                         .h = p->h};
+                    *buf = i;
+                    *gen = b->gen;
+                    ok = true;
+                }
+            }
+        }
+    }
+    o2n_spin_unlock(&g_vd.lk);
+    return ok;
+}
+
+void vd_image_publish(VdDec *d, const VdImageTarget *t, uint32_t buf, uint32_t gen,
+                      uint32_t pic)
+{
+    if (pic >= VD_MAX_FRAMES || !g_vd.frm[pic].mem) {
+        return;
+    }
+    image_put_frame(t, &g_vd.frm[pic]);
+    dcache_clean(t->mem, (uint64_t)t->stride * t->h +
+                             (uint64_t)(t->kind == O2N_NI_NV12 ? t->cstride * ((t->h + 1u) / 2u)
+                                                              : 0));
+    d->pub_valid = true;
+    d->pub_buf = buf;
+    d->pub_gen = gen;
+    d->pub_pic = pic;
+}
+
 bool vd_apply(VdDec *d, const O2nVdFilled *f, const O2nVdDropped *drop, int ev, bool sdk)
 {
     for (uint32_t k = 0; drop && k < drop->n; k++) {
@@ -325,9 +511,22 @@ bool vd_apply(VdDec *d, const O2nVdFilled *f, const O2nVdDropped *drop, int ev, 
             g_vd.frm[p].refs--;
         }
     }
+    /* The image the worker wrote before o2n_vd_done: when the same picture
+       landed in the same buffer, the write is done; otherwise the buffer's
+       real image gets it below (still before the sync event). */
+    bool pub = !sdk && d->pub_valid;
+    uint32_t pb = d->pub_buf, pg = d->pub_gen, pp = d->pub_pic;
+    if (!sdk) {
+        d->pub_valid = false;
+    }
     bool left = false;
     for (uint32_t k = 0; f && k < f->n; k++) {
-        left |= spt_fire(d, f->idx[k], sdk);
+        uint32_t i = f->idx[k];
+        bool pre = pub && i == pb && d->c.buf[i].gen == pg && d->c.buf[i].pic == pp;
+        if (!pre) {
+            image_put_buf(d, i);
+        }
+        left |= spt_fire(d, i, sdk);
     }
     left |= dec_event(d, ev, sdk);
     return left;
@@ -436,6 +635,8 @@ static uint32_t dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in
     d->type = t;
     d->event = (uint8_t *)t + VD_EVENT_OFF;
     d->ev_pend = false;
+    d->pub_valid = false;
+    d->pub_buf = d->pub_gen = d->pub_pic = 0;
     d->quit = false;
     d->dec_n = d->dec_ns = d->dec_max = d->cvt_ns = d->nopic = 0;
     d->props_early = 0;
@@ -583,11 +784,44 @@ static uint32_t hk_reg(void *t, uint32_t i, void *pool, uint32_t pidx)
         o2n_spin_unlock(&g_vd.lk);
         return O2N_VD_RC_BAD_ARG;
     }
+    uint32_t n = pool_of(pool);
+    uint32_t ncount = n ? g_vd.pool[n - 1].count : 0;
+    if (n && pidx >= ncount) {
+        o2n_spin_unlock(&g_vd.lk);
+        if (once(ONCE_PIDX)) {
+            O2N_ERR("vdec: Register…DecoderBuffer %u: image %u of the pool, which has %u", i,
+                    pidx, ncount);
+        }
+        return O2N_VD_RC_BAD_ARG;
+    }
+    /* One image shown by two buffers would be overwritten under the other
+       one's reader; the client should register distinct images. */
+    if (n) {
+        bool dup = false;
+        for (uint32_t k = 0; k < VD_MAX_DEC && !dup; k++) {
+            const VdDec *o = &g_vd.dec[k];
+            if (!o->key) {
+                continue;
+            }
+            for (uint32_t b = 0; b < O2N_VD_BUFS; b++) {
+                const O2nVdBuf *x = &o->c.buf[b];
+                if (!(o == d && b == i) && x->reg && x->pool == n && x->pidx == pidx) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if (dup && once(ONCE_DUP)) {
+            O2N_ERR("vdec: Register…DecoderBuffer %u: image %u of the pool is already another "
+                    "buffer's; the decoder writes one picture into it at a time",
+                    i, pidx);
+        }
+    }
     bool full = false;
     O2nVdFilled f = {.n = 0};
     O2nVdDropped drop = {.n = 0};
     int ev = O2N_VD_EV_KEEP;
-    uint32_t rc = o2n_vd_register(&d->c, i, pool_of(pool), pidx, &full, &f, &drop, &ev);
+    uint32_t rc = o2n_vd_register(&d->c, i, n, pidx, &full, &f, &drop, &ev);
     vd_apply(d, &f, &drop, ev, true);
     o2n_spin_unlock(&g_vd.lk);
     vd_wake_worker(); /* a waiting picture may have gone into it */
@@ -819,27 +1053,102 @@ static VdPref hk_pref(uint16_t w, uint16_t h, uint32_t fmt, uint32_t mode)
     return p;
 }
 
+/* The pitch-linear layout of one image of a pool in output format fmt
+   (VideoDecoderOutputFormat: 2 RGBA8, 3 NV12). Rows are 256-byte aligned
+   and an image's size is page-rounded, so every image starts on a page and
+   a pitch-linear GPU image can name it. */
+static bool ni_layout(uint32_t fmt, uint16_t w, uint16_t h, uint32_t *stride, uint32_t *cstride,
+                      uint64_t *img_size)
+{
+    if (!w || !h) {
+        return false;
+    }
+    if (fmt == 2) {
+        *stride = (uint32_t)O2N_ALIGN_UP((uint64_t)w * 4u, 256);
+        *cstride = 0;
+        *img_size = (uint64_t)*stride * h;
+    } else if (fmt == 3) {
+        *stride = (uint32_t)O2N_ALIGN_UP((uint64_t)w, 256);
+        *cstride = (uint32_t)O2N_ALIGN_UP((uint64_t)w + (w & 1u), 256);
+        *img_size = (uint64_t)*stride * h + (uint64_t)*cstride * ((h + 1u) / 2u);
+    } else {
+        return false;
+    }
+    *img_size = O2N_ALIGN_UP(*img_size, 0x1000);
+    return true;
+}
+
+static uint32_t ni_kind(uint32_t fmt)
+{
+    return fmt == 2 ? O2N_NI_RGBA8 : O2N_NI_NV12;
+}
+
 static uint32_t hk_pool_size(uint64_t *size, uint64_t *align, const VdPref *p, uint32_t n)
 {
-    (void)p;
-    /* The pictures are the runtime's (copied out by the Read… calls), so the
-       pool needs no memory of its own; a page each keeps it valid. */
-    *size = 0x1000ull * (n ? n : 1);
+    uint32_t stride = 0, cstride = 0;
+    uint64_t img = 0;
+    if (!size || !align || !p || !ni_layout(p->fmt, p->w, p->h, &stride, &cstride, &img)) {
+        if (once(ONCE_LAYOUT)) {
+            O2N_ERR("vdec: CalculateDecoderImagePoolBuffer: preference %ux%u format %u has no "
+                    "native image layout",
+                    p ? p->w : 0, p ? p->h : 0, p ? p->fmt : 0);
+        }
+        return O2N_VD_RC_BAD_ARG;
+    }
+    uint64_t count = n ? n : 1;
+    if (img > 0xffffffffffffffffull / count) {
+        return O2N_VD_RC_BAD_ARG;
+    }
+    *size = img * count;
     *align = 0x1000;
     return 0;
 }
 
-static uint32_t hk_pool_init(void *t, void *mem, uint64_t size, const VdPref *p, uint32_t n,
-                             uint32_t mode)
+/* The image of the pool in slot k: its handle base, memory and layout. */
+static bool pool_images(void *t, const VdPref *p, uint32_t n, void *mem, uint64_t size,
+                        uint32_t *slot, uint32_t *base)
 {
-    (void)mem;
-    (void)size;
-    (void)mode;
-    if (!t || !p) {
-        return O2N_VD_RC_BAD_ARG;
+    uint32_t stride = 0, cstride = 0;
+    uint64_t img = 0;
+    uint64_t count = n ? n : 1;
+    if (!ni_layout(p->fmt, p->w, p->h, &stride, &cstride, &img) || !img) {
+        if (once(ONCE_LAYOUT)) {
+            O2N_ERR("vdec: an image pool of %lu images %ux%u format %u has no native image "
+                    "layout",
+                    (unsigned long)count, p->w, p->h, p->fmt);
+        }
+        return false;
     }
-    if (p->magic != VD_MAGIC && once(ONCE_PREF)) {
-        O2N_ERR("vdec: an image pool from a preference the runtime did not make");
+    if (count > 0xffffffffffffffffull / img || !mem || size < img * count) {
+        if (once(ONCE_LAYOUT)) {
+            O2N_ERR("vdec: an image pool of %lu images %ux%u format %u needs %lu bytes; the "
+                    "client gave 0x%lx at %p",
+                    (unsigned long)count, p->w, p->h, p->fmt, (unsigned long)(img * count),
+                    (unsigned long)size, mem);
+        }
+        return false;
+    }
+    if (count > O2N_NI_SPAN) {
+        return false;
+    }
+    uint32_t hbase = o2n_ni_alloc((uint32_t)count);
+    if (!hbase) {
+        O2N_ERR("vdec: the native image handle space is spent: no image pool");
+        return false;
+    }
+    O2nNiImage im = {.kind = ni_kind(p->fmt),
+                     .count = (uint32_t)count,
+                     .width = p->w,
+                     .height = p->h,
+                     .stride = stride,
+                     .chroma_stride = cstride,
+                     .mem = mem,
+                     .image_size = img};
+    if (!o2n_ni_register(hbase, &im, t)) {
+        O2N_ERR("vdec: the native image registry is full or the range 0x%x..0x%x overlaps: no "
+                "image pool",
+                hbase, hbase + (uint32_t)count - 1u);
+        return false;
     }
     o2n_spin_lock(&g_vd.lk);
     uint32_t k = 0;
@@ -852,17 +1161,53 @@ static uint32_t hk_pool_init(void *t, void *mem, uint64_t size, const VdPref *p,
         o->w = p->w;
         o->h = p->h;
         o->fmt = p->fmt;
-        o->count = n ? n : 1;
+        o->count = (uint32_t)count;
         o->type = t;
+        o->ni_base = hbase;
+        o->mem = mem;
+        o->kind = im.kind;
+        o->stride = stride;
+        o->cstride = cstride;
+        o->img_size = img;
+        o->size = size;
+        o->alias = false;
         VdTypeHead *head = t;
         head->magic = VD_MAGIC;
         head->key = k + 1;
     }
     o2n_spin_unlock(&g_vd.lk);
     if (k == VD_MAX_POOL) {
+        o2n_ni_unregister(hbase, t);
         O2N_ERR("vdec: more than %u image pools at once", VD_MAX_POOL);
+        return false;
+    }
+    *slot = k;
+    *base = hbase;
+    return true;
+}
+
+static uint32_t hk_pool_init(void *t, void *mem, uint64_t size, const VdPref *p, uint32_t n,
+                             uint32_t mode)
+{
+    (void)mode;
+    if (!t || !p) {
         return O2N_VD_RC_BAD_ARG;
     }
+    if (p->magic != VD_MAGIC && once(ONCE_PREF)) {
+        O2N_ERR("vdec: an image pool from a preference the runtime did not make");
+    }
+    uint32_t slot = 0, base = 0;
+    if (!pool_images(t, p, n, mem, size, &slot, &base)) {
+        return O2N_VD_RC_BAD_ARG;
+    }
+    uint32_t stride = 0, cstride = 0;
+    uint64_t img = 0;
+    ni_layout(p->fmt, p->w, p->h, &stride, &cstride, &img);
+    (void)img;
+    uint32_t count = n ? n : 1;
+    O2N_INFO("vdec: image pool %u: %ux%u format %u, %u image(s), handles 0x%x..0x%x, stride %u "
+             "(the GPU route to the pictures)",
+             slot + 1, p->w, p->h, p->fmt, count, base, base + count - 1u, stride);
     return 0;
 }
 
@@ -878,9 +1223,26 @@ static void hk_pool_fin(void *t)
     o2n_spin_lock(&g_vd.lk);
     uint32_t n = pool_of(t);
     if (n) {
+        VdPool *p = &g_vd.pool[n - 1];
+        if (!p->alias && p->ni_base) {
+            o2n_ni_unregister(p->ni_base, t);
+        }
         /* A buffer of a decoder still registered with it keeps its picture
-           until released, with no pool to read it through. */
-        memset(&g_vd.pool[n - 1], 0, sizeof(g_vd.pool[0]));
+           until released; with the pool gone it no longer names an image,
+           so nothing writes that memory after the client frees it. */
+        for (uint32_t k = 0; k < VD_MAX_DEC; k++) {
+            VdDec *d = &g_vd.dec[k];
+            if (!d->key) {
+                continue;
+            }
+            for (uint32_t b = 0; b < O2N_VD_BUFS; b++) {
+                if (d->c.buf[b].reg && d->c.buf[b].pool == n) {
+                    d->c.buf[b].pool = 0;
+                    d->c.buf[b].pidx = 0;
+                }
+            }
+        }
+        memset(p, 0, sizeof(*p));
         ((VdTypeHead *)t)->magic = 0;
     }
     o2n_spin_unlock(&g_vd.lk);
@@ -1091,24 +1453,84 @@ static uint32_t hk_read_hdr(void)
     return O2N_VD_RC_BAD_ARG;
 }
 
-static uint32_t hk_pool_alias(void)
+/* A pool whose images are another owner's native images (a native window's
+   buffers, or any image registered with o2n/native_image.h). The decoder
+   writes its pictures into those same images; it neither made the handles
+   nor owns the memory, so the pool does not unregister them. */
+static uint32_t hk_pool_alias(void *t, uint32_t handle, uint32_t count)
 {
-    if (once(ONCE_ALIAS)) {
-        O2N_ERR("vdec: InitializeDecoderAliasImagePool: pools over native images are not "
-                "served");
+    if (!t || !count) {
+        return O2N_VD_RC_BAD_ARG;
     }
-    return O2N_VD_RC_BAD_ARG;
+    uint32_t index = 0;
+    O2nNiImage im;
+    if (!o2n_ni_lookup(handle, &index, &im)) {
+        if (once(ONCE_ALIAS)) {
+            O2N_ERR("vdec: InitializeDecoderAliasImagePool: handle 0x%x names no native image "
+                    "the runtime made; the pool cannot be made (register the images with "
+                    "o2n_ni_register)",
+                    handle);
+        }
+        return O2N_VD_RC_BAD_ARG;
+    }
+    if ((uint64_t)index + count > im.count) {
+        if (once(ONCE_ALIAS)) {
+            O2N_ERR("vdec: InitializeDecoderAliasImagePool: %u images from 0x%x, but the range "
+                    "has %u from 0x%x",
+                    count, handle, im.count - index, handle);
+        }
+        return O2N_VD_RC_BAD_ARG;
+    }
+    o2n_spin_lock(&g_vd.lk);
+    uint32_t k = 0;
+    while (k < VD_MAX_POOL && g_vd.pool[k].magic) {
+        k++;
+    }
+    if (k < VD_MAX_POOL) {
+        VdPool *o = &g_vd.pool[k];
+        o->magic = VD_MAGIC;
+        o->w = (uint16_t)im.width;
+        o->h = (uint16_t)im.height;
+        o->fmt = im.kind == O2N_NI_RGBA8 ? 2 : 3;
+        o->count = count;
+        o->type = t;
+        o->ni_base = handle;
+        o->mem = (uint8_t *)im.mem;
+        o->kind = im.kind;
+        o->stride = im.stride;
+        o->cstride = im.chroma_stride;
+        o->img_size = im.image_size;
+        o->size = 0;
+        o->alias = true;
+        VdTypeHead *head = t;
+        head->magic = VD_MAGIC;
+        head->key = k + 1;
+    }
+    o2n_spin_unlock(&g_vd.lk);
+    if (k == VD_MAX_POOL) {
+        O2N_ERR("vdec: more than %u image pools at once", VD_MAX_POOL);
+        return O2N_VD_RC_BAD_ARG;
+    }
+    O2N_INFO("vdec: image pool %u: alias of %u native image(s) 0x%x..0x%x, %ux%u format %u",
+             k + 1, count, handle, handle + count - 1u, im.width, im.height, im.kind);
+    return 0;
 }
 
+/* The pool's base native image handle: image i of it is base + i
+   (nn::gs::sdk::CalculateNativeImageHandle). The SDK answers this same
+   field whatever image index is asked; so does this. */
 static uint32_t hk_pool_native(const void *t, uint32_t i)
 {
-    (void)t;
     (void)i;
-    if (once(ONCE_NATIVE)) {
-        O2N_ERR("vdec: GetDecoderImagePoolNativeImageHandle: the GPU route to a picture is not "
-                "served (no handle)");
+    o2n_spin_lock(&g_vd.lk);
+    uint32_t n = pool_of(t);
+    uint32_t base = n && g_vd.pool[n - 1].ni_base ? g_vd.pool[n - 1].ni_base : 0;
+    o2n_spin_unlock(&g_vd.lk);
+    if (!base && once(ONCE_NATIVE)) {
+        O2N_ERR("vdec: GetDecoderImagePoolNativeImageHandle on a pool the runtime did not make "
+                "or has finalized: no handle (0)");
     }
-    return 0;
+    return base;
 }
 
 /* --- sync handles ------------------------------------------------------------------ */

@@ -35,6 +35,7 @@
 #include "o2n/nvn_vmap.h"
 #include "o2n/gate.h"
 #include "o2n/livesize.h"
+#include "o2n/native_image.h"
 #include "o2n/pgate.h"
 #include "o2n/util.h"
 
@@ -3197,6 +3198,233 @@ static void nvnTextureFinalize(NvnTex *t)
         }
     }
     t->magic = 0;
+}
+
+/* --- native images (o2n/native_image.h) -------------------------------------
+ *
+ * A native image is an external, pitch-linear picture the game's SDK code
+ * names by an nn::gs::NativeImageHandle. The runtime's decoder registers the
+ * storage it writes (o2n_ni_register) and hands the game a handle from that
+ * block; the game builds an NVNnativeImage over it and then an NVNtexture
+ * that its shaders sample. The memory belongs to whoever registered it (the
+ * decoder writes each picture into it in place), so the runtime only makes
+ * the pool and the texture over it here, and teardown frees neither.
+ *
+ * Only packed RGBA8 images can be sampled: NV12 has two planes and no deko3d
+ * image format, so such an image is refused with a log instead of pretending
+ * to be drawable. The builder's format must also be an RGBA/RGBX 8-bit one:
+ * the runtime's image holds R G B A bytes, and a BGRA view would draw it with
+ * red and blue swapped.
+ */
+
+static bool native_image_format(uint32_t format)
+{
+    switch (format) {
+    case 0x25: /* NVN_FORMAT_RGBA8 */
+    case 0x37: /* NVN_FORMAT_RGBX8_SRGB */
+    case 0x38: /* NVN_FORMAT_RGBA8_SRGB */
+    case 0x6D: /* NVN_FORMAT_RGBX8 */
+        return true;
+    default:
+        return false;
+    }
+}
+
+void nvnNativeImageBuilderSetDefaults(NvnNativeImageBuilder *b)
+{
+    if (!b) {
+        return;
+    }
+    void *dev = b->dev; /* games set the device before the defaults */
+    o2n_memset(b, 0, sizeof(*b));
+    b->dev = dev;
+}
+
+void nvnNativeImageBuilderSetDevice(NvnNativeImageBuilder *b, void *dev)
+{
+    if (b) {
+        b->dev = dev;
+    }
+}
+
+void nvnNativeImageBuilderSetNativeImageHandle(NvnNativeImageBuilder *b, uint32_t handle)
+{
+    if (b) {
+        b->handle = handle;
+    }
+}
+
+void nvnNativeImageBuilderSetMemoryPermission(NvnNativeImageBuilder *b, uint32_t permission)
+{
+    if (b) {
+        b->permission = permission;
+    }
+}
+
+void nvnNativeImageBuilderSetFormat(NvnNativeImageBuilder *b, uint32_t format)
+{
+    if (b) {
+        b->format = format;
+    }
+}
+
+void *nvnNativeImageBuilderGetDevice(const NvnNativeImageBuilder *b)
+{
+    return b ? b->dev : NULL;
+}
+
+uint32_t nvnNativeImageBuilderGetNativeImageHandle(const NvnNativeImageBuilder *b)
+{
+    return b ? b->handle : 0;
+}
+
+uint32_t nvnNativeImageBuilderGetMemoryPermission(const NvnNativeImageBuilder *b)
+{
+    return b ? b->permission : 0;
+}
+
+uint32_t nvnNativeImageBuilderGetFormat(const NvnNativeImageBuilder *b)
+{
+    return b ? b->format : 0;
+}
+
+bool nvnNativeImageInitialize(NvnNativeImage *img, const NvnNativeImageBuilder *b)
+{
+    FIRST("nvnNativeImageInitialize");
+    if (!img) {
+        return false;
+    }
+    o2n_memset(img, 0, NVN_NATIVE_IMAGE_BYTES);
+    if (!b) {
+        ONCE("NVN: nvnNativeImageInitialize without a builder: no image");
+        return false;
+    }
+    O2nNiImage im;
+    uint32_t index = 0;
+    if (!b->handle || !o2n_ni_lookup(b->handle, &index, &im)) {
+        ONCE("NVN: native image handle 0x%x names no registered image; no image is drawn",
+             b->handle);
+        return false;
+    }
+    if (im.kind != O2N_NI_RGBA8) {
+        ONCE("NVN: native image handle 0x%x is kind %u (a two-plane image): deko3d has no image "
+             "format for it, so the texture is not drawn (the decoder's CPU readback still "
+             "serves it)",
+             b->handle, im.kind);
+        return false;
+    }
+    if (!native_image_format(b->format)) {
+        ONCE("NVN: native image handle 0x%x: NVN format 0x%x over the decoder's packed RGBA8 "
+             "image has no deko3d image here; the texture is not drawn",
+             b->handle, b->format);
+        return false;
+    }
+    uint64_t w = im.width, h = im.height, stride = im.stride;
+    uint64_t need = stride * h;
+    if (!w || !h || w > 0xFFFFu || h > 0xFFFFu || stride < w * 4 ||
+        (stride & (DK_IMAGE_LINEAR_STRIDE_ALIGNMENT - 1)) || need > im.image_size ||
+        !im.mem || ((uintptr_t)im.mem & 0xFFFu) || (im.image_size & 0xFFFu) ||
+        im.image_size > 0xFFFFF000ull) {
+        ONCE("NVN: native image 0x%x (%lux%lu, stride %lu, image 0x%lx bytes at %p) is not a "
+             "page-aligned linear RGBA8 picture: no texture is drawn",
+             b->handle, (unsigned long)w, (unsigned long)h, (unsigned long)stride,
+             (unsigned long)im.image_size, im.mem);
+        return false;
+    }
+    /* The image the GPU samples, over this very storage, must fit it. */
+    NvnTex probe;
+    o2n_memset(&probe, 0, sizeof(probe));
+    probe.target = NVN_TARGET_2D;
+    probe.flags = NVN_TEX_LINEAR;
+    probe.format = b->format;
+    probe.width = (int32_t)w;
+    probe.height = (int32_t)h;
+    probe.depth = 1;
+    probe.levels = 1;
+    probe.samples = 1;
+    probe.stride = (int64_t)stride;
+    DkImageLayout l;
+    uint64_t size = o2n_nvn_layout(&probe, &l) ? dkImageLayoutGetSize(&l) : 0;
+    if (!size || size > im.image_size) {
+        ONCE("NVN: native image 0x%x: its %lux%lu texture (0x%lx bytes) does not fit the %lu-byte "
+             "image; no texture is drawn",
+             b->handle, (unsigned long)w, (unsigned long)h, (unsigned long)size,
+             (unsigned long)im.image_size);
+        return false;
+    }
+    NvnPoolBuilder pb;
+    o2n_memset(&pb, 0, sizeof(pb));
+    pb.dev = b->dev;
+    pb.mem = (void *)im.mem;
+    pb.size = im.image_size;
+    /* The decoder writes the picture and cleans the data cache before it
+       signals the sync, so a CPU-cached mapping is what the GPU must read. */
+    pb.flags = NVN_POOL_CPU_CACHED;
+    if (!nvnMemoryPoolInitialize(&img->pool, &pb)) {
+        return false;
+    }
+    img->magic = NVN_NI_MAGIC;
+    img->handle = b->handle;
+    img->format = b->format;
+    img->permission = b->permission;
+    img->width = (int32_t)w;
+    img->height = (int32_t)h;
+    img->stride = (uint32_t)stride;
+    img->bytes = im.image_size;
+    static uint32_t noted;
+    if (__atomic_fetch_add(&noted, 1, __ATOMIC_RELAXED) < 8) {
+        O2N_INFO("NVN: native image 0x%x (block image %u): %lux%lu RGBA8, stride %lu, 0x%lx bytes "
+                 "at %p, format 0x%x",
+                 b->handle, index, (unsigned long)w, (unsigned long)h, (unsigned long)stride,
+                 (unsigned long)im.image_size, im.mem, b->format);
+    }
+    return true;
+}
+
+void nvnNativeImageFinalize(NvnNativeImage *img)
+{
+    if (!img) {
+        return;
+    }
+    if (img->magic == NVN_NI_MAGIC) {
+        /* The pool and its GPU mappings only; the storage is the
+           registrant's (the decoder's pool memory), not the runtime's. */
+        nvnMemoryPoolFinalize(&img->pool);
+    }
+    o2n_memset(img, 0, NVN_NATIVE_IMAGE_BYTES);
+}
+
+bool nvnTextureInitializeFromNativeImage(NvnTex *t, NvnNativeImage *img)
+{
+    FIRST("nvnTextureInitializeFromNativeImage");
+    if (!t || !img || img->magic != NVN_NI_MAGIC) {
+        ONCE("NVN: nvnTextureInitializeFromNativeImage on an uninitialized native image");
+        return false;
+    }
+    NvnTexBuilder b;
+    o2n_memset(&b, 0, sizeof(b));
+    b.target = NVN_TARGET_2D;
+    b.flags = NVN_TEX_LINEAR;
+    b.format = img->format;
+    b.width = img->width;
+    b.height = img->height;
+    b.depth = 1;
+    b.levels = 1;
+    b.samples = 1;
+    b.pool = &img->pool;
+    b.off = 0;
+    b.stride = img->stride;
+    if (!nvnTextureInitialize(t, &b)) {
+        return false;
+    }
+    if (!t->storage_size || !t->gpu) {
+        ONCE("NVN: the texture over native image 0x%x (%dx%d, stride %u) has no GPU image; it is "
+             "not drawn",
+             img->handle, img->width, img->height, img->stride);
+        nvnTextureFinalize(t);
+        return false;
+    }
+    return true;
 }
 
 static int nvnTextureGetWidth(const NvnTex *t)
@@ -7231,6 +7459,18 @@ static const Entry g_entries[] = {
     E(nvnTextureBuilderGetHeight),
     E(nvnTextureBuilderGetStorageSize),
     E(nvnTextureBuilderGetStorageAlignment),
+    E(nvnNativeImageBuilderSetDefaults),
+    E(nvnNativeImageBuilderSetDevice),
+    E(nvnNativeImageBuilderSetNativeImageHandle),
+    E(nvnNativeImageBuilderSetMemoryPermission),
+    E(nvnNativeImageBuilderSetFormat),
+    E(nvnNativeImageBuilderGetDevice),
+    E(nvnNativeImageBuilderGetNativeImageHandle),
+    E(nvnNativeImageBuilderGetMemoryPermission),
+    E(nvnNativeImageBuilderGetFormat),
+    E(nvnNativeImageInitialize),
+    E(nvnNativeImageFinalize),
+    E(nvnTextureInitializeFromNativeImage),
     E(nvnTextureInitialize),
     E(nvnTextureFinalize),
     E(nvnTextureGetWidth),

@@ -9,6 +9,7 @@
 #include "o2n/gate.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
+#include "o2n/nvn_abi.h"
 #include "o2n/util.h"
 
 /*
@@ -975,9 +976,34 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
      MISSING},
     {"_ZN2nn5codec26WriteEncoderInputImageNv12EPKNS0_25VideoEncoderImagePoolTypeEjPKvmmS5_mmtttt",
      MISSING},
-    {"_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder", MISSING},
-    {"_Z22nvnNativeImageFinalizeP14NVNnativeImage", MISSING},
-    {"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage", MISSING},
+    /* NVN native images (nvn.c): the GPU view of a decoder picture, which
+       the game builds from an nn::gs::NativeImageHandle that the runtime's
+       decoder registered. */
+    {"_Z32nvnNativeImageBuilderSetDefaultsP21NVNnativeImageBuilder",
+     FN(nvnNativeImageBuilderSetDefaults)},
+    {"_Z30nvnNativeImageBuilderSetDeviceP21NVNnativeImageBuilderP9NVNdevice",
+     FN(nvnNativeImageBuilderSetDevice)},
+    {"_Z41nvnNativeImageBuilderSetNativeImageHandleP21NVNnativeImageBuilderN2nn2gs17"
+     "NativeImageHandleE",
+     FN(nvnNativeImageBuilderSetNativeImageHandle)},
+    {"_Z40nvnNativeImageBuilderSetMemoryPermissionP21NVNnativeImageBuilder30NVNnativeImage"
+     "MemoryPermission",
+     FN(nvnNativeImageBuilderSetMemoryPermission)},
+    {"_Z30nvnNativeImageBuilderSetFormatP21NVNnativeImageBuilder9NVNformat",
+     FN(nvnNativeImageBuilderSetFormat)},
+    {"_Z30nvnNativeImageBuilderGetDevicePK21NVNnativeImageBuilder",
+     FN(nvnNativeImageBuilderGetDevice)},
+    {"_Z41nvnNativeImageBuilderGetNativeImageHandlePK21NVNnativeImageBuilder",
+     FN(nvnNativeImageBuilderGetNativeImageHandle)},
+    {"_Z40nvnNativeImageBuilderGetMemoryPermissionPK21NVNnativeImageBuilder",
+     FN(nvnNativeImageBuilderGetMemoryPermission)},
+    {"_Z30nvnNativeImageBuilderGetFormatPK21NVNnativeImageBuilder",
+     FN(nvnNativeImageBuilderGetFormat)},
+    {"_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder",
+     FN(nvnNativeImageInitialize)},
+    {"_Z22nvnNativeImageFinalizeP14NVNnativeImage", FN(nvnNativeImageFinalize)},
+    {"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage",
+     FN(nvnTextureInitializeFromNativeImage)},
 };
 
 const uint32_t g_o2n_gfx_hook_count = O2N_ARRAY_SIZE(g_o2n_gfx_hooks);
