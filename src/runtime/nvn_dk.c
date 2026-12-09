@@ -50,6 +50,7 @@ const uint8_t k_dk_stage[NVN_STAGES] = {DkStage_Vertex,   DkStage_Fragment, DkSt
 #include "o2n/gfx.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
+#include "o2n/mapstat.h"
 #include "o2n/reclaim.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_pack.h"
@@ -205,6 +206,51 @@ static void channel_watchdog_set(DkQueue dq, uint32_t slot)
    memory, what the runtime had given back, and the SoC temperature. The
    runs stall in a heavy scene at a memory low, and thermal or memory
    pressure has not been ruled out from the logs alone. */
+/* What the runtime did to the GPU's address space and the CPU cache since
+   the last stall report: map and unmap runs, deko3d blocks, cache flushes.
+   A GPU-wide pause with no fault could come from address space work (SMMU
+   map and TLB invalidation) or large CPU cache maintenance over GPU-mapped
+   memory; these counters say which of it happened near a stall. */
+static void mapstat_report(void)
+{
+    static O2nMapStat prev;
+    static uint64_t prev_ns;
+#define MS(field) __atomic_load_n(&g_o2n_mapstat.field, __ATOMIC_RELAXED)
+    uint64_t ns = armTicksToNs(armGetSystemTick());
+    uint64_t dt = ns - prev_ns;
+    prev_ns = ns;
+    O2nMapStat snap = prev;
+    snap.mb_made = MS(mb_made);
+    snap.mb_made_bytes = MS(mb_made_bytes);
+    snap.mb_gone = MS(mb_gone);
+    snap.mb_gone_bytes = MS(mb_gone_bytes);
+    snap.gb_mapped_runs = MS(gb_mapped_runs);
+    snap.gb_mapped_bytes = MS(gb_mapped_bytes);
+    snap.gb_dropped_runs = MS(gb_dropped_runs);
+    snap.gb_dropped_bytes = MS(gb_dropped_bytes);
+    snap.lazy_mapped_runs = MS(lazy_mapped_runs);
+    snap.lazy_mapped_bytes = MS(lazy_mapped_bytes);
+    snap.flush_calls = MS(flush_calls);
+    snap.flush_bytes = MS(flush_bytes);
+    snap.svc_flush_calls = MS(svc_flush_calls);
+    snap.svc_flush_bytes = MS(svc_flush_bytes);
+    prev = snap;
+#undef MS
+    O2N_ERR("stall: GPU map and cache work in the last %lu.%03lu s: %lu deko3d blocks made "
+            "(%lu MiB) and %lu destroyed (%lu MiB); given-back memory remapped %lu runs "
+            "(%lu MiB) and unmapped %lu runs (%lu MiB); lazy memory mapped %lu runs (%lu MiB); "
+            "the runtime's cache flushes %lu calls (%lu MiB); the game's cache flush SVCs "
+            "%lu calls (%lu MiB)",
+            (unsigned long)(dt / 1000000000ull), (unsigned long)((dt / 1000000ull) % 1000ull),
+            (unsigned long)snap.mb_made, (unsigned long)(snap.mb_made_bytes >> 20),
+            (unsigned long)snap.mb_gone, (unsigned long)(snap.mb_gone_bytes >> 20),
+            (unsigned long)snap.gb_mapped_runs, (unsigned long)(snap.gb_mapped_bytes >> 20),
+            (unsigned long)snap.gb_dropped_runs, (unsigned long)(snap.gb_dropped_bytes >> 20),
+            (unsigned long)snap.lazy_mapped_runs, (unsigned long)(snap.lazy_mapped_bytes >> 20),
+            (unsigned long)snap.flush_calls, (unsigned long)(snap.flush_bytes >> 20),
+            (unsigned long)snap.svc_flush_calls, (unsigned long)(snap.svc_flush_bytes >> 20));
+}
+
 static void stall_env_log(void)
 {
     uint64_t total = 0, used = 0;
@@ -233,6 +279,7 @@ static void stall_env_log(void)
         (int32_t)(soc_c * 10.0f + (soc_c < 0.0f ? -0.5f : 0.5f));
     bool soc_ok = soc_tenths > -9990;
     uint64_t upt_ns = armTicksToNs(armGetSystemTick());
+    mapstat_report();
     O2N_ERR("stall at uptime %lu s: free %lu MiB in the process, %lu MiB given back by the "
             "runtime, %lu MiB of the game's own memory given back, SoC temperature %d.%d C",
             (unsigned long)(upt_ns / 1000000000ull),
@@ -687,6 +734,8 @@ static __attribute__((noinline)) DkMemBlock memblock_make(const DkMemBlockMaker 
         __atomic_store_n(&g_nv_oom, true, __ATOMIC_RELEASE);
     }
     if (mb) {
+        o2n_mapstat_add(&g_o2n_mapstat.mb_made, 1);
+        o2n_mapstat_add(&g_o2n_mapstat.mb_made_bytes, dkMemBlockGetSize(mb));
         space_note_at(O2N_SPACE_BLOCK, pool, dkMemBlockGetGpuAddr(mb), dkMemBlockGetSize(mb), ra,
                       false);
     }
@@ -3210,6 +3259,9 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
     if (rc) {
         O2N_ERR("NVN: memory pool %u: mapping 0x%lx bytes of lazy memory failed: 0x%x", slot,
                 (unsigned long)size, rc);
+    } else {
+        o2n_mapstat_add(&g_o2n_mapstat.lazy_mapped_runs, 1);
+        o2n_mapstat_add(&g_o2n_mapstat.lazy_mapped_bytes, size);
     }
     return rc;
 }
@@ -3913,6 +3965,8 @@ void __wrap_dkMemBlockDestroy(DkMemBlock mb)
     if (mb) {
         DkGpuAddr a = dkMemBlockGetGpuAddr(mb);
         uint32_t size = dkMemBlockGetSize(mb);
+        o2n_mapstat_add(&g_o2n_mapstat.mb_gone, 1);
+        o2n_mapstat_add(&g_o2n_mapstat.mb_gone_bytes, size);
         uint32_t n = __atomic_load_n(&g_gone_n, __ATOMIC_RELAXED);
         bool noted = n && g_gone[(n - 1) % GONE_N].gpu == a;
         if (a != DK_GPU_ADDR_INVALID && size && !noted) {
@@ -15965,6 +16019,8 @@ uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnCopyRegi
         }
         memcpy(dst, stg, total);
         if (raw && raw_src && raw_len) {
+            o2n_mapstat_add(&g_o2n_mapstat.flush_calls, 1);
+            o2n_mapstat_add(&g_o2n_mapstat.flush_bytes, raw_len);
             armDCacheFlush((void *)(uintptr_t)raw_src, raw_len); /* if the pool is CPU-cached */
             memcpy(raw, (const void *)(uintptr_t)raw_src, raw_len);
         }
@@ -15985,6 +16041,8 @@ uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnCopyRegi
     if (read) {
         memcpy(dst, stg, total);
         if (raw && raw_src && raw_len) {
+            o2n_mapstat_add(&g_o2n_mapstat.flush_calls, 1);
+            o2n_mapstat_add(&g_o2n_mapstat.flush_bytes, raw_len);
             armDCacheFlush((void *)(uintptr_t)raw_src, raw_len); /* if the pool is CPU-cached */
             memcpy(raw, (const void *)(uintptr_t)raw_src, raw_len);
         }

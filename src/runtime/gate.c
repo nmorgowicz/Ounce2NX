@@ -17,6 +17,7 @@
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/giveback.h"
+#include "o2n/mapstat.h"
 #include "o2n/util.h"
 
 #define RC_NOT_IMPLEMENTED 0x4201u /* kernel NotImplemented */
@@ -1853,6 +1854,15 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
     case 0x2C: /* MapPhysicalMemory(addr, size) */
     case 0x2D: /* UnmapPhysicalMemory(addr, size) */
         phys_call(n, in, r, site_of(f));
+        break;
+    case 0x5D: /* FlushProcessDataCache(process, addr, size) */
+    case 0x5E: /* StoreProcessDataCache(process, addr, size) */
+    case 0x5F: /* InvalidateProcessDataCache(process, addr, size) */
+        /* Large CPU cache maintenance over GPU-mapped memory is a candidate
+           for the GPU-wide pauses; count it for the stall report. */
+        o2n_mapstat_add(&g_o2n_mapstat.svc_flush_calls, 1);
+        o2n_mapstat_add(&g_o2n_mapstat.svc_flush_bytes, in[3]);
+        o2n_svc_invoke(r, n);
         break;
     default:
         if (n >= 0x80) {

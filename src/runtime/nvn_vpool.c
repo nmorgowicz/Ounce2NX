@@ -43,6 +43,7 @@
 #include "nvn_priv.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
+#include "o2n/mapstat.h"
 #include "o2n/nvn_vmap.h"
 
 #define ONCE_AT(level, ...)                                                                        \
@@ -308,6 +309,8 @@ static uint32_t run_map(uint32_t vslot, NvnPoolHost *v, struct NvnVPool *vp, con
     }
     /* No CPU line of the pages may be written back over what the GPU puts
        there later. */
+    o2n_mapstat_add(&g_o2n_mapstat.flush_calls, 1);
+    o2n_mapstat_add(&g_o2n_mapstat.flush_bytes, r->size);
     armDCacheFlush(cpu, r->size);
     VpRun *e = &vp->run[vp->n];
     memset(e, 0, sizeof(*e));

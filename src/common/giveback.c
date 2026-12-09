@@ -2,6 +2,9 @@
    Portable; no libc. */
 
 #include "o2n/giveback.h"
+#include "o2n/mapstat.h"
+
+O2nMapStat g_o2n_mapstat;
 
 size_t o2n_gb_words(uint64_t size)
 {
@@ -176,6 +179,8 @@ uint64_t o2n_gb_drop(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
             if (ops->unmap(g->base + (run << O2N_GB_SHIFT), bytes) == 0) {
                 note_drops(g, run, n, true);
                 dropped += bytes;
+                o2n_mapstat_add(&g_o2n_mapstat.gb_dropped_runs, 1);
+                o2n_mapstat_add(&g_o2n_mapstat.gb_dropped_bytes, bytes);
             } else {
                 clear_bits(g, run, n);
                 __atomic_sub_fetch(&g->given, bytes, __ATOMIC_RELAXED);
@@ -215,10 +220,13 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
             continue;
         }
         if (n) {
-            uint32_t rc = ops->map(g->base + (run << O2N_GB_SHIFT), n << O2N_GB_SHIFT);
+            uint64_t bytes = n << O2N_GB_SHIFT;
+            uint32_t rc = ops->map(g->base + (run << O2N_GB_SHIFT), bytes);
             if (rc) {
                 return rc;
             }
+            o2n_mapstat_add(&g_o2n_mapstat.gb_mapped_runs, 1);
+            o2n_mapstat_add(&g_o2n_mapstat.gb_mapped_bytes, bytes);
             __atomic_add_fetch(&g->taken, clear_bits(g, run, n), __ATOMIC_RELAXED);
             n = 0;
         }
