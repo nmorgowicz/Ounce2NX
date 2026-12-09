@@ -38,8 +38,8 @@
     .text
     .p2align 4
 render:
-    ldr     x9, render - 0x10       // the two size words at cave+0x80
-    ldr     x9, [x9]                // width in the low 32 bits, height in the high
+    ldr     x9, render - 0x10       // the two size words at cave+0x80: width in the
+                                    // low 32 bits, height in the high (a literal, not a pointer)
     str     w9, [x19, #0x33f8]      // +13304: picture width
     str     w9, [x19, #0x3400]      // +13312: render width
     lsr     x10, x9, #32
