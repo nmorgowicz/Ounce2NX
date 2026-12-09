@@ -782,11 +782,15 @@ static inline NvnProgHost *nvn_prog_host(uint32_t slot)
    loaded). */
 NvnShader *stage_shader(const NvnReplayState *rs, uint32_t st);
 
-/* nvn_dk.c: the CPU address of a GPU address (a pool's blocks and windows),
-   NULL none. Service thread only. */
+/* nvn_dk.c: where a texture's image lies on the GPU (image mappings, not its
+   storage's pitch address t->gpu), 0 none. */
+uint64_t tex_img_gpu(const NvnTexHost *t);
+
+/* nvn_flight.c: the CPU address of a GPU address (a pool's blocks and
+   windows), NULL none. Service thread only. */
 const uint8_t *cap_cpu(uint64_t gpu, uint64_t size);
 
-/* nvn_dk.c: "w0 w1 ..." of up to n words of w. */
+/* nvn_flight.c: "w0 w1 ..." of up to n words of w. */
 void cap_words(char *out, size_t cap, const uint32_t *w, uint32_t n);
 
 /* nvn_dk.c: NVN stage -> deko3d stage. */
