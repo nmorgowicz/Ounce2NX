@@ -88,7 +88,9 @@ static void mapstat_report(void)
     snap.svc_flush_bytes = MS(svc_flush_bytes);
     prev = snap;
 #undef MS
-    O2N_ERR("stall: GPU map and cache work in the last %lu.%03lu s: %lu deko3d blocks made "
+    /* o2n_log_long: the counters go past O2N_LOG_LINE_MAX and their tail
+       (the cache flush counts) must not be cut off. */
+    O2N_ERR_LONG("stall: GPU map and cache work in the last %lu.%03lu s: %lu deko3d blocks made "
             "(%lu MiB) and %lu destroyed (%lu MiB); given-back memory remapped %lu runs "
             "(%lu MiB) and unmapped %lu runs (%lu MiB); lazy memory mapped %lu runs (%lu MiB); "
             "the runtime's cache flushes %lu calls (%lu MiB); the game's cache flush SVCs "
@@ -710,14 +712,16 @@ bool gpu_stuck_report(uint32_t qi, const char *why)
            names only where it had got to. */
         uint64_t lo = done + 1;
         if (by_markers) {
-            O2N_ERR("NVN: queue %u: %s: the GPU's last passed draw-marker fence is at record "
+            /* o2n_log_long: the line names the outstanding window and goes
+               past O2N_LOG_LINE_MAX; its tail must not be cut off. */
+            O2N_ERR_LONG("NVN: queue %u: %s: the GPU's last passed draw-marker fence is at record "
                     "%lu (in list %u): everything up to there is done, records %lu-%lu are "
                     "outstanding (the timestamp reports lag behind the fences; their oldest "
                     "unpassed list is below)",
                     qi + 1, why, (unsigned long)done, dseq, (unsigned long)lo,
                     (unsigned long)hi);
         } else {
-            O2N_ERR("NVN: queue %u: %s: the GPU had finished list %u (records up to %lu) by its "
+            O2N_ERR_LONG("NVN: queue %u: %s: the GPU had finished list %u (records up to %lu) by its "
                     "last progress report, with %u newer list(s) still outstanding; records "
                     "%lu-%lu are outstanding",
                     qi + 1, why, dseq, (unsigned long)done, ahead, (unsigned long)lo,
