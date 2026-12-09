@@ -2055,6 +2055,22 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     g_o2n_gate.scale_ticks = np->switch2;
     g_o2n_gate.main_core = np->main_core >= 3 ? np->main_core % 3 : np->main_core;
     g_o2n_gate.main_prio = np->main_priority;
+    /* The guest's process core mask is the core range its NPDM ThreadInfo
+       capability declares (svcGetInfo CoreMask returns it on hardware); the
+       gate folds those ids onto the host's three cores. A Switch 2 title
+       with cores 0..5 therefore sees 0x3F, not the host's 0x7. */
+    uint64_t guest_cores = 0;
+    if (np->has_thread_info && np->min_core <= np->max_core && np->max_core < 8) {
+        for (unsigned c = np->min_core; c <= np->max_core; c++) {
+            guest_cores |= 1ULL << c;
+        }
+    }
+    g_o2n_gate.guest_core_mask = guest_cores;
+    if (guest_cores && guest_cores != O2N_APP_CORES) {
+        O2N_INFO("npdm thread cores 0x%lx: the guest sees them, the host runs threads on 0x%lx "
+                 "(higher guest core ids fold)",
+                 (unsigned long)guest_cores, (unsigned long)O2N_APP_CORES);
+    }
     for (uint32_t m = 0; m < g_b.lay.count && m < O2N_GATE_MAX_MODULES; m++) {
         O2nGateModule *gm = &g_o2n_gate.modules[g_o2n_gate.module_count++];
         o2n_strlcpy(gm->name, g_b.lay.mod[m].name, sizeof(gm->name));

@@ -37,7 +37,7 @@
  *     mov   x3, #0
  *     svc   #0x29
  *     stp   x0, x1, [x9, #40]
- *     mov   w1, #0                ; GetInfo CoreMask: real kernel call
+ *     mov   w1, #0                ; GetInfo CoreMask: gate's guest topology
  *     mov   w2, #0xffff8001
  *     mov   x3, #0
  *     svc   #0x29
@@ -173,8 +173,6 @@ int o2n_selftest(char *err, size_t errsz)
         goto out;
     }
 
-    u64 cores = 0;
-    svcGetInfo(&cores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
     uint64_t lo = t0 / 384 * 625, hi = t1 / 384 * 625 + 625;
     struct {
         const char *what;
@@ -186,7 +184,7 @@ int o2n_selftest(char *err, size_t errsz)
         {"ldapr value", mem[3] == 42},
         {"scaled counter", mem[4] >= lo && mem[4] <= hi},
         {"gate answer (GetInfo 33)", mem[5] == 0 && mem[6] == 0x1000},
-        {"kernel call (GetInfo CoreMask)", mem[7] == 0 && mem[8] == cores},
+        {"guest core mask (GetInfo 0)", mem[7] == 0 && mem[8] == O2N_APP_CORES},
     };
     int bad = 0;
     for (size_t k = 0; k < O2N_ARRAY_SIZE(checks); k++) {

@@ -23,6 +23,12 @@
 #define O2N_GATE_MAX_MODULES 16
 #define O2N_GATE_MAX_HIDDEN 4
 
+/* The host application cores the gate runs a game's threads on: Switch 1's
+   0..2. Guest core ids above these fold onto them (fold_mask/fold_core in
+   gate.c). Also the guest process core mask (GetInfo 0) when the title's
+   NPDM declares no usable thread core range. */
+#define O2N_APP_CORES 0x7ULL
+
 typedef struct {
     uint64_t x[16]; /* x0..x15 */
     uint64_t num;   /* x16: SVC number put there by the stub */
@@ -71,6 +77,11 @@ typedef struct {
     bool scale_ticks;
     int main_core; /* the core its main thread starts on (0..2) */
     int main_prio; /* its main thread's priority (NPDM) */
+    /* The process core mask its NPDM declares (ThreadInfo capability's core
+       range, e.g. 0x3F for a Switch 2 application's cores 0..5), which is
+       what svcGetInfo CoreMask answers: the guest's topology, not the host's
+       three cores. 0: report O2N_APP_CORES (no parsed thread info). */
+    uint64_t guest_core_mask;
 
     /* Layout. */
     O2nGateModule modules[O2N_GATE_MAX_MODULES];

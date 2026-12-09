@@ -50,6 +50,8 @@ static int g_stop_claimed;
 static uint32_t g_svc_logged[0x100];
 static uint32_t g_unimpl_logged[0x80];
 static uint32_t g_untold_logged; /* refused map picks answered as in use, logged */
+static uint32_t g_core_mask_logged; /* GetInfo CoreMask answers, logged */
+static uint32_t g_empty_mask_logged; /* SetThreadCoreMask with no affinity mask */
 
 static const char *const k_svc_names[0x37] = {
     [0x01] = "SetHeapSize",
@@ -556,15 +558,15 @@ static void fix_meminfo(MemoryInfo *mi, uint64_t addr)
     }
 }
 
-/* A Switch 1 application has cores 0-2 (APP_CORES). A Switch 2 game also
-   names core 3 and up: those fold onto 0..2 (n % 3), which keeps a per-core
-   worker pool spread evenly. A thread of the main thread's priority or
-   higher that this would put on the main thread's core goes to the other
-   two cores instead, as there it would preempt the main thread or, at the
-   same priority, hold the core from it. On the console, a priority 39
-   thread the game put on core 3 landed on core 0 and preempted the main
-   thread there. */
-#define APP_CORES 0x7ULL
+/* The host application cores are 0-2 (APP_CORES; the guest's own set comes
+   from its NPDM, guest_core_mask). A Switch 2 game also names core 3 and up:
+   those fold onto 0..2 (n % 3), which keeps a per-core worker pool spread
+   evenly. A thread of the main thread's priority or higher that this would
+   put on the main thread's core goes to the other two cores instead, as
+   there it would preempt the main thread or, at the same priority, hold the
+   core from it. On the console, a priority 39 thread the game put on core 3
+   landed on core 0 and preempted the main thread there. */
+#define APP_CORES O2N_APP_CORES
 
 static uint64_t spare_cores(void)
 {
@@ -693,6 +695,21 @@ static void svc_get_info(uint64_t *r, const char **note)
         return;
     }
     switch (id0) {
+    case 0: /* CoreMask */
+        /* The guest's view of the process's cores is its NPDM's: a Switch 2
+           title may declare cores this runtime folds onto 0..2, and the
+           host's answer is always the host's three (or, on one firmware, a
+           thread's mask). On hardware this SVC returns the process's core
+           mask from its NPDM's ThreadInfo capability, so report that set;
+           fall back to the host application set when no thread info was
+           parsed (and for the startup selftest). */
+        if (r[2] == CUR_PROCESS_HANDLE && r[3] == 0) {
+            r[0] = 0;
+            r[1] = g_o2n_gate.guest_core_mask ? g_o2n_gate.guest_core_mask : APP_CORES;
+            *note = "(guest topology)";
+            return;
+        }
+        break;
     case 29:
     case 30: {
         /* Switch 2 kernel only. Answered as an empty region right after the
@@ -1633,6 +1650,30 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
     case 0x0F: { /* SetThreadCoreMask */
         int32_t core = (int32_t)r[1];
         uint64_t mask = r[2];
+        /* An empty affinity mask is not valid to this kernel: it answers
+           InvalidCombination (0xe801), and an SDK that made the call as part
+           of thread creation treats that as fatal. Log what the process and
+           the thread would allow and where the call came from; the mask
+           itself is left alone (the NPDM's thread cores are the guest's
+           topology, not an affinity to invent), so the game still sees the
+           kernel's error. */
+        if (!mask && __atomic_fetch_add(&g_empty_mask_logged, 1, __ATOMIC_RELAXED) < 4) {
+            uint64_t proc = 0, cur = 0;
+            int32_t cur_core = 0;
+            u64 tid = 0;
+            svcGetInfo(&proc, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+            svcGetThreadCoreMask(&cur_core, &cur, (Handle)in[0]);
+            svcGetThreadId(&tid, (Handle)in[0]);
+            char where[48];
+            o2n_gate_describe(site_of(f), where, sizeof(where));
+            O2N_INFO("game thread %lu: SetThreadCoreMask with an empty mask, ideal core %d, at "
+                     "%s: guest process mask 0x%lx, host process mask 0x%lx, thread mask 0x%lx",
+                     (unsigned long)tid, core, where,
+                     (unsigned long)(g_o2n_gate.guest_core_mask ? g_o2n_gate.guest_core_mask
+                                                                 : APP_CORES),
+                     (unsigned long)proc, (unsigned long)cur);
+            o2n_gate_log_backtrace(O2N_LOG_INFO, game_fp);
+        }
         if (core >= 3 || (mask >> 3) != 0) {
             int32_t prio = -1;
             svcGetThreadPriority(&prio, (Handle)in[0]);
@@ -1763,6 +1804,17 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
     case 0x29: /* GetInfo */
         svc_get_info(r, &note);
         log_memory_info(in, r, note);
+        if ((uint32_t)in[1] == 0) {
+            uint32_t seen = __atomic_fetch_add(&g_core_mask_logged, 1, __ATOMIC_RELAXED);
+            bool zero = (uint32_t)r[0] != 0 || r[1] == 0;
+            if (seen < 4 || zero) {
+                char where[48];
+                o2n_gate_describe(site_of(f), where, sizeof(where));
+                O2N_INFO("game GetInfo 0 (CoreMask) at %s: handle 0x%lx -> 0x%x, 0x%lx%s%s",
+                         where, (unsigned long)in[2], (uint32_t)r[0], (unsigned long)r[1],
+                         note[0] ? " " : "", note);
+            }
+        }
         break;
     case 0x13: /* MapSharedMemory(handle, addr, size, perm) */
     case 0x51: /* MapTransferMemory(handle, addr, size, perm) */
