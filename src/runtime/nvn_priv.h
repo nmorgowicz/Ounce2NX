@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "o2n/gfx.h"
 #include "o2n/nvn_abi.h"
@@ -795,6 +796,38 @@ void cap_words(char *out, size_t cap, const uint32_t *w, uint32_t n);
 
 /* nvn_dk.c: NVN stage -> deko3d stage. */
 extern const uint8_t k_dk_stage[NVN_STAGES];
+
+/* nvn_dk.c: the record extras (g_rx), what replaying a record does besides
+   translating it, as bits in one word read once a record. */
+#define RX_DIAG 1u  /* diagnostics: the highlight watch, captures, the pass summary */
+#define RX_FIRST 2u /* the game registered its first image (the capture after it) */
+#define RX_DD 4u    /* the draw dump reads every record (dd_record, dd_gate) */
+#define RX_DD_VB 8u /* the draw dump is armed: it keeps the vertex buffer bindings */
+#define RX_FR 16u   /* the log takes info lines: the flight recorder keeps records */
+/* The extras done out of line (rec_extras). */
+#define RX_SLOW (RX_DIAG | RX_FIRST | RX_DD)
+
+/* nvn_dk.c: sets or clears a record extras bit; writes only a change. */
+void rx_set(uint32_t bit, bool on);
+
+/* nvn_dk.c: the game folder (o2n_nvn_set_game_dir). */
+extern char g_game_dir[];
+
+/* nvn_dk.c: the game's presents so far (pass_present). */
+extern uint64_t g_presents_seen;
+
+/* nvn_dk.c: a log or capture file in the game's log folder (o2n_log_dir). */
+FILE *log_fopen(const char *name, const char *mode);
+
+/* nvn_dk.c: the image view of a render target, clear or copy side; false
+   when the view does not stay inside its image. */
+bool target_view(const RecTarget *t, DkImageView *v);
+
+/* nvn_dk.c: copies a region of texture slot's texels to dst (read) or from
+   src; raw, raw_src, raw_len: for a read, the storage is also copied to raw.
+   0 on success. */
+uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnCopyRegion *rg,
+                const void *src, void *dst, uint64_t raw_src, uint64_t raw_len, void *raw);
 
 /* --- service-thread operations (nvn_dk.c), called through o2n_gfx_run ------ */
 

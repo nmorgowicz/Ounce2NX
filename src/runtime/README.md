@@ -24,6 +24,7 @@ Everything from the title's start to the game's stop.
 | `gfx.c`, `gfx_service.c` | Graphics hooks (nv, vi) and the graphics service thread |
 | `nvn.c` | NVN entry points on game threads: objects, command buffer recording |
 | `nvn_dk.c` | NVN service thread on deko3d: memory, textures, shaders, submits, presents |
+| `nvn_drawdump.c`, `nvn_drawdump.h` | The draw dump (diagnostic): every replayed record and the memory its draws read for N presents, to logs/draw-dump.bin, started by a request file or both sticks |
 | `nvn_flight.c`, `nvn_flight.h` | Record text (op names, one record's values) and the flight recorder: the last records replayed per queue, dumped on a stall or a GPU fault |
 | `nvn_pack_runtime.c`, `nvn_pack_runtime.h` | The shader pack's files and index: the fix pack searched before the parts, the load path's and the prefetch thread's separate file handles |
 | `nvn_progress.c`, `nvn_progress.h` | Diagnostic draw markers (game.ini draw_marker): a fence after each marked draw, moved to submitted at each submit and reported on a graphics stall |
