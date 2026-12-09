@@ -829,6 +829,42 @@ bool target_view(const RecTarget *t, DkImageView *v);
 uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnCopyRegion *rg,
                 const void *src, void *dst, uint64_t raw_src, uint64_t raw_len, void *raw);
 
+/* --- nvn_dk.c state and reports the stall reports (nvn_stall.c) read ---- */
+
+/* The record being replayed (for a guard hit inside a submit). */
+extern volatile uint32_t g_rec_op;
+extern volatile uint64_t g_rec_index;
+
+/* GPU ranges that went, the newest last: blocks that went with their
+   pools (their slot), the runtime's own image mappings (slot 0) and any
+   other deko3d memory block (GONE_ANY: the runtime's own, from the wrap of
+   dkMemBlockDestroy). A GPU fault there (gpu_addr_describe) is work that
+   ran after they went. */
+#define GONE_N 512
+#define GONE_ANY UINT32_MAX
+typedef struct {
+    uint64_t gpu, size, submits;
+    uint32_t slot;
+} NvnGone;
+extern NvnGone g_gone[GONE_N];
+extern uint32_t g_gone_n;
+
+/* Submits made on all queues so far. */
+uint64_t submits_all(void);
+
+/* A GPU fault's neighbourhood: the write log of queue qi from record lo
+   near addr, the colour and depth targets bound lately, the address
+   space's mappings and the texture images near addr. */
+void wlog_dump(uint32_t qi, uint64_t lo, uint64_t addr);
+void color_seen_log(uint64_t addr);
+void depth_seen_log(void);
+void space_log(uint64_t addr);
+void img_near_log(uint64_t addr);
+
+/* The frame capture runs (cap_stop ends it, why in the log). */
+extern bool g_cap_on;
+void cap_stop(const char *why);
+
 /* --- service-thread operations (nvn_dk.c), called through o2n_gfx_run ------ */
 
 /* NC_SUBMIT flags. UNSHOWN: a submit made during a frame the present gate
