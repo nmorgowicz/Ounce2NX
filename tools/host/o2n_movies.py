@@ -360,21 +360,25 @@ def wanted(a, v):
         bool(a.fps) and rate(v.get("r_frame_rate")) > a.fps + 0.01
 
 
-def ffmpeg_args(a, info, keys, src, dst):
+def ffmpeg_args(a, info, keys, src, dst, fit=None):
+    """fit: (kbps, crf) in place of the cap and --crf, for an encode made
+    again because it did not fit (encode). Such an encode has one tile
+    column: each tile costs bytes in every frame, which in a nearly still
+    movie are most of its bytes."""
     v = info["video"]
     w, h = target_size(v["width"], v["height"], a.max[0], a.max[1])
     vf = "scale=%d:%d:flags=lanczos,format=yuv420p" % (w, h)
     if a.fps and rate(v.get("r_frame_rate")) > a.fps + 0.01:
         vf = "fps=%d," % a.fps + vf
-    kbps = cap_kbps(a, v)
+    kbps, crf = fit or (cap_kbps(a, v), a.crf)
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
     if a.hwdec == "vaapi":
         cmd += ["-hwaccel", "vaapi", "-hwaccel_device", a.vaapi_device]
     cmd += ["-i", src, "-map", "0", "-c:a", "copy", "-fps_mode", "passthrough",
             "-vf", vf,
             "-c:v", "libvpx-vp9", "-b:v", "%dk" % kbps if kbps else "0",
-            "-crf", str(a.crf), "-deadline", "good",
-            "-cpu-used", str(a.speed), "-row-mt", "1", "-tile-columns", "2",
+            "-crf", str(crf), "-deadline", "good",
+            "-cpu-used", str(a.speed), "-row-mt", "1", "-tile-columns", "0" if fit else "2",
             "-threads", str(a.threads), "-g", "600", "-auto-alt-ref", "1", "-lag-in-frames", "25"]
     if keys:
         cmd += ["-force_key_frames", ",".join(keys)]
@@ -389,26 +393,56 @@ def ffmpeg_args(a, info, keys, src, dst):
     return cmd, (w, h)
 
 
+def room(src):
+    """The most bytes a new movie may take in src's place: the Void's
+    header, padding to whole blocks and a CRA archive's checksum block must
+    still fit (fill_to, cra_range)."""
+    return os.path.getsize(src) - VOID_HEADER - 64
+
+
 def encode(a, m, src, dst):
     """src re-encoded to dst, here or on --remote; an earlier encode is kept
-    when it was made from this src with the same options (dst + .json)."""
+    when it was made from this src with the same options (dst + .json). An
+    encode larger than the original (AV1, say, packs some movies tighter
+    than VP9 does) is made again with a lower bitrate cap and a higher crf
+    until it fits."""
     opts = {"max": list(a.max), "crf": a.crf, "speed": a.speed, "fps": a.fps,
             "max_rate": cap_kbps(a, m.info["video"]) / 1000, "src": os.path.getsize(src)}
+    saved = None
     try:
         with open(dst + ".json") as f:
-            if json.load(f) == opts and os.path.isfile(dst):
-                return
-    except (OSError, ValueError):
-        pass
-    encode_now(a, m, src, dst)
+            saved = json.load(f)
+        saved.pop("fit", None)
+    except (OSError, ValueError, AttributeError):
+        saved = None
+    if saved == opts and os.path.isfile(dst):
+        if os.path.getsize(dst) <= room(src):
+            return
+    else:
+        encode_now(a, m, src, dst)
+    fit = None
+    for tries in range(1, 5):
+        if os.path.getsize(dst) <= room(src):
+            break
+        if tries == 4:
+            raise Error("%d bytes after 3 smaller encodes, the original %d" % (
+                os.path.getsize(dst), os.path.getsize(src)))
+        duration = packets(src)[2]["duration"]
+        if duration <= 0:
+            raise Error("larger than the original and of unknown duration")
+        fit = (max(1, int(room(src) * 8 / duration / 1000 * 0.85 ** tries)),
+               min(63, a.crf + 10 * tries))
+        encode_now(a, m, src, dst, fit)
+    if fit:
+        opts["fit"] = list(fit)
     with open(dst + ".json", "w") as f:
         json.dump(opts, f)
 
 
-def encode_now(a, m, src, dst):
+def encode_now(a, m, src, dst, fit=None):
     _counts, keys, info = packets(src)
     if not a.remote:
-        cmd, _ = ffmpeg_args(a, info, keys, src, dst + ".part")
+        cmd, _ = ffmpeg_args(a, info, keys, src, dst + ".part", fit)
         run(cmd)
         os.replace(dst + ".part", dst)
         return
@@ -420,7 +454,7 @@ def encode_now(a, m, src, dst):
                            "stat -c %%s %s" % shlex.quote(rsrc)], capture_output=True, text=True)
     if have.returncode or have.stdout.strip() != str(os.path.getsize(src)):
         run(["scp", "-q", src, "%s:%s" % (a.remote, rsrc)])
-    cmd, _ = ffmpeg_args(a, info, keys, rsrc, rdst + ".part")
+    cmd, _ = ffmpeg_args(a, info, keys, rsrc, rdst + ".part", fit)
     run(["ssh", "-o", "BatchMode=yes", a.remote,
          " ".join(shlex.quote(c) for c in cmd) + " && mv %s %s" % (
              shlex.quote(rdst + ".part"), shlex.quote(rdst))])
