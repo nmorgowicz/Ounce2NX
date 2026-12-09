@@ -162,6 +162,30 @@ Marked `Ounce2NX:` in the code.
   had such accesses. The runtime's warning about unaligned buffers named
   shaders with known offsets only, which are right at any address, and is
   gone.
+- `StructuredIr/InstructionInfo.cs`: `TextureQuerySize` allows three
+  signed integer operands. A bindless `TXQ` lowered to separate pool
+  indices passes the texture index and sampler index before the mip level.
+  The GLSL generator consumes both indices before reading the mip level,
+  which previously ran past the two entries in the operand type table.
+- `Instructions/InstEmitAmpereMem.cs`: a non-bindless sampled `TEX`, `TLD`,
+  `TLD4`, `TXD`, `TMML` or `TXQ` whose handle word is in one of the game's
+  uniform banks is emitted bindless with that word as its handle, so the
+  optimizer lowers it to the pools (`QueryHostBindlessPoolHandles`). Its
+  direct binding named the bank's word as a descriptor, which the runtime
+  does not bind for a bindless texture (the packer skips every texture with
+  `cbuf_slot >= 0`), so the read found no descriptor. A pool handle (-1:
+  c[2]'s own tables), a buffer texture, and a host without the pools keep
+  the direct binding.
+- `Translation/Optimizations/BindlessElimination.cs`: such a sampled read
+  whose handle is a word of one of the game's uniform banks is left to
+  `GenerateBindlessAccess`, which indexes the host's texture and sampler
+  pools by the IDs the word holds, whenever the host binds those pools
+  (`QueryHostBindlessPoolHandles`) and supports separate samplers. Buffer
+  textures, hosts without the pools, and a query whose GPU state type is a
+  buffer texture keep the direct binding; a query's type is still read
+  from the GPU state before the pools take it. The reads `TryTableHandle`
+  makes for the handles a phi merges fall back to the pools too, instead of
+  becoming zero.
 
 ## How it is used
 

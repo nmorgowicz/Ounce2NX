@@ -861,6 +861,22 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return (offset >> 2, bank == 2 ? TextureOperation.DefaultCbufSlot : bank);
         }
 
+        // nxnative: whether a sampled read's handle word is in one of the game's uniform banks, whose descriptors the runtime does not
+        // bind (o2n_shpack.py skips every bindless texture with cbuf_slot >= 0; it binds the game's pools instead). Such a read is
+        // emitted bindless with that word as its handle, and BindlessElimination.GenerateBindlessAccess indexes the pools by the IDs
+        // the word holds. A pool handle (-1: c[2]'s own tables) keeps its known slot, a buffer texture is not in the pools, and the
+        // pool arrays need a host with separate samplers.
+        private static bool UsesPoolHandle(EmitterContext context, SamplerType type, int cbufSlot)
+        {
+            SamplerType shape = type & SamplerType.Mask;
+
+            return cbufSlot >= 0 &&
+                shape != SamplerType.None &&
+                shape != SamplerType.TextureBuffer &&
+                context.TranslatorContext.GpuAccessor.QueryHostBindlessPoolHandles() &&
+                context.TranslatorContext.GpuAccessor.QueryHostSupportsSeparateSampler();
+        }
+
         // The two source blocks of a texture instruction from Ra and Rb (n0 and n1 registers). With .SCR (60) the whole sequence was spread over the two
         // registers instead (4 → 2 + 2, 3 → 2 + 1, 2 → 1 + 1; NAK try_scalarize_tex).
         private static (List<Operand> A, List<Operand> B) ATexBlocks(EmitterContext context, AmpereOp x, int n0, int n1)
@@ -1228,13 +1244,23 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 results[i] = Local();
             }
 
+            // nxnative: a sampled read whose handle word is in one of the game's uniform banks is emitted bindless, so that the
+            // optimizer lowers it to the game's pools (UsesPoolHandle)
+            bool pooled = !bindless && UsesPoolHandle(context, type, cbufSlot);
+
+            if (pooled)
+            {
+                sources.Insert(0, Cbuf(cbufSlot, handle));
+                flags |= TextureFlags.Bindless;
+            }
+
             if (opcode == 0xb69)
             {
-                ATmml(context, type, flags, handle, cbufSlot, mask, results, sources.ToArray(), bindless);
+                ATmml(context, type, flags, handle, cbufSlot, mask, results, sources.ToArray(), bindless || pooled);
             }
             else
             {
-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                SetBindingPair setAndBinding = bindless || pooled ? default : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.TextureSample,
                     type,
                     TextureFormat.Unknown,
@@ -1301,9 +1327,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand[] sources = inUniform ? [Ur(x.Bits(40, 46)), Src(x.Ra)] : bindless ? [Src(x.Ra), Src(x.Ra + 1)] : [Src(x.Ra)];
 
+            // nxnative: as ATex, a query whose handle word is in one of the game's uniform banks reads the pools (UsesPoolHandle)
+            bool pooled = !bindless && UsesPoolHandle(context, type, cbufSlot);
+
+            if (pooled)
+            {
+                sources = [Cbuf(cbufSlot, handle), .. sources];
+                flags |= TextureFlags.Bindless;
+            }
+
             if (query == 0)
             {
-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                SetBindingPair setAndBinding = bindless || pooled ? default : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.TextureQuerySize, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
                 int r = 0;
 
@@ -1317,7 +1352,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else if (query == 1)
             {
-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                SetBindingPair setAndBinding = bindless || pooled ? default : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.TextureQuerySamples, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
                 int r = 0;
 

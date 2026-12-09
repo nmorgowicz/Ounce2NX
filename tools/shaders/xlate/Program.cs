@@ -222,7 +222,7 @@ static class Program
     {
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return HalfLaneTest.Run() | PredLutTest.Run();
+            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | BindlessPoolHandleTest.Run();
         }
         if (args.Length == 1 && args[0] == "--protocol")
         {

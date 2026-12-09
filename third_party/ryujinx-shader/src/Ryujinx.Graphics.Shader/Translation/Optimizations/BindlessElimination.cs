@@ -111,6 +111,32 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         private static bool IsPooled(TextureOperation texOp) => !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;   // as GenerateBindlessAccess
 
+        // nxnative: a sampled read the host's pools can take, instead of a binding of the word's own descriptor. The runtime binds the game's
+        // whole texture and sampler pools and their handles name their descriptors by ID (QueryHostBindlessPoolHandles); a direct binding records
+        // the word as a descriptor of the bank it came from, which the runtime has none for when that bank is one of the game's uniform buffers
+        // (o2n_shpack.py: bindless textures with cbuf_slot >= 0 are not bound), so the read found nothing. GenerateBindlessAccess already lowers
+        // such a handle, from any bank, to the pools; this decides when to leave the read to it. A query has no shape of its own, so its type comes
+        // from the GPU state as SetHandle takes it; a buffer texture is not in the pools, and a host without separate samplers cannot take the
+        // arrays GenerateBindlessAccess builds, so both keep the direct binding.
+        private static bool UsesPoolHandle(TextureOperation texOp, IGpuAccessor gpuAccessor, int handle, int cbufSlot)
+        {
+            if (!IsPooled(texOp) ||
+                !gpuAccessor.QueryHostBindlessPoolHandles() ||
+                !gpuAccessor.QueryHostSupportsSeparateSampler())
+            {
+                return false;
+            }
+
+            if (texOp.Inst.IsTextureQuery())
+            {
+                texOp.Type = gpuAccessor.QuerySamplerType(handle, cbufSlot);
+
+                return texOp.Type != SamplerType.None && IsPooled(texOp);
+            }
+
+            return true;
+        }
+
         private static TableHandle TryTableHandle(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp, LinkedListNode<INode> node, bool deferSeveral)
         {
             Operand handle = texOp.GetSource(0);
@@ -203,7 +229,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 TextureOperation read = new(texOp.Inst, texOp.Type, texOp.Format, texOp.Flags, texOp.Set, texOp.Binding, texOp.Index, results[index], sources);
                 LinkedListNode<INode> readNode = block.Operations.AddBefore(node, read);
 
-                if (!TryConvertBindless(block, resourceManager, gpuAccessor, read))
+                if (!TryConvertBindless(block, resourceManager, gpuAccessor, read) &&
+                    !GenerateBindlessAccess(block, resourceManager, gpuAccessor, read, readNode))
                 {
                     for (int destIndex = 0; destIndex < results[index].Length; destIndex++)
                     {
@@ -537,12 +564,21 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (bindlessHandle.Type == OperandType.ConstantBuffer)
                 {
+                    int cbufOffset = bindlessHandle.GetCbufOffset();
+                    int cbufSlot = bindlessHandle.GetCbufSlot();
+
+                    if (UsesPoolHandle(texOp, gpuAccessor, cbufOffset, cbufSlot))
+                    {
+                        // GenerateBindlessAccess indexes the pools with the IDs this word names
+                        return false;
+                    }
+
                     SetHandle(
                         resourceManager,
                         gpuAccessor,
                         texOp,
-                        bindlessHandle.GetCbufOffset(),
-                        bindlessHandle.GetCbufSlot(),
+                        cbufOffset,
+                        cbufSlot,
                         rewriteSamplerType,
                         isImage: false);
 
@@ -651,12 +687,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (handleType == TextureHandleType.SeparateConstantSamplerHandle)
                 {
+                    int packedOffset = TextureHandle.PackOffsets(src0.GetCbufOffset(), (src1.Value >> 20) & 0xfff, handleType);
+                    int packedSlot = TextureHandle.PackSlots(src0.GetCbufSlot(), 0);
+
+                    if (UsesPoolHandle(texOp, gpuAccessor, packedOffset, packedSlot))
+                    {
+                        return false;
+                    }
+
                     SetHandle(
                         resourceManager,
                         gpuAccessor,
                         texOp,
-                        TextureHandle.PackOffsets(src0.GetCbufOffset(), (src1.Value >> 20) & 0xfff, handleType),
-                        TextureHandle.PackSlots(src0.GetCbufSlot(), 0),
+                        packedOffset,
+                        packedSlot,
                         rewriteSamplerType,
                         isImage: false);
 
@@ -664,12 +708,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 }
                 else if (src1.Type == OperandType.ConstantBuffer)
                 {
+                    int packedOffset = TextureHandle.PackOffsets(src0.GetCbufOffset(), src1.GetCbufOffset(), handleType);
+                    int packedSlot = TextureHandle.PackSlots(src0.GetCbufSlot(), src1.GetCbufSlot());
+
+                    if (UsesPoolHandle(texOp, gpuAccessor, packedOffset, packedSlot))
+                    {
+                        return false;
+                    }
+
                     SetHandle(
                         resourceManager,
                         gpuAccessor,
                         texOp,
-                        TextureHandle.PackOffsets(src0.GetCbufOffset(), src1.GetCbufOffset(), handleType),
-                        TextureHandle.PackSlots(src0.GetCbufSlot(), src1.GetCbufSlot()),
+                        packedOffset,
+                        packedSlot,
                         rewriteSamplerType,
                         isImage: false);
 
