@@ -35,6 +35,10 @@ void gpu_channel_log(const char *who, DkQueue dq);
    block, or what was there before), as text into out. */
 void gpu_addr_describe(uint64_t addr, char *out, size_t outsz);
 
+/* Freeze and persist the opt-in sync history on the first failure, before
+   fault reporting can replay work and overwrite the bounded history. */
+void nvn_sync_trace_failure_report(void);
+
 /* Every queue whose channel is in its error state, once each: its channel's
    details, the last record replayed, and a stall report of all queues. */
 void gpu_error_report(void);

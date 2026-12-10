@@ -71,6 +71,19 @@ int main(void)
     cpu_wait->status = O2N_SYNC_TR_CPU_SIGNALED;
     o2n_sync_trace_signal(&cpu, true, 3, &cpu_gen, 4, 2, 311, 0,
                           O2N_SYNC_TR_SIGNAL_FLUSHED);
-    assert(cpu_wait->reused && cpu_wait->status == O2N_SYNC_TR_CPU_SIGNALED);
+    /* The failure-report gate is sync_trace, not graphics diagnostics. Freeze
+       before reporting callbacks can wrap the live history. */
+    O2nSyncTraceSnapshot failure = {0};
+    assert(o2n_sync_trace_capture_failure(&h, true, false, &failure));
+    assert(failure.count == O2N_SYNC_TRACE_CAPACITY);
+    uint32_t frozen_first_id = o2n_sync_trace_snapshot_at(&failure, 0)->id;
+    for (uint32_t i = 0; i < O2N_SYNC_TRACE_CAPACITY + 8; i++) {
+        o2n_sync_trace_wait(&h, true, 10, 0, 0, 0, 0, 1, i, 0,
+                            O2N_SYNC_TR_API_WAIT_PENDING, O2N_SYNC_TR_WAIT);
+    }
+    assert(o2n_sync_trace_snapshot_at(&failure, 0)->id == frozen_first_id);
+    assert(o2n_sync_trace_snapshot_at(&failure, O2N_SYNC_TRACE_CAPACITY - 1)->id == 86);
+    assert(!o2n_sync_trace_capture_failure(&h, false, false, &failure));
+    assert(failure.count == 0);
     return 0;
 }

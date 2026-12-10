@@ -25,6 +25,9 @@ static void load(const char *lines)
 
 int main(void)
 {
+    O2nConfig cfg;
+    o2n_config_defaults(&cfg);
+    assert(!cfg.diagnostics);
     load("");
     assert(!gi.sync_trace && !gi.sync_trace_bad_line);
 

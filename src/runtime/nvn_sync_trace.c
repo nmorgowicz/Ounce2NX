@@ -95,3 +95,27 @@ const O2nSyncTraceEntry *o2n_sync_trace_at(const O2nSyncTraceHistory *h, uint32_
     const O2nSyncTraceEntry *e = &h->entry[(first + index) % O2N_SYNC_TRACE_CAPACITY];
     return e->id == first + index ? e : 0;
 }
+
+bool o2n_sync_trace_capture_failure(const O2nSyncTraceHistory *h, bool enabled,
+                                    bool diagnostics, O2nSyncTraceSnapshot *snapshot)
+{
+    (void)diagnostics;
+    snapshot->count = 0;
+    if (!enabled) {
+        return false;
+    }
+    uint32_t count = o2n_sync_trace_count(h);
+    for (uint32_t i = 0; i < count; i++) {
+        const O2nSyncTraceEntry *e = o2n_sync_trace_at(h, i);
+        if (e) {
+            snapshot->entry[snapshot->count++] = *e;
+        }
+    }
+    return true;
+}
+
+const O2nSyncTraceEntry *o2n_sync_trace_snapshot_at(const O2nSyncTraceSnapshot *snapshot,
+                                                    uint32_t index)
+{
+    return index < snapshot->count ? &snapshot->entry[index] : 0;
+}

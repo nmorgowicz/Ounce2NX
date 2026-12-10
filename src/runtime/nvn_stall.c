@@ -517,6 +517,7 @@ void gpu_error_report(void)
         if (!q->q || g_gpu_err_logged[i] || !dkQueueIsInErrorState(q->q)) {
             continue;
         }
+        nvn_sync_trace_failure_report();
         g_gpu_err_logged[i] = true;
         char who[16];
         snprintf(who, sizeof(who), "queue %u", i + 1);
@@ -950,6 +951,7 @@ void gpu_error_poll(NvnQueueHost *q, uint64_t rec_lo)
         return;
     }
     if (gpu_channel_signalled(q->q)) {
+        nvn_sync_trace_failure_report();
         g_gpu_err_submit[i] = q->submits + 1;
         g_gpu_err_recs[i][0] = g_gpu_last_recs[i][0];
         g_gpu_err_recs[i][1] = g_gpu_last_recs[i][1];

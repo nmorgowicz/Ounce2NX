@@ -32,6 +32,17 @@ typedef struct {
     uint32_t next_id;
 } O2nSyncTraceHistory;
 
+typedef struct {
+    O2nSyncTraceEntry entry[O2N_SYNC_TRACE_CAPACITY];
+    uint32_t count;
+} O2nSyncTraceSnapshot;
+
+/* Failure reporting is controlled by sync_trace, independently of rendering
+   diagnostics. Snapshot before failure callbacks can overwrite the ring. */
+bool o2n_sync_trace_capture_failure(const O2nSyncTraceHistory *history, bool enabled,
+                                   bool diagnostics, O2nSyncTraceSnapshot *snapshot);
+
+
 void o2n_sync_trace_signal(O2nSyncTraceHistory *history, bool enabled, uint32_t sync,
                            uint32_t *generation, uint32_t queue, uint32_t kind, uint64_t rec,
                            uint32_t submit, uint32_t status);
@@ -46,5 +57,6 @@ void o2n_sync_trace_submitted(O2nSyncTraceHistory *history, bool enabled, uint32
                               uint32_t submit);
 uint32_t o2n_sync_trace_count(const O2nSyncTraceHistory *history);
 const O2nSyncTraceEntry *o2n_sync_trace_at(const O2nSyncTraceHistory *history, uint32_t index);
-
+const O2nSyncTraceEntry *o2n_sync_trace_snapshot_at(const O2nSyncTraceSnapshot *snapshot,
+                                                    uint32_t index);
 #endif

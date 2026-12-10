@@ -164,6 +164,71 @@ static void sync_trace_dump(void)
     }
 }
 
+static O2nSyncTraceSnapshot g_sync_trace_failure;
+static bool g_sync_trace_failure_frozen;
+static bool g_sync_trace_failure_written;
+
+void nvn_sync_trace_failure_report(void)
+{
+    if (!g_sync_trace_failure_frozen) {
+        if (!o2n_sync_trace_capture_failure(&g_sync_trace, g_sync_trace_enabled,
+                                            g_o2n_gfx.diagnostics, &g_sync_trace_failure)) {
+            return;
+        }
+        g_sync_trace_failure_frozen = true;
+    }
+    if (g_sync_trace_failure_written) {
+        return;
+    }
+    FILE *f = log_fopen("sync-trace-failure.log", "w");
+    if (!f) {
+        O2N_ERR("NVN: could not open sync-trace-failure.log for the frozen channel-failure trace");
+        return;
+    }
+    fprintf(f, "NVN sync trace frozen at first channel failure (%u entries)\n",
+            g_sync_trace_failure.count);
+    for (uint32_t i = 0; i < g_sync_trace_failure.count; i++) {
+        const O2nSyncTraceEntry *t = o2n_sync_trace_snapshot_at(&g_sync_trace_failure, i);
+        if (t->type == O2N_SYNC_TR_SIGNAL) {
+            fprintf(f, "stall: NVN sync trace #%u sync %u signal gen %u q%u rec %lu kind %u %s\n",
+                    t->id, t->sync, t->generation, t->queue, (unsigned long)t->rec,
+                    t->producer_kind,
+                    t->status == O2N_SYNC_TR_SUBMITTED ? "submitted" :
+                    t->status == O2N_SYNC_TR_SIGNAL_FLUSHED ? "flush attempted" : "queued");
+        } else {
+            const char *type = t->type == O2N_SYNC_TR_DEFERRED ? "deferred" :
+                               t->type == O2N_SYNC_TR_CPU_WAIT ? "CPU-wait" : "wait";
+            const char *status = t->status == O2N_SYNC_TR_SUBMITTED ? "submitted" :
+                                 t->status == O2N_SYNC_TR_QUEUE_APPENDED ? "queue-appended" :
+                                 t->status == O2N_SYNC_TR_LIST_WAIT_DEFERRED
+                                     ? "list-submitted; wait deferred" :
+                                 t->status == O2N_SYNC_TR_API_WAIT_PENDING ? "API wait pending" :
+                                 t->status == O2N_SYNC_TR_CPU_ACTIVE ? "CPU wait active" :
+                                 t->status == O2N_SYNC_TR_CPU_SIGNALED ? "CPU wait signaled" :
+                                 t->status == O2N_SYNC_TR_CPU_TIMEOUT ? "CPU wait timed out" :
+                                 t->status == O2N_SYNC_TR_CPU_FAILED ? "CPU wait failed" :
+                                 "not-submitted";
+            fprintf(f, "stall: NVN sync trace #%u sync %u %s q%u rec %lu submit %u fence gen %u%s "
+                       "producer q%u rec %lu kind %u wait %s%s\n",
+                    t->id, t->sync, type, t->queue, (unsigned long)t->rec, t->submit,
+                    t->generation, t->generation ? "" : " (never-fenced)", t->producer_queue,
+                    (unsigned long)t->producer_rec, t->producer_kind, status,
+                    t->reused ? "; fence re-used later, target uncertain" : "");
+        }
+    }
+    bool write_ok = fflush(f) == 0 && !ferror(f);
+    if (fclose(f) != 0) {
+        write_ok = false;
+    }
+    if (!write_ok) {
+        O2N_ERR("NVN: writing sync-trace-failure.log failed; the frozen trace will be retried");
+        return;
+    }
+    g_sync_trace_failure_written = true;
+    O2N_ERR("NVN: frozen sync trace written to sync-trace-failure.log (%u entries)",
+            g_sync_trace_failure.count);
+}
+
 static uint64_t g_ring_rec_lo[NVN_MAX_QUEUES];
 
 static bool arena_grow(size_t need)
@@ -4122,6 +4187,7 @@ static void ring_take(NvnQueueHost *q, QueueRing *r)
                 failed = true;
             }
             if (failed) {
+                nvn_sync_trace_failure_report();
                 if (dkQueueIsInErrorState(q->q)) {
                     __atomic_store_n(&q->in_error, 1, __ATOMIC_RELEASE);
                 }
