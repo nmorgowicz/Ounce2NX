@@ -24,6 +24,7 @@ static DrawMarker g_draw_marker_ring[DRAW_MARKER_RING];
 static NvnMarkerObservation g_replay_observed[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_record[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_key[NVN_MAX_QUEUES];
+static uint64_t g_draw_marker_last_ticks[NVN_MAX_QUEUES];
 static uint32_t g_draw_marker_last_op[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_seq[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_seq;
@@ -50,6 +51,7 @@ void nvn_progress_queue_reset(uint32_t qi)
     nvn_marker_observation_reset(&g_replay_observed[qi]);
     g_draw_marker_last_record[qi] = 0;
     g_draw_marker_last_key[qi] = 0;
+    g_draw_marker_last_ticks[qi] = 0;
     g_draw_marker_last_op[qi] = 0;
     g_draw_marker_last_seq[qi] = 0;
 }
@@ -84,9 +86,11 @@ static void draw_marker_poll(uint32_t i, bool replay_poll)
         uint32_t qi = m->queue;
         if (qi < NVN_MAX_QUEUES &&
             m->seq > __atomic_load_n(&g_draw_marker_last_seq[qi], __ATOMIC_RELAXED)) {
+            uint64_t ticks = armGetSystemTick();
             __atomic_store_n(&g_draw_marker_last_record[qi], m->record, __ATOMIC_RELAXED);
             __atomic_store_n(&g_draw_marker_last_key[qi], m->key, __ATOMIC_RELAXED);
             __atomic_store_n(&g_draw_marker_last_op[qi], m->op, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_draw_marker_last_ticks[qi], ticks, __ATOMIC_RELAXED);
             __atomic_store_n(&g_draw_marker_last_seq[qi], m->seq, __ATOMIC_RELEASE);
         }
         if (qi < NVN_MAX_QUEUES) {
@@ -278,15 +282,18 @@ void nvn_progress_marker_report(void)
                 uint32_t op = __atomic_load_n(&g_draw_marker_last_op[qi], __ATOMIC_RELAXED);
                 uint64_t record = __atomic_load_n(&g_draw_marker_last_record[qi], __ATOMIC_RELAXED);
                 uint64_t key = __atomic_load_n(&g_draw_marker_last_key[qi], __ATOMIC_RELAXED);
-                if (op) {
-                    O2N_INFO("stall: NVN markers queue %u: last-passed after report-time polls "
-                             "record %lu %s",
-                             qi + 1, (unsigned long)record, marker_name(op));
+                uint64_t ticks = __atomic_load_n(&g_draw_marker_last_ticks[qi], __ATOMIC_RELAXED);
+                char timestamp[32];
+                if (ticks) {
+                    snprintf(timestamp, sizeof(timestamp), "%lu ns",
+                             (unsigned long)armTicksToNs(ticks));
                 } else {
-                    O2N_INFO("stall: NVN markers queue %u: last-passed after report-time polls "
-                             "record %lu %s key %016lx",
-                             qi + 1, (unsigned long)record, marker_name(op), (unsigned long)key);
+                    snprintf(timestamp, sizeof(timestamp), "unavailable");
                 }
+                O2N_INFO("stall: NVN markers queue %u: last-passed after report-time polls "
+                         "record %lu %s key %016lx; fence-poll timestamp %s",
+                         qi + 1, (unsigned long)record, marker_name(op), (unsigned long)key,
+                         timestamp);
             } else {
                 O2N_INFO("stall: NVN markers queue %u: last-passed none", qi + 1);
             }
