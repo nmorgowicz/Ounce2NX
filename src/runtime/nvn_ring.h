@@ -60,6 +60,7 @@ typedef struct {
     DkGpuAddr prog_gpu;
     uint32_t seq;                    /* lists ended so far */
     uint32_t sent_seq;               /* the newest list whose kickoff was accepted */
+    bool sent_valid;                 /* sent_seq is meaningful (a list may still be prepared) */
     uint64_t sent_rec;               /* that list's last record (a fault's bracket) */
     uint8_t prog_ok[PROG_N];         /* that list's slot got its report */
     uint64_t list_rec[PROG_N];       /* that list's last record (a GPU fault's bracket) */
@@ -77,6 +78,10 @@ typedef struct {
     bool clr_ok;
     uint32_t clr_fmt, clr_w, clr_h, clr_rgba[4];
 } QueueRing;
+static inline bool list_was_sent(const QueueRing *r, uint32_t seq)
+{
+    return r->sent_valid && seq <= r->sent_seq;
+}
 
 extern QueueRing g_rings[NVN_MAX_QUEUES];
 

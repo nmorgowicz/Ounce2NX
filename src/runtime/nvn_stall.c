@@ -573,7 +573,7 @@ static const char *sync_rec_pos(uint32_t qi, uint64_t rec)
         return "";
     }
     const QueueRing *r = &g_rings[qi - 1];
-    if (!r->seq || rec > r->sent_rec) {
+    if (!r->sent_valid || rec > r->sent_rec) {
         return ", not sent yet";
     }
     int64_t s = list_of_rec(r, rec);
@@ -728,12 +728,13 @@ static void list_table_log(uint32_t qi, const QueueRing *r)
         uint64_t lo = s && back < PROG_N ? r->list_rec[(s - 1) % PROG_N] + 1 : 1;
         int p = list_passed(r, s);
         uint64_t ts = r->prog_cpu ? r->prog_cpu[s % PROG_N].ts : 0;
+        bool sent = list_was_sent(r, s);
         O2N_ERR("NVN: queue %u: list %u, records %lu-%lu: %s (report slot %s, timestamp "
                 "0x%lx)%s",
                 qi + 1, s, (unsigned long)lo, (unsigned long)hi,
                 p == 1 ? "the GPU passed it" : p == 0 ? "not passed" : "not known",
                 r->prog_ok[s % PROG_N] ? "armed" : "not armed", (unsigned long)ts,
-                back == 1 ? " (not sent yet)" : "");
+                sent ? "" : " (not sent yet)");
     }
     list_fence_snapshot_log(qi, r);
 }

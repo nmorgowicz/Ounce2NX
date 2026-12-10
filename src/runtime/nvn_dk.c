@@ -4166,6 +4166,7 @@ static void ring_submit(NvnQueueHost *q)
        a stuck fence wait) brackets the fault in what was sent by now. */
     r->sent_seq = r->seq - 1;
     r->sent_rec = q->records;
+    r->sent_valid = true;
     q->submits++;
     static bool error_logged;
     if (!q->in_error && dkQueueIsInErrorState(q->q)) {
