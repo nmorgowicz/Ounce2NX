@@ -2168,15 +2168,17 @@ static uint32_t nocpu_convert(const NvnTex *t, uint64_t skip, uint64_t size)
         o2n_spin_unlock(&g_nocpu_lock);
     }
     /* Data a reclaim gave back under it reads zero now (the game may still
-       write it later). */
+       write it later). Reclaims only give back runs that read all zero, so
+       this counts bytes that read zero as the memory did. */
     uint64_t lost = o2n_nvn_lost_zero(p->mem + off, size);
     if (lost) {
         static uint32_t told;
         if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 64) {
-            O2N_ERR("NVN: a texture (format 0x%x, %dx%d, pool %u + 0x%lx, 0x%lx bytes) reads zero "
-                    "over %lu KiB that a reclaim gave back from data a finalized pool left",
-                    t->format, t->width, t->height, p->slot, (unsigned long)off,
-                    (unsigned long)size, (unsigned long)(lost >> 10));
+            O2N_INFO("NVN: a texture (format 0x%x, %dx%d, pool %u + 0x%lx, 0x%lx bytes) reads zero "
+                     "over %lu KiB that a reclaim gave back from data a finalized pool left (the "
+                     "memory read all zero before it went)",
+                     t->format, t->width, t->height, p->slot, (unsigned long)off,
+                     (unsigned long)size, (unsigned long)(lost >> 10));
         }
     }
     uint64_t k = __atomic_add_fetch(&g_nocpu_tex, 1, __ATOMIC_RELAXED);

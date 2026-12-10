@@ -141,17 +141,20 @@ uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size);
    without writing them (one title's effect textures read zero in pools made
    again over memory whose data had been given back). So the memory of a
    finalized pool the CPU could not touch stays as it is, and its whole
-   chunks that are not given back are noted here in runs, each with a hash of
-   its bytes. Only a reclaim that must find memory gives a run back
-   (o2n_gb_reclaim_kept): oldest first, if no live pool covers it, no SVC
-   holds it and its bytes are unchanged, and data a pool was made over again
-   before (reused) only for a map that failed. Not thread safe, except where
-   a function says atomics: the runtime holds a lock around these. */
+   chunks that are not given back are noted here in runs. Only a reclaim
+   that must find memory gives a run back (o2n_gb_reclaim_kept): oldest
+   first, if no live pool covers it, no SVC holds it and its bytes read all
+   zero, so nothing the game could still draw is lost (a run that is not all
+   zero may hold texture data a pool made over it later draws; a copy would
+   only cost the physical memory the give-back frees). Data a pool was made
+   over again before (reused) goes only for a map that failed. Not thread
+   safe, except where a function says atomics: the runtime holds a lock
+   around these. */
 #define O2N_GB_KEEP_MAX 2048u
 #define O2N_GB_KEEP_RUN (16u * O2N_GB_CHUNK) /* bytes of a run at most */
 
 typedef struct {
-    uint64_t addr, size, hash;
+    uint64_t addr, size;
 } O2nGbKept;
 
 typedef struct {
@@ -170,18 +173,12 @@ typedef struct {
     uint64_t *lost;
 } O2nGbKeep;
 
-/* A hash of n bytes (a multiple of 8, 8-byte aligned) for o2n_gb_keep: a
-   change of any word changes it. */
-typedef uint64_t (*O2nGbHashFn)(const void *p, size_t n);
-uint64_t o2n_gb_hash(const void *p, size_t n);
-
 /* Notes the whole chunks inside [addr, addr + size) that are not given back
-   now, in runs of at most O2N_GB_KEEP_RUN, each with hash of its bytes (the
-   caller makes sure they may be read). Runs noted before that overlap the
-   range go first: these notes replace them. When the list is full the
-   oldest runs go (their memory stays). Returns the bytes noted. */
-uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size,
-                     O2nGbHashFn hash);
+   now, in runs of at most O2N_GB_KEEP_RUN (the caller makes sure they may be
+   read). Runs noted before that overlap the range go first: these notes
+   replace them. When the list is full the oldest runs go (their memory
+   stays). Returns the bytes noted. */
+uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size);
 
 /* Forgets run i. */
 void o2n_gb_keep_remove(O2nGbKeep *k, const O2nGiveback *g, uint32_t i);
@@ -209,16 +206,21 @@ bool o2n_gb_is_lost(const O2nGbKeep *k, const O2nGiveback *g, uint64_t addr);
    inside are neither reused nor lost any more (atomics only). */
 void o2n_gb_keep_forget(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size);
 
-/* Gives back the noted run e if its bytes are unchanged: checks that it is
-   plain memory, makes it read-only, hashes it, marks its chunks given back
+/* Gives back the noted run e if its bytes read all zero: checks that it is
+   plain memory, makes it read-only, reads it, marks its chunks given back
    (and lost in k, apart from the dropped ones of o2n_gb_drop_check) and
-   unmaps it, as o2n_gb_reclaim does. O2N_RECLAIM_NOT_ZERO: its bytes changed (writable
-   again); BUSY: not plain memory now, or a chunk of it is given back;
-   FAILED: the unmap failed. The caller keeps every other user away: the
-   game's threads paused, the memory their SVCs hold and every live NVN
-   pool left out. */
+   unmaps it, as o2n_gb_reclaim does. A run that is not all zero stays as it
+   is and is forgotten: on the console a finalized pool's memory keeps its
+   bytes, and a pool made over them later may be drawn without writing them,
+   so unmapping them would lose them (a copy would only cost the physical
+   memory the give-back frees). O2N_RECLAIM_NOT_ZERO: its bytes are not all
+   zero (writable again); BUSY: not plain memory now, or a chunk of it is
+   given back; FAILED: the bytes could not be read or the unmap failed (the
+   run stays noted). The caller keeps every other user away: the game's
+   threads paused, the memory their SVCs hold and every live NVN pool left
+   out. */
 O2nReclaimResult o2n_gb_reclaim_kept(O2nGbKeep *k, O2nGiveback *g, const O2nGbKept *e,
-                                     const O2nReclaimOps *ops, O2nGbHashFn hash);
+                                     const O2nReclaimOps *ops);
 
 /* The data finalized pools left (src/runtime/nvn_dk.c), for memory reclaims
    (src/runtime/reclaim.c). The service thread notes a pool under the lock;

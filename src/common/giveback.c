@@ -276,36 +276,6 @@ uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size)
     return clear_bits(g, a, b - a);
 }
 
-/* One word into a lane: the rotate brings high bits down before the
-   multiply spreads them up (a multiply alone never moves a difference
-   down, so two flips of bit 63 would cancel). */
-static inline uint64_t hash_round(uint64_t h, uint64_t w)
-{
-    h ^= w;
-    return ((h << 29) | (h >> 35)) * 0x9E3779B97F4A7C15ull;
-}
-
-uint64_t o2n_gb_hash(const void *p, size_t n)
-{
-    const uint64_t *w = (const uint64_t *)p;
-    const uint64_t k = 0x9E3779B97F4A7C15ull;
-    uint64_t h0 = 0x243F6A8885A308D3ull, h1 = 0x13198A2E03707344ull, h2 = 0xA4093822299F31D0ull,
-             h3 = 0x082EFA98EC4E6C89ull;
-    size_t m = n / 8, i = 0;
-    for (; i + 4 <= m; i += 4) {
-        h0 = hash_round(h0, w[i]);
-        h1 = hash_round(h1, w[i + 1]);
-        h2 = hash_round(h2, w[i + 2]);
-        h3 = hash_round(h3, w[i + 3]);
-    }
-    for (; i < m; i++) {
-        h0 = hash_round(h0, w[i]);
-    }
-    uint64_t h = h0 ^ ((h1 << 17) | (h1 >> 47)) ^ ((h2 << 31) | (h2 >> 33)) ^
-                 ((h3 << 47) | (h3 >> 17)) ^ (uint64_t)n;
-    return (h ^ (h >> 29)) * k;
-}
-
 /* Sets or clears the bits of map for the whole chunks of [addr, addr + size). */
 static void map_bits(uint64_t *map, const O2nGiveback *g, uint64_t addr, uint64_t size, bool on)
 {
@@ -412,11 +382,10 @@ void o2n_gb_keep_remove(O2nGbKeep *k, const O2nGiveback *g, uint32_t i)
     k->n--;
 }
 
-uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size,
-                     O2nGbHashFn hash)
+uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t size)
 {
     uint64_t a, b, kept = 0;
-    if (!k || !hash || !span(g, addr, size, false, &a, &b)) {
+    if (!k || !span(g, addr, size, false, &a, &b)) {
         return 0;
     }
     uint64_t lo = g->base + (a << O2N_GB_SHIFT), hi = g->base + (b << O2N_GB_SHIFT);
@@ -443,7 +412,7 @@ uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t
             o2n_gb_keep_remove(k, g, 0);
         }
         uint64_t at = g->base + (i << O2N_GB_SHIFT), bytes = (j - i) << O2N_GB_SHIFT;
-        k->e[k->n++] = (O2nGbKept){at, bytes, hash((const void *)(uintptr_t)at, (size_t)bytes)};
+        k->e[k->n++] = (O2nGbKept){at, bytes};
         keep_bits(k, g, at, bytes, true);
         k->bytes += bytes;
         kept += bytes;
@@ -453,10 +422,10 @@ uint64_t o2n_gb_keep(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint64_t
 }
 
 O2nReclaimResult o2n_gb_reclaim_kept(O2nGbKeep *k, O2nGiveback *g, const O2nGbKept *e,
-                                     const O2nReclaimOps *ops, O2nGbHashFn hash)
+                                     const O2nReclaimOps *ops)
 {
     uint64_t a, b;
-    if (!ops || !hash || !e || !e->size || ((e->addr | e->size) & (O2N_GB_CHUNK - 1)) ||
+    if (!ops || !e || !e->size || ((e->addr | e->size) & (O2N_GB_CHUNK - 1)) ||
         !span(g, e->addr, e->size, false, &a, &b) || ((b - a) << O2N_GB_SHIFT) != e->size) {
         return O2N_RECLAIM_BUSY;
     }
@@ -468,9 +437,16 @@ O2nReclaimResult o2n_gb_reclaim_kept(O2nGbKeep *k, O2nGiveback *g, const O2nGbKe
     if (!ops->plain(e->addr, e->size) || ops->protect(e->addr, e->size, false)) {
         return O2N_RECLAIM_BUSY;
     }
-    if (hash((const void *)(uintptr_t)e->addr, (size_t)e->size) != e->hash) {
+    int zero = ops->all_zero((const void *)(uintptr_t)e->addr, (size_t)e->size);
+    if (zero <= 0) {
+        /* Not all zero: on the console a finalized pool's memory keeps its
+           bytes, and a pool made over them later may be drawn as they are
+           (a title's character-creation textures did). Unmapping them would
+           lose them, and a copy would only cost the physical memory the
+           give-back frees. The game uses the memory again: the caller
+           forgets the run (NOT_ZERO). Unreadable: leave it noted (FAILED). */
         ops->protect(e->addr, e->size, true);
-        return O2N_RECLAIM_NOT_ZERO;
+        return zero == 0 ? O2N_RECLAIM_NOT_ZERO : O2N_RECLAIM_FAILED;
     }
     set_bits(g, a, b - a);
     if (ops->unmap(e->addr, e->size)) {

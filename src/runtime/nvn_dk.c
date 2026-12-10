@@ -1803,13 +1803,13 @@ static uint64_t g_drop_hit_bytes;
 
 /* The data finalized pools left (o2n/giveback.h O2nGbKeep). Under
    g_keep_lock: the list. Relaxed atomics (the status line): bytes noted in
-   all, pools noted, the time the hashes took, bytes reclaims gave back, and
+   all, pools noted, bytes reclaims gave back, and
    pools made over noted data (and the bytes noted under them); pools made
    over data a reclaim gave back (and the bytes that read zero there), and
    textures that read zero there (and their bytes). */
 O2nGbKeep g_o2n_gb_keep;
 static O2nSpin g_keep_lock = O2N_SPIN_INIT;
-static uint64_t g_keep_noted, g_keep_ns, g_keep_given, g_keep_hit_bytes;
+static uint64_t g_keep_noted, g_keep_given, g_keep_hit_bytes;
 static uint32_t g_keep_pools, g_keep_hits;
 static uint64_t g_lost_hit_bytes, g_lost_tex_bytes;
 static uint32_t g_lost_hits, g_lost_tex;
@@ -1840,7 +1840,8 @@ bool o2n_nvn_gb_out(uint64_t addr)
    finalized pool left that read zero now (still given back, or mapped
    again and all zero there; the game may still write them later). A chunk
    given back between the check and the read is mapped again by the
-   exception entry and reads zero. */
+   exception entry and reads zero. Reclaims only give back runs that read
+   all zero, so this counts bytes that read zero as the memory did. */
 uint64_t o2n_nvn_lost_zero(const uint8_t *p, uint64_t size)
 {
     if (!p || !size || !__atomic_load_n(&g_gb_up, __ATOMIC_ACQUIRE) ||
@@ -1907,9 +1908,11 @@ static void gb_take_pool(uint32_t slot)
    in pools made again over memory whose data had been given back here at
    finalize (210 MiB given back with their
    data, 90 MiB of it under pools made later). So the data stays: the whole
-   chunks are noted with a hash of their bytes (o2n/giveback.h O2nGbKeep),
-   and only a reclaim that must find memory gives them back
-   (src/runtime/reclaim.c), if nothing uses or wrote them since. Without any
+   chunks are noted in runs (o2n/giveback.h O2nGbKeep), and only a reclaim
+   that must find memory gives a run back (src/runtime/reclaim.c), if
+   nothing uses it and its bytes read all zero, so nothing the game could
+   still draw is lost (one title's character-creation textures read zero
+   when data that was not zero was given back here). Without any
    of this such memory stayed in use until the game wrote over it, often
    never (one title had 162 MiB of it under no live pool when it ran out of
    memory loading a scene); now a reclaim can still take it. Not for
@@ -1931,7 +1934,7 @@ bool o2n_nvn_fin_drop_wanted(uint32_t flags, const void *mem, uint64_t size)
 }
 
 /* Notes the plain memory of [lo, hi): mapped, read-write and with no
-   attribute (the hash reads it). Lock held. */
+   attribute. Lock held. */
 static uint64_t keep_range(uint64_t lo, uint64_t hi)
 {
     uint64_t got = 0, at = lo;
@@ -1944,7 +1947,7 @@ static uint64_t keep_range(uint64_t lo, uint64_t hi)
         uint64_t end = mi.addr + mi.size < hi ? mi.addr + mi.size : hi;
         if (mi.type == 0x05 /* Normal: MapPhysicalMemory's */ && mi.perm == Perm_Rw &&
             mi.attr == 0) {
-            got += o2n_gb_keep(&g_o2n_gb_keep, &g_o2n_gb, at, end - at, o2n_gb_hash);
+            got += o2n_gb_keep(&g_o2n_gb_keep, &g_o2n_gb, at, end - at);
         }
         at = end;
     }
@@ -1987,7 +1990,6 @@ static void fin_keep(uint32_t slot)
         keep[i].lo = klo;
         keep[i].hi = khi;
     }
-    u64 t0 = armGetSystemTick();
     uint64_t got = 0, at = lo;
     o2n_spin_lock(&g_keep_lock);
     for (uint32_t i = 0; i <= nk && at < hi; i++) {
@@ -2000,7 +2002,6 @@ static void fin_keep(uint32_t slot)
         }
     }
     o2n_spin_unlock(&g_keep_lock);
-    __atomic_add_fetch(&g_keep_ns, armTicksToNs(armGetSystemTick() - t0), __ATOMIC_RELAXED);
     if (got) {
         __atomic_add_fetch(&g_keep_noted, got, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_keep_pools, 1, __ATOMIC_RELAXED);
@@ -2012,8 +2013,9 @@ static void fin_keep(uint32_t slot)
    it: counted, and the first ones logged (the sign of a game that makes
    pools again over what it left); those chunks become reused. A pool made
    over such data a reclaim gave back (o2n_gb_reclaim_kept, lost) while it is
-   still given back reads zero there: an error for each (the first 256), as
-   the game may draw it as it left it. A pool made over chunks given back
+   still given back reads zero there (only runs that read all zero are
+   given back, so the memory read zero before it went): an INFO for each
+   (the first 256). A pool made over chunks given back
    with their data otherwise (o2n_gb_drop: keyed shader code, levels a
    texture size cut) before anything wrote them reads zero there too:
    expected when the game fills the new pool itself, so only the first ones
@@ -2031,8 +2033,9 @@ void o2n_nvn_drop_check(uint32_t slot, uint32_t flags, const void *mem, uint64_t
     if (lost) {
         __atomic_add_fetch(&g_lost_hit_bytes, lost, __ATOMIC_RELAXED);
         if (__atomic_fetch_add(&g_lost_hits, 1, __ATOMIC_RELAXED) < 256) {
-            O2N_ERR("NVN: memory pool %u (0x%lx bytes, flags 0x%x) is made over %lu KiB that a "
-                    "reclaim gave back from data a finalized pool left: it reads zero there",
+            O2N_INFO("NVN: memory pool %u (0x%lx bytes, flags 0x%x) is made over %lu KiB that a "
+                    "reclaim gave back from data a finalized pool left: it reads zero there, as "
+                    "the memory did (only runs that read all zero are given back)",
                     slot, (unsigned long)size, flags, (unsigned long)(lost >> 10));
         }
     }
@@ -2150,15 +2153,14 @@ static void gb_status(void)
         runs = g_o2n_gb_keep.n;
         o2n_spin_unlock(&g_keep_lock);
         O2N_INFO_LONG("memory: finalized pools: %lu MiB of data kept now (%u runs; %lu MiB noted "
-                      "in all from %u pools, hashed in %lu ms; %lu MiB given back by reclaims; "
-                      "%lu MiB no longer noted, list full), %lu MiB under pools made later (%u "
+                      "in all from %u pools; %lu MiB given back by reclaims, only what read all "
+                      "zero; %lu MiB no longer noted, list full), %lu MiB under pools made later (%u "
                       "pools); %lu MiB they gave back while they lived left given back; game "
                       "shader code: %lu MiB given back (key table %u used, %u not kept); %lu KiB "
                       "that cut levels or shader code gave back with their data under pools made "
                       "later (%u pools)",
                       (unsigned long)(now >> 20), runs, (unsigned long)(kn >> 20),
                       __atomic_load_n(&g_keep_pools, __ATOMIC_RELAXED),
-                      (unsigned long)(__atomic_load_n(&g_keep_ns, __ATOMIC_RELAXED) / 1000000),
                       (unsigned long)(__atomic_load_n(&g_keep_given, __ATOMIC_RELAXED) >> 20),
                       (unsigned long)(pushed >> 20),
                       (unsigned long)(__atomic_load_n(&g_keep_hit_bytes, __ATOMIC_RELAXED) >> 20),

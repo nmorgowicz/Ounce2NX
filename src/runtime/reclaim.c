@@ -102,10 +102,10 @@ static struct {
        ranges), bytes given back. */
     uint64_t own_runs, own_busy, own_not_zero, own_failed, own_skipped, own_refused, own_bytes;
     /* The data finalized pools left (o2n/giveback.h O2nGbKeep): runs given
-       back, bytes, runs forgotten because their bytes changed or they are no
-       plain memory any more, failed unmaps, runs left (a live pool or an SVC
-       names them), batches that could not check them (too many pools or SVC
-       ranges) or found the list busy. */
+       back, bytes, runs forgotten because their bytes are not all zero or
+       they are no plain memory any more, failed unmaps, runs left (a live
+       pool or an SVC names them), batches that could not check them (too
+       many pools or SVC ranges) or found the list busy. */
     uint64_t kept_runs, kept_bytes, kept_changed, kept_busy, kept_failed, kept_skipped,
         kept_refused, kept_locked;
     /* Of those given back, runs the game had made a pool over again (only
@@ -537,7 +537,7 @@ static void log_scan(void)
             O2N_INFO_LONG("memory reclaim: data finalized pools left: %lu MiB given back in all "
                           "(%lu runs, %lu of them made over again before, for a map that "
                           "failed; %lu passed over because a pool was made over them again; "
-                          "%lu forgotten because their bytes changed, %lu because "
+                          "%lu forgotten as not all zero, %lu because "
                           "they are no plain memory now, %lu failed unmaps, %lu passed over in "
                           "a live pool or named by an SVC, %lu batches that could not check "
                           "them, %lu that found the list busy)",
@@ -588,12 +588,15 @@ static const O2nReclaimOps k_ops = {plain, protect, o2n_commit_svc_unmap, plain_
 /* With the game paused (batch): gives back the data finalized pools left
    (o2n/giveback.h O2nGbKeep), oldest first from run *next, until want is met
    or the time is up. A run a live pool covers or an SVC names stays noted;
-   one whose bytes changed, or that is no plain memory any more, is forgotten
-   (the game uses that memory again); a failed unmap leaves it noted. A run
-   the game made a pool over again before (o2n/giveback.h reused) goes only
-   with reused (a map failed): the game makes its pools again over what it
-   left, and such a pool would read zero. Returns 1 if runs are left to try,
-   2 if the list was busy (the service thread notes a pool), 0 if not. */
+   one whose bytes are not all zero, or that is no plain memory any more, is
+   forgotten (the game uses that memory again: on the console a finalized
+   pool's memory keeps its bytes, and a pool made over them later may be
+   drawn as they are, so unmapping them would lose them); a failed unmap
+   leaves it noted. A run the game made a pool over again before
+   (o2n/giveback.h reused) goes only with reused (a map failed): the game
+   makes its pools again over what it left, and such a pool would read zero.
+   Returns 1 if runs are left to try, 2 if the list was busy (the service
+   thread notes a pool), 0 if not. */
 static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint64_t pause_ns,
                       bool reused)
 {
@@ -617,7 +620,7 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
             i++;
             continue;
         }
-        switch (o2n_gb_reclaim_kept(k, &g_o2n_gb, &e, &k_ops, o2n_gb_hash)) {
+        switch (o2n_gb_reclaim_kept(k, &g_o2n_gb, &e, &k_ops)) {
         case O2N_RECLAIM_DONE:
             *got += e.size;
             g_stat.kept_runs++;
