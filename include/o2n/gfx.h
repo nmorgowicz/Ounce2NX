@@ -250,6 +250,11 @@ void o2n_nvn_set_op_markers(uint32_t mask);
    work and its cache flush, instead of only the GPU's front end passing it.
    Boot, before the game. */
 void o2n_nvn_set_draw_marker_flush(bool flush);
+/* game.ini ssbo_snapshot: one GPU-side copy of a bound storage buffer before
+   the first draw of a shader (nvn_snap.c), written to logs/ssbo-snapshot.bin
+   once the GPU has finished it. Boot, before the game. */
+struct O2nSsboSnapshot;
+void o2n_nvn_set_ssbo_snapshot(const struct O2nSsboSnapshot *s);
 /* gpu_bisect (o2n/bisect.h): the listed shaders and the phase length. Boot,
    before the game. */
 void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);

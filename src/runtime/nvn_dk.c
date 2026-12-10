@@ -31,6 +31,7 @@
 
 #include "nvn_priv.h"
 #include "nvn_progress.h"
+#include "nvn_snap.h"
 #include "nvn_ring.h"
 #include "nvn_shader_load.h"
 #include "nvn_stall.h"
@@ -4162,6 +4163,7 @@ static void ring_submit(NvnQueueHost *q)
     if (nvn_progress_marker_nkeys || nvn_progress_op_mask) {
         nvn_progress_marker_submitted(q);
     }
+    nvn_snap_submitted(q);
     /* From here on the list may run on the GPU: a later failed kickoff (or
        a stuck fence wait) brackets the fault in what was sent by now. */
     r->sent_seq = r->seq - 1;
@@ -4348,6 +4350,7 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     QueueRing *r = &g_rings[slot - 1];
     memset(r, 0, sizeof(*r));
     nvn_progress_queue_reset(slot - 1);
+    nvn_snap_queue_reset(slot - 1);
     memset(&q->rs, 0, sizeof(q->rs));
     if (slot >= 1 && slot <= NVN_MAX_QUEUES) {
         memset(g_push_cs[slot - 1], 0, sizeof(g_push_cs[0]));
@@ -4504,6 +4507,7 @@ static uint32_t queue_fini(uint32_t slot)
     q->cb = NULL;
     r->ring = NULL;
     nvn_progress_queue_reset(slot - 1);
+    nvn_snap_queue_reset(slot - 1);
     __atomic_store_n(&q->used, 0, __ATOMIC_RELEASE);
     return 0;
 }
@@ -7889,6 +7893,7 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
             break;
         }
         uint64_t a = r->indirect + (uint64_t)i * stride;
+        nvn_snap_before_draw(q);
         if (idx) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, a);
@@ -9392,6 +9397,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             bool up = (g_o2n_gfx.scene_upscale || g_o2n_gfx.scene_fxaa) &&
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             c0_base_instance(cb, rs, r->base_instance);
+            nvn_snap_before_draw(q);
             dkCmdBufDraw(cb, (DkPrimitive)r->prim, r->count, r->instances, r->first,
                          r->base_instance);
             nvn_progress_draw_bound(q);
@@ -9413,6 +9419,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                       scene_stretch_begin(q, r->count, r->instances, &ss);
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             c0_base_instance(cb, rs, r->base_instance);
+            nvn_snap_before_draw(q);
             dkCmdBufDrawIndexed(cb, (DkPrimitive)r->prim, r->count, r->instances, 0,
                                 r->base_vertex, r->base_instance);
             nvn_progress_draw_bound(q);
@@ -9429,6 +9436,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
     case OP_DRAW_INDIRECT: {
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
+            nvn_snap_before_draw(q);
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
             nvn_progress_draw_bound(q);
         }
@@ -9438,6 +9446,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecDrawIndirect *r = pl;
         if (draw_ready(q)) {
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
+            nvn_snap_before_draw(q);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
             nvn_progress_draw_bound(q);
         }
@@ -11030,6 +11039,7 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx)
     pass_present(w->presents);
     cap_present(w->presents);
     dd_present(w->presents);
+    nvn_snap_poll();
     big_idle(w->presents);
     __atomic_add_fetch(&g_o2n_gfx.frames, 1, __ATOMIC_RELAXED);
     uint64_t now = armGetSystemTick();

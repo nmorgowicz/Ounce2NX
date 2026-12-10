@@ -338,6 +338,12 @@ typedef struct {
 typedef struct {
     uint64_t key;
 } O2nDrawMarker;
+/* One diagnostic storage buffer snapshot (nvn_snap.c). */
+#define O2N_SSBO_SNAPSHOT_MAX (1u << 20)
+typedef struct O2nSsboSnapshot {
+    uint64_t key, after;
+    uint32_t stage, slot, bytes; /* stage: NVN 0 vertex, 1 fragment */
+} O2nSsboSnapshot;
 
 typedef struct {
     uint64_t key;
@@ -606,6 +612,12 @@ typedef struct {
        instead of only the front end passing it. Off by default: a flush per
        marker costs GPU time. */
     bool draw_marker_flush;
+    /* ssbo_snapshot = <key> <vertex|fragment> <slot> <bytes> [after <present>]:
+       one GPU-side copy of that bound storage buffer, ordered just before the
+       first draw using the shader (bytes == 0: none); a malformed or repeated
+       line refuses boot. */
+    O2nSsboSnapshot ssbo_snapshot;
+    uint32_t ssbo_snapshot_bad_line;
     /* Diagnostic replay operations to mark, selected by game.ini op_marker. */
     uint32_t op_marker, op_marker_bad_line;
     /* upscale = <group> [<value>]: the option group of the game's

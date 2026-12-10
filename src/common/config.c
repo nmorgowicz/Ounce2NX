@@ -340,6 +340,70 @@ static bool parse_draw_marker(const O2nGameInfo *gi, const char *v, O2nDrawMarke
     return true;
 }
 
+/* "ssbo_snapshot = <key> <vertex|fragment> <slot 0-15> <bytes> [after <present>]":
+   one diagnostic copy of a storage buffer, taken on the GPU just before the
+   first draw whose program has the shader key (from the game's present
+   `after` on). */
+static bool parse_ssbo_snapshot(const char *v, O2nSsboSnapshot *s)
+{
+    const char *e;
+    char *end;
+    if (!parse_key16(v, &s->key, &e) || (*e != ' ' && *e != '\t')) {
+        return false;
+    }
+    while (*e == ' ' || *e == '\t') {
+        e++;
+    }
+    if (strncmp(e, "fragment", 8) == 0 && (e[8] == ' ' || e[8] == '\t')) {
+        s->stage = 1;
+        e += 8;
+    } else if (strncmp(e, "vertex", 6) == 0 && (e[6] == ' ' || e[6] == '\t')) {
+        s->stage = 0;
+        e += 6;
+    } else {
+        return false;
+    }
+    unsigned long n[2];
+    for (int i = 0; i < 2; i++) {
+        while (*e == ' ' || *e == '\t') {
+            e++;
+        }
+        if (*e < '0' || *e > '9') {
+            return false;
+        }
+        n[i] = strtoul(e, &end, 10);
+        e = end;
+    }
+    if (n[0] > 15 || n[1] < 4 || n[1] > O2N_SSBO_SNAPSHOT_MAX || n[1] % 4) {
+        return false;
+    }
+    s->slot = (uint32_t)n[0];
+    s->bytes = (uint32_t)n[1];
+    s->after = 0;
+    while (*e == ' ' || *e == '\t') {
+        e++;
+    }
+    if (*e == 0) {
+        return true;
+    }
+    if (strncmp(e, "after", 5) != 0 || (e[5] != ' ' && e[5] != '\t')) {
+        return false;
+    }
+    e += 5;
+    while (*e == ' ' || *e == '\t') {
+        e++;
+    }
+    if (*e < '0' || *e > '9') {
+        return false;
+    }
+    s->after = strtoull(e, &end, 10);
+    e = end;
+    while (*e == ' ' || *e == '\t') {
+        e++;
+    }
+    return *e == 0;
+}
+
 
 /* The option named by the first n bytes of v: its index + 1, 0 if none. */
 static uint32_t option_ref(const O2nGameInfo *gi, const char *v, size_t n)
@@ -1361,6 +1425,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->draw_marker_flush = i == 1;
             } else if (!gi->draw_marker_bad_line) {
                 gi->draw_marker_bad_line = lineno;
+            }
+        } else if (strcmp(key, "ssbo_snapshot") == 0) {
+            if (gi->ssbo_snapshot.bytes || !parse_ssbo_snapshot(val, &gi->ssbo_snapshot)) {
+                memset(&gi->ssbo_snapshot, 0, sizeof(gi->ssbo_snapshot));
+                if (!gi->ssbo_snapshot_bad_line) {
+                    gi->ssbo_snapshot_bad_line = lineno;
+                }
             }
         } else if (strcmp(key, "stall_dump") == 0) {
             if (gi->stall_dump_count < O2N_PEEK_MAX &&

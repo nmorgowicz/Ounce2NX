@@ -1335,6 +1335,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "lines",
              O2N_GAME_INFO_NAME, gi->draw_marker_bad_line, O2N_DRAW_MARKER_MAX);
     }
+    if (gi->ssbo_snapshot_bad_line) {
+        FAIL("%s line %u: ssbo_snapshot must be '<key> <vertex|fragment> <slot 0-15> <bytes: a "
+             "multiple of 4, at most %u> [after <present>]', once",
+             O2N_GAME_INFO_NAME, gi->ssbo_snapshot_bad_line, O2N_SSBO_SNAPSHOT_MAX);
+    }
     if (gi->op_marker_bad_line) {
         FAIL("%s line %u: op_marker must be a comma-separated subset of barrier,counter,program",
              O2N_GAME_INFO_NAME, gi->op_marker_bad_line);
@@ -2032,6 +2037,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      "flush (game.ini draw_marker_flush)",
                      O2N_GAME_INFO_NAME);
             o2n_nvn_set_draw_marker_flush(true);
+        }
+        if (gi->ssbo_snapshot.bytes) {
+            const O2nSsboSnapshot *s = &gi->ssbo_snapshot;
+            O2N_INFO("%s: one GPU snapshot of %s storage buffer slot %u (%u bytes) before the "
+                     "first draw of shader %016lx%s (game.ini ssbo_snapshot)",
+                     O2N_GAME_INFO_NAME, s->stage ? "fragment" : "vertex", s->slot, s->bytes,
+                     (unsigned long)s->key, s->after ? " from a later present" : "");
+            o2n_nvn_set_ssbo_snapshot(s);
         }
     }
     if (gi->timestamps == O2N_TS_RAW) {
