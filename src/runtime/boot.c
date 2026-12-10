@@ -1300,6 +1300,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_barrier_l2 must be on, off or alternate", O2N_GAME_INFO_NAME,
              gi->barrier_l2_bad_line);
     }
+    if (gi->sync_trace_bad_line) {
+        FAIL("%s line %u: sync_trace must be on or off", O2N_GAME_INFO_NAME,
+             gi->sync_trace_bad_line);
+    }
     if (gi->bind_cache_bad_line) {
         FAIL("%s line %u: gpu_bind_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
              gi->bind_cache_bad_line);
@@ -1951,6 +1955,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_stall_set_samples(gi->stall_sample_s[0], gi->stall_sample_s[1]);
     o2n_nvn_set_discard_pool(gi->nvn_discard_pool);
     o2n_nvn_set_barrier_l2(gi->barrier_l2);
+    o2n_nvn_set_sync_trace(gi->sync_trace != 0);
     o2n_nvn_set_bind_cache(gi->bind_cache);
     if (gi->bind_cache != O2N_BIND_CACHE_OFF) {
         O2N_INFO("%s: draws send only the graphics bindings that changed%s (gpu_bind_cache %s)",
@@ -2089,6 +2094,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                  O2N_GAME_INFO_NAME,
                  gi->barrier_l2 == O2N_BARRIER_L2_ON ? "" : ", in turns (alternate)",
                  gi->barrier_l2 == O2N_BARRIER_L2_ON ? "on" : "alternate");
+    }
+    if (gi->sync_trace) {
+        O2N_INFO("%s: bounded NVN sync wait/generation trace is enabled for stall reports "
+                 "(sync_trace)",
+                 O2N_GAME_INFO_NAME);
     }
     if (gi->nvn_discard_pool) {
         O2N_INFO("%s: NVN pool %u discards textures that are not render targets (a diagnostic: "

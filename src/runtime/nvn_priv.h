@@ -509,18 +509,15 @@ typedef struct {
     uint32_t used;
     uint32_t state;   /* 0 never fenced, 1 fence submitted */
     DkFence fence;
-    /* Fences of this sync queued by game threads, and of those the ones
-       the service thread has run (queued queue work, NvnPost). */
+    uint32_t generation; /* service-thread generation of the current fence */
+    /* Fences of this sync queued by game threads, and of those the
+       service thread has run (queued queue work, NvnPost). */
     uint32_t posted, done;
-    /* Where the last fence of this sync and the last wait on it went
-       (nvn_dk.c): a stall report names the fence each stuck wait is on. */
-    uint8_t sig_queue, wait_queue; /* 0 none, else the queue's slot */
-    uint8_t sig_kind;              /* 0 none, 1 a command buffer's fence, 2 a queue fence */
-    /* A wait that arrived while the sync had no fence yet (nvn_dk.c): bit
-       1 << (queue slot - 1) per queue still to be made to wait. Only the
-       service thread touches it. */
+    /* Where the last fence of this sync and the last wait on it went. */
+    uint8_t sig_queue, wait_queue;
+    uint8_t sig_kind; /* 0 none, 1 command-buffer fence, 2 queue fence */
     uint8_t wait_pending;
-    uint64_t sig_rec, wait_rec;    /* the queue's record counts there */
+    uint64_t sig_rec, wait_rec;
 } NvnSyncHost;
 
 /* What a translated shader binds, from the shader pack. */

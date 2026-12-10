@@ -86,7 +86,9 @@ new title needed):
 - memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
 - settings defaults: `render`, `dynamic_floor`, `texture_size` and the
   like, as in `config/settings.ini.example`;
-- patches, options, scene sizes, shader swaps and GPU switches.
+- patches, options, scene sizes, shader swaps and GPU switches, including
+  diagnostic `sync_trace = on | off` (off by default; adds bounded wait/fence
+  generation details to stall reports).
 
 The profiles in `games/` show them in use, each with a comment.
 

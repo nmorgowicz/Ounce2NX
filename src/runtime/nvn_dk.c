@@ -38,6 +38,7 @@
 #include "nvn_drawdump.h"
 #include "nvn_flight.h"
 #include "nvn_work.h"
+#include "nvn_sync_trace.h"
 
 const uint8_t k_dk_stage[NVN_STAGES] = {DkStage_Vertex,   DkStage_Fragment, DkStage_Geometry,
                                         DkStage_TessCtrl, DkStage_TessEval, DkStage_Compute};
@@ -93,6 +94,75 @@ static O2nSlab g_arena;
 static bool g_arena_up;
 static uint64_t g_arena_size;
 uint32_t g_dk_errors;
+static bool g_sync_trace_enabled;
+static O2nSyncTraceHistory g_sync_trace;
+
+static void sync_trace_signal(uint32_t sync, NvnSyncHost *sy, uint32_t queue, uint32_t kind,
+                              uint64_t rec, uint32_t submit, uint32_t status)
+{
+    o2n_sync_trace_signal(&g_sync_trace, g_sync_trace_enabled, sync, &sy->generation,
+                          queue, kind, rec, submit, status);
+    __atomic_store_n(&sy->state, 1, __ATOMIC_RELEASE);
+    sy->sig_queue = (uint8_t)queue;
+    sy->sig_kind = (uint8_t)kind;
+    sy->sig_rec = rec;
+}
+
+static O2nSyncTraceEntry *sync_trace_wait(uint32_t sync, NvnSyncHost *sy, uint32_t queue,
+                                          uint64_t rec, uint32_t submit, uint32_t status,
+                                          uint32_t type)
+{
+    bool fenced = __atomic_load_n(&sy->state, __ATOMIC_ACQUIRE) == 1;
+    return o2n_sync_trace_wait(&g_sync_trace, g_sync_trace_enabled, sync,
+                               fenced ? sy->generation : 0, fenced ? sy->sig_queue : 0,
+                               fenced ? sy->sig_kind : 0, fenced ? sy->sig_rec : 0, queue, rec,
+                               submit, status, type);
+}
+
+static void sync_trace_submitted(const NvnQueueHost *q)
+{
+    o2n_sync_trace_submitted(&g_sync_trace, g_sync_trace_enabled,
+                             (uint32_t)(q - g_nvn.queues) + 1, (uint32_t)q->submits + 1);
+}
+
+static void sync_trace_dump(void)
+{
+    if (!g_sync_trace_enabled) {
+        return;
+    }
+    uint32_t count = o2n_sync_trace_count(&g_sync_trace);
+    for (uint32_t i = 0; i < count; i++) {
+        const O2nSyncTraceEntry *t = o2n_sync_trace_at(&g_sync_trace, i);
+        if (!t) {
+            continue;
+        }
+        if (t->type == O2N_SYNC_TR_SIGNAL) {
+            O2N_INFO("stall: NVN sync trace #%u sync %u signal gen %u q%u rec %lu kind %u %s",
+                     t->id, t->sync, t->generation, t->queue, (unsigned long)t->rec,
+                     t->producer_kind, t->status == O2N_SYNC_TR_SUBMITTED ? "submitted" :
+                     t->status == O2N_SYNC_TR_SIGNAL_FLUSHED ? "flush attempted" : "queued");
+        } else {
+            const char *type = t->type == O2N_SYNC_TR_DEFERRED ? "deferred" :
+                               t->type == O2N_SYNC_TR_CPU_WAIT ? "CPU-wait" : "wait";
+            const char *status = t->status == O2N_SYNC_TR_SUBMITTED ? "submitted" :
+                                 t->status == O2N_SYNC_TR_QUEUE_APPENDED ? "queue-appended" :
+                                 t->status == O2N_SYNC_TR_LIST_WAIT_DEFERRED
+                                     ? "list-submitted; wait deferred" :
+                                 t->status == O2N_SYNC_TR_API_WAIT_PENDING ? "API wait pending" :
+                                 t->status == O2N_SYNC_TR_CPU_ACTIVE ? "CPU wait active" :
+                                 t->status == O2N_SYNC_TR_CPU_SIGNALED ? "CPU wait signaled" :
+                                 t->status == O2N_SYNC_TR_CPU_TIMEOUT ? "CPU wait timed out" :
+                                 t->status == O2N_SYNC_TR_CPU_FAILED ? "CPU wait failed" :
+                                 "not-submitted";
+            O2N_INFO("stall: NVN sync trace #%u sync %u %s q%u rec %lu submit %u fence gen %u%s "
+                     "producer q%u rec %lu kind %u wait %s%s",
+                     t->id, t->sync, type, t->queue, (unsigned long)t->rec, t->submit,
+                     t->generation, t->generation ? "" : " (never-fenced)", t->producer_queue,
+                     (unsigned long)t->producer_rec, t->producer_kind, status,
+                     t->reused ? "; fence re-used later, target uncertain" : "");
+        }
+    }
+}
 
 static uint64_t g_ring_rec_lo[NVN_MAX_QUEUES];
 
@@ -4169,6 +4239,7 @@ static void ring_submit(NvnQueueHost *q)
     r->sent_seq = r->seq - 1;
     r->sent_rec = q->records;
     r->sent_valid = true;
+    sync_trace_submitted(q);
     q->submits++;
     static bool error_logged;
     if (!q->in_error && dkQueueIsInErrorState(q->q)) {
@@ -5800,6 +5871,11 @@ void o2n_nvn_set_barrier_l2(uint32_t mode)
 {
     g_barrier_l2_mode = mode;
     g_barrier_l2 = mode != O2N_BARRIER_L2_OFF;
+}
+
+void o2n_nvn_set_sync_trace(bool on)
+{
+    g_sync_trace_enabled = on;
 }
 
 /* A game barrier, as the Switch 1 driver sends it: the L2 cache is flushed
@@ -9007,6 +9083,8 @@ static void sync_pending_waits_run(NvnSyncHost *h)
         h->wait_pending &= h->wait_pending - 1;
         DkQueue wq = g_nvn.queues[qi].q;
         if (wq) {
+            sync_trace_wait((uint32_t)(h - g_nvn.syncs) + 1, h, qi + 1, h->wait_rec, 0,
+                            O2N_SYNC_TR_QUEUE_APPENDED, O2N_SYNC_TR_DEFERRED);
             dkQueueWaitFence(wq, &h->fence);
         }
     }
@@ -9514,11 +9592,10 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         const RecWords *r = pl;
         uint32_t s = r->words[0];
         if (s && s <= NVN_MAX_SYNCS) {
-            dkCmdBufSignalFence(cb, &g_nvn.syncs[s - 1].fence, true);
-            __atomic_store_n(&g_nvn.syncs[s - 1].state, 1, __ATOMIC_RELEASE);
-            g_nvn.syncs[s - 1].sig_queue = (uint8_t)(q - g_nvn.queues) + 1;
-            g_nvn.syncs[s - 1].sig_kind = 1;
-            g_nvn.syncs[s - 1].sig_rec = q->records;
+            NvnSyncHost *sy = &g_nvn.syncs[s - 1];
+            dkCmdBufSignalFence(cb, &sy->fence, true);
+            sync_trace_signal(s, sy, (uint32_t)(q - g_nvn.queues) + 1, 1, q->records,
+                              (uint32_t)q->submits + 1, 0);
         }
         break;
     }
@@ -9527,23 +9604,21 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         uint32_t s = r->words[0];
         if (s && s <= NVN_MAX_SYNCS) {
             NvnSyncHost *sy = &g_nvn.syncs[s - 1];
-            sy->wait_queue = (uint8_t)(q - g_nvn.queues) + 1;
+            uint32_t qi = (uint32_t)(q - g_nvn.queues) + 1;
+            sy->wait_queue = (uint8_t)qi;
             sy->wait_rec = q->records;
-            if (__atomic_load_n(&sy->state, __ATOMIC_ACQUIRE) == 1) {
+            bool fenced = __atomic_load_n(&sy->state, __ATOMIC_ACQUIRE) == 1;
+            sync_trace_wait(s, sy, qi, q->records, (uint32_t)q->submits + 1,
+                            O2N_SYNC_TR_NOT_SUBMITTED, O2N_SYNC_TR_WAIT);
+            if (fenced) {
                 dkCmdBufWaitFence(cb, &sy->fence);
             } else {
-                /* No fence yet: deko3d reads the fence's value only when it
-                   reaches this control command (at the submit), and a fence
-                   that no signal made yet would wait for nothing, so a wait
-                   here cannot name it. The queue is made to wait at the
-                   fence instead (sync_pending_waits_run); work already sent
-                   by then ran without the wait, so ordering may be lost. */
                 sy->wait_pending |= (uint8_t)(1u << (q - g_nvn.queues));
                 static uint32_t lines;
                 if (lines++ < 16) {
                     O2N_ERR("NVN: wait on sync %u from queue %u arrived before the sync was "
                             "fenced; the GPU wait is deferred until the fence is signaled",
-                            s, sy->wait_queue);
+                            s, qi);
                 }
             }
         }
@@ -11127,15 +11202,22 @@ static uint32_t sync_poll(uint32_t slot, uint64_t ns)
     }
     NvnSyncHost *s = &g_nvn.syncs[slot - 1];
     uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
-    if (st == 0) {
-        ONCE("NVN: a wait on a sync that was never fenced returns signalled (unverified NVN "
-             "behaviour)");
+    if (st == 0 || st == 2) {
+        sync_trace_wait(slot, s, 0, 0, 0, O2N_SYNC_TR_CPU_SIGNALED, O2N_SYNC_TR_CPU_WAIT);
+        if (st == 0) {
+            ONCE("NVN: a wait on a sync that was never fenced returns signalled (unverified NVN "
+                 "behaviour)");
+        }
         return NVN_SYNC_ALREADY_SIGNALED;
     }
-    if (st == 2) {
-        return NVN_SYNC_ALREADY_SIGNALED;
-    }
+    O2nSyncTraceEntry *t =
+        sync_trace_wait(slot, s, 0, 0, 0, O2N_SYNC_TR_CPU_ACTIVE, O2N_SYNC_TR_CPU_WAIT);
     DkResult r = dkFenceWait(&s->fence, (int64_t)ns);
+    if (t && t->id) {
+        t->status = r == DkResult_Success ? O2N_SYNC_TR_CPU_SIGNALED
+                   : r == DkResult_Timeout ? O2N_SYNC_TR_CPU_TIMEOUT
+                                           : O2N_SYNC_TR_CPU_FAILED;
+    }
     if (r == DkResult_Success) {
         return NVN_SYNC_ALREADY_SIGNALED;
     }
@@ -13527,6 +13609,7 @@ uint32_t o2n_nvn_health(void *ctx)
     line[len] = 0;
     O2N_INFO("stall: NVN syncs: %u fenced, %u not passed by the GPU%s%s", fenced, open,
              open ? ":" : "", line);
+    sync_trace_dump();
     O2N_INFO("stall: %u deko3d error(s) so far", g_dk_errors);
     /* Only in a stall (no game present for 10 s), not at the timed samples
        of a game that runs. */
@@ -13971,33 +14054,27 @@ static uint32_t service_call(NvnCall *c)
         if (qok && g_nvn.queues[q - 1].q && s && s <= NVN_MAX_SYNCS) {
             NvnSyncHost *sy = &g_nvn.syncs[s - 1];
             dkQueueSignalFence(g_nvn.queues[q - 1].q, &sy->fence, true);
-            /* dkQueueSignalFence only writes into the queue's own command
-               buffer; until a flush sends it, a CPU wait on the fence never
-               ends. nvnQueueFlush does nothing here (every submit flushes),
-               so the fence is sent now. */
             queue_flush(g_nvn.queues[q - 1].q);
-            __atomic_store_n(&sy->state, 1, __ATOMIC_RELEASE);
-            sy->sig_queue = (uint8_t)q;
-            sy->sig_kind = 2;
-            sy->sig_rec = g_nvn.queues[q - 1].records;
+            sync_trace_signal(s, sy, q, 2, g_nvn.queues[q - 1].records, 0,
+                              O2N_SYNC_TR_SIGNAL_FLUSHED);
             sync_pending_waits_run(sy);
         }
         break;
     }
     case NC_SYNC_SIGNAL: {
-        /* A sync for work the runtime finished on the CPU side (a movie
-           frame written with NC_TEXELS, which waited for the queue): a fence
-           on the first live queue, after that copy. */
         uint32_t s = (uint32_t)c->a[0];
-        DkQueue fq = NULL;
-        for (uint32_t i = 0; i < NVN_MAX_QUEUES && !fq; i++) {
-            fq = g_nvn.queues[i].q;
+        uint32_t fqueue = 0;
+        for (uint32_t i = 0; i < NVN_MAX_QUEUES && !fqueue; i++) {
+            if (g_nvn.queues[i].q) {
+                fqueue = i + 1;
+            }
         }
-        if (fq && s && s <= NVN_MAX_SYNCS) {
+        if (fqueue && s && s <= NVN_MAX_SYNCS) {
             NvnSyncHost *sy = &g_nvn.syncs[s - 1];
-            dkQueueSignalFence(fq, &sy->fence, true);
-            queue_flush(fq); /* sent now, as for NC_QUEUE_FENCE */
-            __atomic_store_n(&sy->state, 1, __ATOMIC_RELEASE);
+            dkQueueSignalFence(g_nvn.queues[fqueue - 1].q, &sy->fence, true);
+            queue_flush(g_nvn.queues[fqueue - 1].q);
+            sync_trace_signal(s, sy, fqueue, 2, g_nvn.queues[fqueue - 1].records, 0,
+                              O2N_SYNC_TR_SIGNAL_FLUSHED);
             sync_pending_waits_run(sy);
         } else {
             r = k_fail;
@@ -14008,14 +14085,16 @@ static uint32_t service_call(NvnCall *c)
         uint32_t s = (uint32_t)c->a[1];
         if (qok && g_nvn.queues[q - 1].q && s && s <= NVN_MAX_SYNCS) {
             NvnSyncHost *sy = &g_nvn.syncs[s - 1];
+            NvnQueueHost *wq = &g_nvn.queues[q - 1];
             sy->wait_queue = (uint8_t)q;
-            sy->wait_rec = g_nvn.queues[q - 1].records;
-            if (__atomic_load_n(&sy->state, __ATOMIC_ACQUIRE) == 1) {
-                dkQueueWaitFence(g_nvn.queues[q - 1].q, &sy->fence);
+            sy->wait_rec = wq->records;
+            bool fenced = __atomic_load_n(&sy->state, __ATOMIC_ACQUIRE) == 1;
+            sync_trace_wait(s, sy, q, wq->records, 0,
+                            fenced ? O2N_SYNC_TR_QUEUE_APPENDED : O2N_SYNC_TR_API_WAIT_PENDING,
+                            O2N_SYNC_TR_WAIT);
+            if (fenced) {
+                dkQueueWaitFence(wq->q, &sy->fence);
             } else {
-                /* No fence yet: there is nothing to wait on (nvn_dk.c
-                   OP_WAIT). The queue is made to wait at the fence instead;
-                   work queued before then ran without the wait. */
                 sy->wait_pending |= (uint8_t)(1u << (q - 1));
                 static uint32_t lines;
                 if (lines++ < 16) {

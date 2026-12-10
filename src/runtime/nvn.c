@@ -2542,6 +2542,7 @@ static bool nvnSyncInitialize(NvnSync *s, void *d)
     }
     NvnSyncHost *h = &g_nvn.syncs[slot - 1];
     h->state = 0;
+    /* generation remains monotonic when this slot is finalized and reused. */
     h->sig_queue = h->wait_queue = h->sig_kind = 0;
     h->wait_pending = 0;
     h->sig_rec = h->wait_rec = 0;

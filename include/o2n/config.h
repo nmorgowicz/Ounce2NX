@@ -439,6 +439,10 @@ typedef struct {
        refuses. */
     uint32_t nvn_discard_pool;
     uint32_t nvn_discard_bad_line;
+    /* sync_trace = on | off: bounded sync producer/wait generations printed
+       in a stall report. Off by default; invalid values set sync_trace_bad_line. */
+    uint32_t sync_trace;
+    uint32_t sync_trace_bad_line;
     /* gpu_barrier_l2 = off | on | alternate: whether a game barrier that
        invalidates texture or shader caches also flushes and invalidates the
        GPU's L2 cache (O2N_BARRIER_L2_*). off, the default, is what the

@@ -1181,6 +1181,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->nvn_discard_bad_line) {
                 gi->nvn_discard_bad_line = lineno;
             }
+        } else if (strcmp(key, "sync_trace") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->sync_trace = (uint32_t)i2;
+            } else if (!gi->sync_trace_bad_line) {
+                gi->sync_trace_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_barrier_l2") == 0) {
             static const char *const k_l2[] = {"off", "on", "alternate"};
             int i2 = lookup(val, k_l2, 3);

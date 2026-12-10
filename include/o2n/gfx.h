@@ -211,6 +211,8 @@ void o2n_nvn_live_setup(uint32_t rw, uint32_t rh, uint32_t fw, uint32_t fh, uint
 /* nvn_discard_pool (o2n/config.h): the pool slot whose textures that are not
    render targets are discarded, 0 for none. Boot, before the game. */
 void o2n_nvn_set_discard_pool(uint32_t slot);
+/* game.ini sync_trace: retain bounded NVN wait/fence generations for stalls. */
+void o2n_nvn_set_sync_trace(bool on);
 
 /* gpu_barrier_l2 (o2n/config.h, O2N_BARRIER_L2_*). Boot, before the game. */
 void o2n_nvn_set_barrier_l2(uint32_t mode);
