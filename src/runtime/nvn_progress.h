@@ -41,9 +41,25 @@ static inline bool nvn_prog_has(const NvnReplayState *rs, uint64_t k)
     return false;
 }
 
+/* Draw command values are supplied only from real replayed draws. The marker
+   takes its bounded state snapshot only after a shader key matches. */
+enum {
+    NVN_MARK_DRAW_ARRAYS = 1,
+    NVN_MARK_DRAW_INDEXED,
+    NVN_MARK_DRAW_INDIRECT,
+    NVN_MARK_DRAW_INDEXED_INDIRECT
+};
+typedef struct {
+    uint32_t kind, prim, first, count, index_type;
+    int32_t base_vertex;
+    uint32_t instance_first, instance_count;
+    uint64_t index_addr, indirect_addr;
+} NvnDrawMarkerArgs;
+
 /* Out of line, with markers set: a fence after the draw for each key the
    draw's program has. */
-void nvn_progress_marker_bound(NvnQueueHost *q, const NvnReplayState *rs);
+void nvn_progress_marker_bound(NvnQueueHost *q, const NvnReplayState *rs,
+                               const NvnDrawMarkerArgs *args);
 
 /* At each submit (nvn_dk.c ring_submit), after the list is flushed and before
    the list's sequence is published: the list's fences move to submitted. With
@@ -65,12 +81,17 @@ void nvn_progress_marker_report(void);
 bool nvn_progress_marker_bracket(uint32_t qi, uint64_t *done_rec);
 
 /* After each real draw. */
-static inline __attribute__((always_inline)) void nvn_progress_draw_bound(NvnQueueHost *q)
+static inline __attribute__((always_inline)) void nvn_progress_draw_bound(
+    NvnQueueHost *q, uint32_t kind, uint32_t prim, uint32_t first, uint32_t count,
+    uint32_t index_type, int32_t base_vertex, uint32_t instance_first,
+    uint32_t instance_count, uint64_t index_addr, uint64_t indirect_addr)
 {
     if (!nvn_progress_marker_nkeys) {
         return;
     }
-    nvn_progress_marker_bound(q, &q->rs);
+    const NvnDrawMarkerArgs args = {kind, prim, first, count, index_type, base_vertex,
+                                    instance_first, instance_count, index_addr, indirect_addr};
+    nvn_progress_marker_bound(q, &q->rs, &args);
 }
 
 /* Out of line, with markers set: a fence after a compute dispatch whose

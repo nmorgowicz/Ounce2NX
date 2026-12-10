@@ -620,7 +620,9 @@ typedef struct {
     uint32_t cprog;          /* bound compute program slot (its own bind point) */
     uint32_t dirty;          /* NVN_DIRTY_*: bindings to redo before the next draw/dispatch */
     uint64_t tex_pool[2];    /* last texture/sampler descriptor sets: addr, count (for */
-    uint64_t samp_pool[2];   /* a dispatch on the big-scratch queue) */
+    uint64_t samp_pool[2];
+    uint64_t vbuf_size[16];
+    /* Sizes of bound vertex buffers, copied into keyed draw markers. */
     DkViewport vp[16];
     DkRasterizerState rast;
     uint32_t rast_discard;

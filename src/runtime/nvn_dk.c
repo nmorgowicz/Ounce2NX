@@ -8042,7 +8042,8 @@ static void multi_draw_count(NvnQueueHost *q, const RecMultiDraw *r)
         } else {
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, a);
         }
-        nvn_progress_draw_bound(q);
+        nvn_progress_draw_bound(q, idx ? NVN_MARK_DRAW_INDEXED_INDIRECT : NVN_MARK_DRAW_INDIRECT,
+                                r->prim, 0, 0, r->type, 0, 0, 0, idx ? r->ib : 0, a);
     }
 }
 
@@ -9420,6 +9421,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         DkBufExtents e = {r->addr, (uint32_t)r->size};
         if (r->slot < 16) {
             dkCmdBufBindVtxBuffers(cb, r->slot, &e, 1);
+            rs->vbuf_size[r->slot] = e.size;
         }
         break;
     }
@@ -9544,7 +9546,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             nvn_snap_before_draw(q);
             dkCmdBufDraw(cb, (DkPrimitive)r->prim, r->count, r->instances, r->first,
                          r->base_instance);
-            nvn_progress_draw_bound(q);
+            nvn_progress_draw_bound(q, NVN_MARK_DRAW_ARRAYS, r->prim, r->first, r->count,
+                                    ~0u, 0, r->base_instance, r->instances, 0, 0);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -9566,7 +9569,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             nvn_snap_before_draw(q);
             dkCmdBufDrawIndexed(cb, (DkPrimitive)r->prim, r->count, r->instances, 0,
                                 r->base_vertex, r->base_instance);
-            nvn_progress_draw_bound(q);
+            nvn_progress_draw_bound(q, NVN_MARK_DRAW_INDEXED, r->prim, 0, r->count, r->type,
+                                    r->base_vertex, r->base_instance, r->instances, r->ib, 0);
             vp_scene_draw(&rs->vp[0]);
             if (up) {
                 scene_stretch_end(q, &ss);
@@ -9582,7 +9586,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         if (draw_ready(q)) {
             nvn_snap_before_draw(q);
             dkCmdBufDrawIndirect(cb, (DkPrimitive)r->prim, r->indirect);
-            nvn_progress_draw_bound(q);
+            nvn_progress_draw_bound(q, NVN_MARK_DRAW_INDIRECT, r->prim, 0, 0, ~0u, 0, 0, 0, 0,
+                                    r->indirect);
         }
         break;
     }
@@ -9592,7 +9597,8 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             dkCmdBufBindIdxBuffer(cb, (DkIdxFormat)r->type, r->ib);
             nvn_snap_before_draw(q);
             dkCmdBufDrawIndexedIndirect(cb, (DkPrimitive)r->prim, r->indirect);
-            nvn_progress_draw_bound(q);
+            nvn_progress_draw_bound(q, NVN_MARK_DRAW_INDEXED_INDIRECT, r->prim, 0, 0, r->type,
+                                    0, 0, 0, r->ib, r->indirect);
         }
         break;
     }

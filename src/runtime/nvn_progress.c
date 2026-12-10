@@ -3,6 +3,7 @@
 #include <deko3d.h>
 #include <stdint.h>
 
+#include <string.h>
 #include "o2n/config.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
@@ -15,13 +16,26 @@
    own a reusable fence. */
 #define DRAW_MARKER_RING 16384u
 typedef struct {
+    uint32_t has_draw, kind, prim, first, count, index_type;
+    int32_t base_vertex;
+    uint32_t instance_first, instance_count, indirect_n;
+    uint64_t index_addr, index_bytes, indirect_addr;
+    uint32_t indirect_words[5];
+    uint32_t vp_bits[4], rt_w, rt_h;
+    int32_t sc_x, sc_y;
+    uint32_t sc_w, sc_h;
+    uint64_t vbuf_size[16];
+} DrawMarkerDetails;
+typedef struct {
     DkFence fence;
     uint64_t record, key, seq;
     uint32_t queue, op, aux;
+    DrawMarkerDetails draw;
     volatile uint32_t state; /* 0 free, 1 in current list, 2 submitted, 3 completed, 4 polling */
 } DrawMarker;
 static DrawMarker g_draw_marker_ring[DRAW_MARKER_RING];
 static NvnMarkerObservation g_replay_observed[NVN_MAX_QUEUES];
+static DrawMarkerDetails g_draw_marker_last_draw[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_record[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_key[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_ticks[NVN_MAX_QUEUES];
@@ -48,6 +62,7 @@ void nvn_progress_queue_reset(uint32_t qi)
             __atomic_store_n(&g_draw_marker_ring[i].state, 0, __ATOMIC_RELEASE);
         }
     }
+    memset(&g_draw_marker_last_draw[qi], 0, sizeof(g_draw_marker_last_draw[qi]));
     nvn_marker_observation_reset(&g_replay_observed[qi]);
     g_draw_marker_last_record[qi] = 0;
     g_draw_marker_last_key[qi] = 0;
@@ -91,6 +106,7 @@ static void draw_marker_poll(uint32_t i, bool replay_poll)
             __atomic_store_n(&g_draw_marker_last_key[qi], m->key, __ATOMIC_RELAXED);
             __atomic_store_n(&g_draw_marker_last_op[qi], m->op, __ATOMIC_RELAXED);
             __atomic_store_n(&g_draw_marker_last_ticks[qi], ticks, __ATOMIC_RELAXED);
+            g_draw_marker_last_draw[qi] = m->draw;
             __atomic_store_n(&g_draw_marker_last_seq[qi], m->seq, __ATOMIC_RELEASE);
         }
         if (qi < NVN_MAX_QUEUES) {
@@ -106,10 +122,65 @@ static void draw_marker_poll(uint32_t i, bool replay_poll)
     }
 }
 
+/* Snapshot only after a marker key matches. */
+static DrawMarkerDetails draw_details(const NvnReplayState *rs, const NvnDrawMarkerArgs *a)
+{
+    DrawMarkerDetails d = {0};
+    d.has_draw = 1;
+    d.kind = a->kind;
+    d.prim = a->prim;
+    d.first = a->first;
+    d.count = a->count;
+    d.index_type = a->index_type;
+    d.base_vertex = a->base_vertex;
+    d.instance_first = a->instance_first;
+    d.instance_count = a->instance_count;
+    d.index_addr = a->index_addr;
+    d.indirect_addr = a->indirect_addr;
+    memcpy(d.vp_bits, &rs->vp[0], sizeof(d.vp_bits));
+    if (rs->have_sc0) {
+        d.sc_x = rs->sc0.x;
+        d.sc_y = rs->sc0.y;
+        d.sc_w = rs->sc0.width;
+        d.sc_h = rs->sc0.height;
+    } else {
+        d.sc_w = d.sc_h = 0xffff;
+    }
+    for (uint32_t i = 0; i < 16; i++) {
+        d.vbuf_size[i] = rs->vbuf_size[i];
+    }
+    const RecTarget *target = rs->last_rt.ncolor ? &rs->last_rt.color[0] : &rs->last_rt.depth;
+    const NvnTexHost *tex = rs->have_rt ? nvn_tex_host(target->tex) : NULL;
+    uint32_t level = (target->view.set & NVN_VIEW_LEVELS) ? target->view.base_level : 0;
+    if (tex && level < 16) {
+        d.rt_w = tex->width >> level ? tex->width >> level : 1;
+        d.rt_h = tex->height >> level ? tex->height >> level : 1;
+    }
+    if (a->kind == NVN_MARK_DRAW_INDEXED && a->index_type <= 2) {
+        d.index_bytes = (uint64_t)a->count << a->index_type;
+    }
+    if (a->indirect_addr) {
+        d.indirect_n = a->kind == NVN_MARK_DRAW_INDEXED_INDIRECT ? 5 : 4;
+        const uint8_t *cpu = cap_cpu(a->indirect_addr, d.indirect_n * sizeof(uint32_t));
+        if (cpu) {
+            armDCacheFlush((void *)(uintptr_t)cpu, d.indirect_n * sizeof(uint32_t));
+            memcpy(d.indirect_words, cpu, d.indirect_n * sizeof(uint32_t));
+            if (a->kind == NVN_MARK_DRAW_INDEXED_INDIRECT && a->index_type <= 2) {
+                d.index_bytes = ((uint64_t)d.indirect_words[0] + d.indirect_words[2])
+                                << a->index_type;
+            }
+        } else {
+            d.indirect_n = 0;
+        }
+    }
+    return d;
+}
+
 /* Called only after a real draw or a dispatch that stays on its own queue.
-   The fence is queued after it, without
-   replacing the draw, submitting the list, or waiting for the GPU. */
-static void draw_marker_after(NvnQueueHost *q, uint64_t key, uint32_t op, uint32_t aux)
+   The fence is queued after it, without replacing the draw, submitting the
+   list, or waiting for the GPU. */
+static void draw_marker_after(NvnQueueHost *q, uint64_t key, uint32_t op, uint32_t aux,
+                              const NvnDrawMarkerArgs *args)
 {
     uint32_t qi = (uint32_t)(q - g_nvn.queues);
     for (uint32_t n = 0; n < DRAW_MARKER_RING; n++) {
@@ -128,6 +199,7 @@ static void draw_marker_after(NvnQueueHost *q, uint64_t key, uint32_t op, uint32
         m->key = key;
         m->op = op;
         m->aux = aux;
+        m->draw = args ? draw_details(&q->rs, args) : (DrawMarkerDetails){0};
         m->queue = qi;
         m->seq = ++g_draw_marker_seq;
         dkCmdBufSignalFence(q->cb, &m->fence, nvn_progress_marker_flush);
@@ -138,11 +210,12 @@ static void draw_marker_after(NvnQueueHost *q, uint64_t key, uint32_t op, uint32
     __atomic_fetch_add(&g_draw_marker_overflow, 1, __ATOMIC_RELAXED);
 }
 
-void nvn_progress_marker_bound(NvnQueueHost *q, const NvnReplayState *rs)
+void nvn_progress_marker_bound(NvnQueueHost *q, const NvnReplayState *rs,
+                               const NvnDrawMarkerArgs *args)
 {
     for (uint32_t i = 0; i < nvn_progress_marker_nkeys; i++) {
         if (nvn_prog_has(rs, g_draw_marker_keys[i])) {
-            draw_marker_after(q, g_draw_marker_keys[i], 0, 0);
+            draw_marker_after(q, g_draw_marker_keys[i], 0, 0, args);
         }
     }
 }
@@ -151,7 +224,7 @@ void nvn_progress_dispatch_bound(NvnQueueHost *q, uint64_t key)
 {
     for (uint32_t i = 0; i < nvn_progress_marker_nkeys; i++) {
         if (g_draw_marker_keys[i] == key) {
-            draw_marker_after(q, key, 0, 0);
+            draw_marker_after(q, key, 0, 0, NULL);
             return;
         }
     }
@@ -159,7 +232,7 @@ void nvn_progress_dispatch_bound(NvnQueueHost *q, uint64_t key)
 
 void nvn_progress_op_after(NvnQueueHost *q, uint32_t op, uint64_t detail, uint32_t aux)
 {
-    draw_marker_after(q, detail, op, aux);
+    draw_marker_after(q, detail, op, aux, NULL);
 }
 
 void nvn_progress_marker_submitted(NvnQueueHost *q)
@@ -201,6 +274,61 @@ static const char *marker_name(uint32_t op)
     case O2N_OP_MARKER_PROGRAM: return "program";
     default: return "draw/dispatch";
     }
+}
+
+static const char *draw_kind_name(uint32_t kind)
+{
+    switch (kind) {
+    case NVN_MARK_DRAW_ARRAYS: return "arrays";
+    case NVN_MARK_DRAW_INDEXED: return "indexed";
+    case NVN_MARK_DRAW_INDIRECT: return "indirect";
+    case NVN_MARK_DRAW_INDEXED_INDIRECT: return "indexed-indirect";
+    default: return "unknown";
+    }
+}
+
+static void draw_details_log(uint32_t qi, const char *which, const DrawMarkerDetails *d)
+{
+    if (!d->has_draw) {
+        return;
+    }
+    char vb[256] = {0}, indirect[64] = {0};
+    size_t len = 0;
+    for (uint32_t i = 0; i < 16 && len + 24 < sizeof(vb); i++) {
+        if (!d->vbuf_size[i]) {
+            continue;
+        }
+        int n = snprintf(vb + len, sizeof(vb) - len, "%s%u:0x%lx", len ? "," : "",
+                         i, (unsigned long)d->vbuf_size[i]);
+        if (n > 0 && (size_t)n < sizeof(vb) - len) {
+            len += (size_t)n;
+        } else {
+            break;
+        }
+    }
+    if (!vb[0]) {
+        snprintf(vb, sizeof(vb), "none");
+    }
+    len = 0;
+    for (uint32_t i = 0; i < d->indirect_n; i++) {
+        int n = snprintf(indirect + len, sizeof(indirect) - len, "%s0x%x",
+                         i ? "," : "", d->indirect_words[i]);
+        if (n <= 0 || (size_t)n >= sizeof(indirect) - len) {
+            break;
+        }
+        len += (size_t)n;
+    }
+    const char *index_type = d->index_type == ~0u ? "none" : "set";
+    O2N_INFO("stall: NVN markers queue %u: %s draw %s prim %u first %u count %u index-type %s/%u "
+             "index-range 0x%lx/%luB base-vertex %d instance-first %u instances %u indirect "
+             "0x%lx words [%s]; viewport-bits %08x,%08x,%08x,%08x scissor %d,%d %ux%u target "
+             "%ux%u vertex-buffer-sizes [%s]",
+             qi + 1, which, draw_kind_name(d->kind), d->prim, d->first, d->count, index_type,
+             d->index_type == ~0u ? 0 : d->index_type, (unsigned long)d->index_addr,
+             (unsigned long)d->index_bytes, d->base_vertex, d->instance_first, d->instance_count,
+             (unsigned long)d->indirect_addr, indirect[0] ? indirect : "unavailable",
+             d->vp_bits[0], d->vp_bits[1], d->vp_bits[2], d->vp_bits[3], d->sc_x, d->sc_y,
+             d->sc_w, d->sc_h, d->rt_w, d->rt_h, vb);
 }
 
 static void replay_observation_log(uint32_t qi)
@@ -294,6 +422,7 @@ void nvn_progress_marker_report(void)
                          "record %lu %s key %016lx; fence-poll timestamp %s",
                          qi + 1, (unsigned long)record, marker_name(op), (unsigned long)key,
                          timestamp);
+                draw_details_log(qi, "last-passed", &g_draw_marker_last_draw[qi]);
             } else {
                 O2N_INFO("stall: NVN markers queue %u: last-passed none", qi + 1);
             }
@@ -308,6 +437,9 @@ void nvn_progress_marker_report(void)
                          unconfirmed_state == 1 ? "not submitted" : "GPU fence not passed");
             } else {
                 O2N_INFO("stall: NVN markers queue %u: first-unconfirmed none", qi + 1);
+            }
+            if (unconfirmed) {
+                draw_details_log(qi, "first-unconfirmed", &unconfirmed->draw);
             }
         }
     }
