@@ -304,6 +304,7 @@ enum {
     O2N_OP_MARKER_BARRIER = 1u << 0,
     O2N_OP_MARKER_COUNTER = 1u << 1,
     O2N_OP_MARKER_PROGRAM = 1u << 2,
+    O2N_OP_MARKER_WAIT = 1u << 3,
 };
 enum { O2N_DITHER_KEEP = 0, O2N_DITHER_FLAT = 1 };
 enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };

@@ -1345,7 +1345,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              O2N_GAME_INFO_NAME, gi->ssbo_snapshot_bad_line, O2N_SSBO_SNAPSHOT_MAX);
     }
     if (gi->op_marker_bad_line) {
-        FAIL("%s line %u: op_marker must be a comma-separated subset of barrier,counter,program",
+        FAIL("%s line %u: op_marker must be a comma-separated subset of barrier,counter,program,wait",
              O2N_GAME_INFO_NAME, gi->op_marker_bad_line);
     }
     if (gi->timestamps_bad_line) {

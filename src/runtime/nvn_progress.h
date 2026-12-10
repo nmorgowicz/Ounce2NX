@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/config.h"
 #include "nvn_priv.h"
 
 /* The keys set at boot (0: markers off). Read on every draw, so a plain load. */
@@ -23,6 +24,21 @@ static inline __attribute__((always_inline)) void nvn_progress_op_mark(
 {
     if (nvn_progress_op_mask & op) {
         nvn_progress_op_after(q, op, detail, aux);
+    }
+}
+
+/* A marker after a GPU wait on sync (key: the sync number, aux: its
+   generation when sync_trace has one). record is the replayed record the wait
+   belongs to; queue_level: the wait went on the queue itself (a runtime-
+   inserted or deferred one), not into the list being recorded. */
+void nvn_progress_wait_after(NvnQueueHost *q, uint32_t sync, uint32_t generation,
+                             uint64_t record, bool queue_level);
+
+static inline __attribute__((always_inline)) void nvn_progress_wait_mark(
+    NvnQueueHost *q, uint32_t sync, uint32_t generation, uint64_t record, bool queue_level)
+{
+    if (nvn_progress_op_mask & O2N_OP_MARKER_WAIT) {
+        nvn_progress_wait_after(q, sync, generation, record, queue_level);
     }
 }
 

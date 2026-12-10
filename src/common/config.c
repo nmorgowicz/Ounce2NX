@@ -1410,7 +1410,8 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 part = trim(part);
                 uint32_t bit = strcmp(part, "barrier") == 0 ? O2N_OP_MARKER_BARRIER
                                : strcmp(part, "counter") == 0 ? O2N_OP_MARKER_COUNTER
-                               : strcmp(part, "program") == 0 ? O2N_OP_MARKER_PROGRAM : 0;
+                               : strcmp(part, "program") == 0 ? O2N_OP_MARKER_PROGRAM
+                               : strcmp(part, "wait") == 0 ? O2N_OP_MARKER_WAIT : 0;
                 if (!bit || (mask & bit)) {
                     valid = false;
                     break;

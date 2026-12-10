@@ -9153,6 +9153,8 @@ static void sync_pending_waits_run(NvnSyncHost *h)
             sync_trace_wait((uint32_t)(h - g_nvn.syncs) + 1, h, qi + 1, h->wait_rec, 0,
                             O2N_SYNC_TR_QUEUE_APPENDED, O2N_SYNC_TR_DEFERRED);
             dkQueueWaitFence(wq, &h->fence);
+            nvn_progress_wait_mark(&g_nvn.queues[qi], (uint32_t)(h - g_nvn.syncs) + 1,
+                                   h->generation, h->wait_rec, true);
         }
     }
 }
@@ -9684,6 +9686,7 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                             O2N_SYNC_TR_NOT_SUBMITTED, O2N_SYNC_TR_WAIT);
             if (fenced) {
                 dkCmdBufWaitFence(cb, &sy->fence);
+                nvn_progress_wait_mark(q, s, sy->generation, q->records, false);
             } else {
                 sy->wait_pending |= (uint8_t)(1u << (q - g_nvn.queues));
                 static uint32_t lines;
@@ -14166,6 +14169,7 @@ static uint32_t service_call(NvnCall *c)
                             O2N_SYNC_TR_WAIT);
             if (fenced) {
                 dkQueueWaitFence(wq->q, &sy->fence);
+                nvn_progress_wait_mark(wq, s, sy->generation, wq->records, true);
             } else {
                 sy->wait_pending |= (uint8_t)(1u << (q - 1));
                 static uint32_t lines;
