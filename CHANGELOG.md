@@ -10,10 +10,14 @@ a version's list into its release notes (`scripts/release-notes.sh`).
 - When memory runs short, the runtime can compress cold non-zero chunks of
   the memory a game maps itself and give them back, after the all-zero
   chunks (the compressed give-back). What the game touches again, an SVC
-  argument names, or a pool is made over is restored first. A game profile
-  turns it off with `memory_compress = off` (on by default, with
-  `memory = lazy`). The reclaim log lines report the chunks and the ratio,
-  the restores and the store's size.
+  argument names, or a pool is made over is restored first, with the
+  game's other threads paused. A game profile turns it on with
+  `memory_compress = on` (off by default, with `memory = lazy` only). The
+  reclaim log lines report the chunks and the ratio, the restores and the
+  store's size.
+- `thread_slice = on` in a game profile lets game threads of one priority
+  that share a core take turns when one holds the core without yielding,
+  as a game made for more than three cores can (off by default).
 - The desktop app runs natively on Windows: a portable folder with no
   WSL, plus `.cmd` scripts to build it from source.
 - While translating and compiling shaders, the progress says about how

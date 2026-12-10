@@ -14,6 +14,8 @@
 #include "o2n/commit.h"
 #include "o2n/gate.h"
 #include "o2n/giveback.h"
+#include "o2n/owncmp.h"
+#include "o2n/reclaim.h"
 #include "o2n/log.h"
 #include "o2n/util.h"
 
@@ -60,6 +62,65 @@ static const char *ec_name(uint32_t ec)
     }
 }
 
+static bool cmp_crash_pointer(const char *name, uint64_t value,
+                              const O2nCmpEvent *events, uint32_t count)
+{
+    bool compressed = o2n_cmp_is_compressed(&g_o2n_owncmp, value);
+    bool restored = false;
+    for (uint32_t i = 0; i < count; i++) {
+        const O2nCmpEvent *e = &events[i];
+        if ((e->path == O2N_CMP_EVENT_MAP || e->path == O2N_CMP_EVENT_FAULT ||
+             e->path == O2N_CMP_EVENT_RECOVERY) &&
+            !e->result && value - e->addr < e->size) {
+            restored = true;
+        }
+    }
+    if (compressed || restored) {
+        O2N_ERR("  %s 0x%lx: %s%s", name, (unsigned long)value,
+                compressed ? "compressed" : "", restored ? " recently restored" : "");
+    }
+    return compressed || restored;
+}
+
+static void cmp_crash_dump(const ThreadExceptionDump *ctx)
+{
+    O2nCmpEvent events[O2N_CMP_EVENT_COUNT];
+    uint64_t end = o2n_cmp_event_count();
+    uint64_t start = end > O2N_CMP_EVENT_COUNT ? end - O2N_CMP_EVENT_COUNT : 0;
+    uint32_t count = 0;
+    for (uint64_t i = start; i < end; i++) {
+        if (o2n_cmp_event_get(i, &events[count])) {
+            count++;
+        }
+    }
+    O2N_ERR("compressed memory: fault and register matches, then %u recent events:", count);
+    bool matched = cmp_crash_pointer("far", ctx->far.x, events, count);
+    for (unsigned i = 0; i < 29; i++) {
+        char name[8];
+        name[0] = 'x';
+        name[1] = '0' + i / 10;
+        name[2] = '0' + i % 10;
+        name[3] = 0;
+        matched |= cmp_crash_pointer(name, ctx->cpu_gprs[i].x, events, count);
+    }
+    matched |= cmp_crash_pointer("fp", ctx->fp.x, events, count);
+    matched |= cmp_crash_pointer("lr", ctx->lr.x, events, count);
+    matched |= cmp_crash_pointer("sp", ctx->sp.x, events, count);
+    matched |= cmp_crash_pointer("pc", ctx->pc.x, events, count);
+    if (!matched) {
+        O2N_ERR("  no fault or register address is compressed or recently restored");
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const O2nCmpEvent *e = &events[i];
+        const char *path = e->path == O2N_CMP_EVENT_COMPRESS ? "compress" :
+                           e->path == O2N_CMP_EVENT_FAULT ? "fault" :
+                           e->path == O2N_CMP_EVENT_RECOVERY ? "recovery" : "map";
+        O2N_ERR("  %s [0x%lx, +0x%lx) tick %lu thread %lu result 0x%x", path,
+                (unsigned long)e->addr, (unsigned long)e->size, (unsigned long)e->tick,
+                (unsigned long)e->thread, e->result);
+    }
+}
+
 void __libnx_exception_handler(ThreadExceptionDump *ctx)
 {
     uint32_t n = __atomic_fetch_add(&g_crash_count, 1, __ATOMIC_ACQ_REL);
@@ -73,6 +134,7 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
     O2N_ERR("crash #%u on thread %lu: %s (desc 0x%x, esr 0x%x) at %s, lr %s, far 0x%lx", n,
             (unsigned long)tid, ec_name(ec), ctx->error_desc, ctx->esr, pc, lr,
             (unsigned long)ctx->far.x);
+    cmp_crash_dump(ctx);
     /* A fault in the lazy heap that the exception entry passed on. */
     bool out_of_memory = false;
     if (ec == 0x24 && (ctx->esr & 0x3c) == 0x04 && o2n_commit_inside(&g_o2n_commit, ctx->far.x)) {

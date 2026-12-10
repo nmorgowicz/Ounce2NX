@@ -99,11 +99,11 @@ static void test_round_trip(void)
     /* And the store still holds the entry (the trim frees it). */
     o2n_cmp_trim(&c);
     assert(o2n_cmp_store_bytes(&c) == 0 && c.trimmed == 1);
-    /* The second chunk: the pre-SVC path (restore_range). */
+    /* The second chunk: restore through the map path. */
     assert(o2n_cmp_save(&c, base() + O2N_GB_CHUNK, mem + O2N_GB_CHUNK, O2N_GB_CHUNK) > 0);
     assert(o2n_cmp_given(&c, base() + O2N_GB_CHUNK));
-    o2n_cmp_restore_range(&c, base() + 0x8000, 2 * O2N_GB_CHUNK); /* outer: one chunk */
-    assert(memcmp(mem + O2N_GB_CHUNK, mem + O2N_GB_CHUNK, O2N_GB_CHUNK) == 0);
+    assert(o2n_cmp_restore(&c, base() + O2N_GB_CHUNK, back, false) == 0);
+    assert(memcmp(back, mem + O2N_GB_CHUNK, O2N_GB_CHUNK) == 0);
     assert(c.restores_map == 1);
     o2n_cmp_trim(&c);
     assert(o2n_cmp_store_bytes(&c) == 0);
@@ -259,6 +259,7 @@ static void test_stable(void)
     /* The first scan only records; too soon, or other bytes, are not cold. */
     assert(!o2n_cmp_stable(&c, a, h0, 1000));
     assert(!o2n_cmp_stable(&c, a, h0, 1000 + O2N_CMP_STABLE_NS - 1));
+    assert(o2n_cmp_stable(&c, a, h0, 1000 + O2N_CMP_STABLE_NS));
     assert(!o2n_cmp_stable(&c, a, h1, 1000 + O2N_CMP_STABLE_NS)); /* bytes changed */
     assert(!o2n_cmp_stable(&c, a, h0, 1000 + O2N_CMP_STABLE_NS)); /* recorded again */
     /* The same bytes again, far enough apart: stable. */
@@ -274,9 +275,7 @@ static void test_stable(void)
     assert(!o2n_cmp_is_compressed(&c, (uint64_t)-O2N_GB_CHUNK));
 }
 
-/* The restore's result codes (finding 5's mirror): 0 restored, 1 nothing to
-   do, 2 failed; a failed restore frees nothing (no heap in the exception
-   context) and marks the entry dead for the trim. */
+/* A failed restore retains its compressed copy and mark for a retry. */
 static void test_restore_failed(void)
 {
     O2nOwnCmp c;
@@ -298,11 +297,10 @@ static void test_restore_failed(void)
     assert(o2n_cmp_restore(&c, base() + O2N_GB_CHUNK, back, true) == 2);
     assert(c.restore_failed == 1);
     assert(o2n_cmp_store_bytes(&c) == store); /* no heap free here */
-    /* The dead entry is not restored from again (the bit is clear, so the
-       next restore says so), and the trim frees it with the game paused. */
-    assert(o2n_cmp_restore(&c, base() + O2N_GB_CHUNK, back, true) == 1);
+    assert(o2n_cmp_is_compressed(&c, base() + O2N_GB_CHUNK));
     o2n_cmp_trim(&c);
-    assert(o2n_cmp_store_bytes(&c) == 0 && c.trimmed == 1);
+    assert(o2n_cmp_store_bytes(&c) == store);
+    o2n_cmp_forget(&c, base() + O2N_GB_CHUNK, O2N_GB_CHUNK);
     /* A restore outside the range is "nothing to do", not a failure. */
     assert(o2n_cmp_restore(&c, base() + 9 * O2N_GB_CHUNK, back, true) == 1);
 }

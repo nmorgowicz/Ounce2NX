@@ -819,6 +819,124 @@ static void log_header(const O2nConfig *cfg, const char *game)
     log_limits("at start");
 }
 
+/* Rotate a CPU-bound thread only when another thread of its priority can
+   use the same core and is not parked in a kernel wait. The pause lock
+   serializes these brief pauses with reclaim, restore and handle closure. */
+typedef struct {
+    Handle handle;
+    u64 id, cpu, mask;
+    s32 prio;
+} SliceThread;
+static Thread g_slicer;
+static uint64_t g_slice_rotations, g_slice_scans, g_slice_cpu;
+
+static bool slice_waiting(Handle h)
+{
+    ThreadContext ctx;
+    if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
+        return true;
+    }
+    bool waiting = true;
+    if (R_SUCCEEDED(svcGetThreadContext3(&ctx, h)) &&
+        !(ctx.pc.x & 3) && o2n_gate_readable(ctx.pc.x, 4)) {
+        uint32_t word = *(const volatile uint32_t *)(uintptr_t)ctx.pc.x;
+        if ((word & 0xFFE0001Fu) != 0xD4000001u) {
+            waiting = false;
+        } else {
+            uint32_t n = (word >> 5) & 0xFFFF;
+            waiting = n == 0x0B || n == 0x18 || n == 0x1A || n == 0x1C || n == 0x21 ||
+                      n == 0x22 || n == 0x34 || n == 0x43 || n == 0x44;
+        }
+    }
+    svcSetThreadActivity(h, ThreadActivity_Runnable);
+    return waiting;
+}
+
+/* The thread's CPU ticks at the previous scan, or its current ones if it is
+   new (no time counted yet). */
+static u64 slice_prev_cpu(const SliceThread *prev, const SliceThread *t)
+{
+    for (uint32_t j = 0; j < O2N_GATE_MAX_THREADS; j++) {
+        if (prev[j].handle == t->handle && prev[j].id == t->id) {
+            return prev[j].cpu;
+        }
+    }
+    return t->cpu;
+}
+
+static void slicer_main(void *arg)
+{
+    (void)arg;
+    SliceThread prev[O2N_GATE_MAX_THREADS] = {0};
+    u64 last = armGetSystemTick();
+    for (;;) {
+        svcSleepThread(10000000);
+        if (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) != O2N_STOP_NONE) {
+            return;
+        }
+        u64 begin = 0, end = 0;
+        svcGetInfo(&begin, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX);
+        u64 now = armGetSystemTick(), elapsed = now - last;
+        last = now;
+        uint32_t handles[O2N_GATE_MAX_THREADS];
+        SliceThread cur[O2N_GATE_MAX_THREADS];
+        o2n_pause_lock();
+        uint32_t count = o2n_gate_pause_threads(handles, O2N_GATE_MAX_THREADS), n = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            SliceThread s = {.handle = handles[i]};
+            s32 ideal;
+            if (R_SUCCEEDED(svcGetThreadId(&s.id, s.handle)) &&
+                R_SUCCEEDED(svcGetThreadPriority(&s.prio, s.handle)) &&
+                R_SUCCEEDED(svcGetThreadCoreMask(&ideal, &s.mask, s.handle)) &&
+                R_SUCCEEDED(svcGetInfo(&s.cpu, InfoType_ThreadTickCount, s.handle, UINT64_MAX))) {
+                cur[n++] = s;
+            }
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            if (cur[i].cpu - slice_prev_cpu(prev, &cur[i]) < elapsed * 3 / 4) {
+                continue;
+            }
+            for (uint32_t j = 0; j < n; j++) {
+                /* Only a thread that got almost no CPU is starved: two busy
+                   workers on separate cores must not pause each other. */
+                if (i == j || cur[i].prio != cur[j].prio || !(cur[i].mask & cur[j].mask) ||
+                    cur[j].cpu - slice_prev_cpu(prev, &cur[j]) >= elapsed / 8 ||
+                    slice_waiting(cur[j].handle)) {
+                    continue;
+                }
+                if (R_SUCCEEDED(svcSetThreadActivity(cur[i].handle, ThreadActivity_Paused))) {
+                    svcSleepThread(1000000);
+                    svcSetThreadActivity(cur[i].handle, ThreadActivity_Runnable);
+                    __atomic_fetch_add(&g_slice_rotations, 1, __ATOMIC_RELAXED);
+                }
+                break;
+            }
+        }
+        memset(prev, 0, sizeof(prev));
+        memcpy(prev, cur, n * sizeof(*cur));
+        o2n_pause_unlock();
+        svcGetInfo(&end, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX);
+        __atomic_fetch_add(&g_slice_cpu, end - begin, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_slice_scans, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void slicer_start(void)
+{
+    Result rc = threadCreate(&g_slicer, slicer_main, NULL, NULL, 0x8000, 24, -2);
+    if (R_SUCCEEDED(rc)) {
+        rc = threadStart(&g_slicer);
+        if (R_FAILED(rc)) {
+            threadClose(&g_slicer);
+        }
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("thread slicing: could not start scheduler: 0x%x", rc);
+    } else {
+        O2N_INFO("thread slicing: enabled, checking shared cores every 10 ms");
+    }
+}
+
 static void supervise(Handle game_thread)
 {
     svcSetThreadPriority(CUR_THREAD_HANDLE, SUPERVISOR_PRIORITY);
@@ -855,6 +973,11 @@ static void supervise(Handle game_thread)
                      (unsigned long)g_o2n_gate_stats.svc_calls, (unsigned long)calls,
                      (unsigned long)fails, keys,
                      (unsigned long)g_o2n_gate_stats.threads_created);
+            O2N_INFO("status: thread slicing: %lu rotations, %lu scans, %lu us CPU",
+                     (unsigned long)__atomic_load_n(&g_slice_rotations, __ATOMIC_RELAXED),
+                     (unsigned long)__atomic_load_n(&g_slice_scans, __ATOMIC_RELAXED),
+                     (unsigned long)(armTicksToNs(__atomic_load_n(&g_slice_cpu, __ATOMIC_RELAXED)) /
+                                     1000));
             o2n_ipc_log_busiest();
             {
                 static char last_census[512];
@@ -1303,6 +1426,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->sync_trace_bad_line) {
         FAIL("%s line %u: sync_trace must be on or off", O2N_GAME_INFO_NAME,
              gi->sync_trace_bad_line);
+    }
+    if (gi->thread_slice_bad_line) {
+        FAIL("%s line %u: thread_slice must be on or off", O2N_GAME_INFO_NAME,
+             gi->thread_slice_bad_line);
     }
     if (gi->bind_cache_bad_line) {
         FAIL("%s line %u: gpu_bind_cache must be off, on or alternate", O2N_GAME_INFO_NAME,
@@ -2340,6 +2467,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     boot_step("starting the game thread");
     o2n_gate_note_thread(th);
     o2n_stall_arm();
+    if (gi->thread_slice) {
+        slicer_start();
+    } else {
+        O2N_INFO("thread slicing: off (thread_slice in game.ini)");
+    }
     rc = svcStartThread(th);
     boot_wd_stop();
     if (R_FAILED(rc)) {

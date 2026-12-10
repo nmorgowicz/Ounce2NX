@@ -135,6 +135,12 @@ void o2n_gate_reset(void);
 void o2n_gate_note_thread(uint32_t handle);
 /* Copies up to max handles to out; returns how many. */
 uint32_t o2n_gate_threads(uint32_t *out, uint32_t max);
+/* Only threads that can run, while the pause lock excludes StartThread. */
+uint32_t o2n_gate_pause_threads(uint32_t *out, uint32_t max);
+/* False once the thread registry could not record a game thread. */
+bool o2n_gate_threads_complete(void);
+/* Close deferred handles of exited threads; caller holds the pause lock. */
+void o2n_gate_reap_threads(void);
 /* "WaitSynchronization" etc., or "?" */
 const char *o2n_gate_svc_name(uint32_t n);
 

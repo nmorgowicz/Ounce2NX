@@ -996,7 +996,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->memory = O2N_MEMORY_LAZY;
     gi->lazy_heap_mib = O2N_LAZY_HEAP_MIB_DEFAULT;
     gi->lazy_chunk_kib = O2N_LAZY_CHUNK_KIB_DEFAULT;
-    gi->memory_compress = 1;
+    gi->memory_compress = 0;
     FILE *f = fopen(path, "r");
     if (!f) {
         return false;
@@ -1231,6 +1231,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->sync_trace = (uint32_t)i2;
             } else if (!gi->sync_trace_bad_line) {
                 gi->sync_trace_bad_line = lineno;
+            }
+        } else if (strcmp(key, "thread_slice") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->thread_slice = (uint32_t)i2;
+            } else if (!gi->thread_slice_bad_line) {
+                gi->thread_slice_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_barrier_l2") == 0) {
             static const char *const k_l2[] = {"off", "on", "alternate"};

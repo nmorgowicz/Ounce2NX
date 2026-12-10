@@ -1783,7 +1783,7 @@ static uint32_t gb_back_wait(uint64_t addr, uint64_t size, uint32_t tries)
         if (!rc || !o2n_commit_rc_waits(rc) || i + 1 == tries) {
             break;
         }
-        o2n_reclaim_now(gb_need(addr, size) + (32ull << 20), true);
+        __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         svcSleepThread(O2N_COMMIT_OOM_WAIT_NS);
     }
     return rc;
@@ -2195,10 +2195,9 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
         return 0;
     }
     if (gb) {
-        /* Memory the game mapped itself: mapped again however full the
-           process is (no headroom kept), after reclaim passes for up to
-           about half a second. */
-        uint32_t rc = gb_back_wait(addr, size, 100);
+        /* The supervisor performs the pass: the service thread must not
+           pause game threads while one is waiting for this service call. */
+        uint32_t rc = gb_back_wait(addr, size, O2N_COMMIT_OOM_TRIES);
         if (rc) {
             O2N_ERR("NVN: memory pool %u: mapping 0x%lx bytes it gave back again failed: 0x%x; "
                     "what uses them is not drawn",

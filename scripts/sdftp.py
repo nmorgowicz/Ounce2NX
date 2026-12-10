@@ -321,7 +321,7 @@ def cmd_ls(card, args):
 
 
 # Profile keys copied to game.ini as they are (the runtime checks them).
-MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib")
+MEMORY_KEYS = ("memory", "lazy_heap_mib", "lazy_chunk_kib", "memory_compress")
 PACK_NAME = "shaders.pack"  # O2N_PACK_NAME in include/o2n/nvn_pack.h
 PACK_PART_FMT = "shaders.%d.pack"  # O2N_PACK_PART_FMT
 PACK_PARTS = 8  # O2N_PACK_PARTS
@@ -458,6 +458,17 @@ def read_discard_pool(path):
     if not v.strip().isdigit() or not 1 <= int(v) <= 7:
         die("%s: nvn_discard_pool must be a pool slot, 1 to 7" % at)
     return int(v)
+
+
+def read_thread_slice(path):
+    lines = read_key_lines(path, "thread_slice")
+    if not lines:
+        return None
+    at, value = lines[-1]
+    value = value.strip()
+    if value not in ("on", "off"):
+        die("%s: thread_slice must be on or off" % at)
+    return value
 
 
 def read_barrier_l2(path):
@@ -1228,6 +1239,10 @@ def ini_text(profile):
         info += "# A diagnostic: this NVN pool discards textures that are not render targets.\n"
         info += "nvn_discard_pool = %d\n" % discard
         print("game.ini: nvn_discard_pool = %d" % discard)
+    slicing = read_thread_slice(profile)
+    if slicing:
+        info += "thread_slice = %s\n" % slicing
+        print("game.ini: thread_slice = %s" % slicing)
     l2 = read_barrier_l2(profile)
     if l2:
         info += "# Whether game barriers flush the GPU's L2 cache (docs/profile.md).\n"

@@ -13,7 +13,7 @@ NSO=$1
 LIST="$ROOT/private/runtime-builds.txt"
 # The folders the runtime is built from (app/Makefile SOURCES, the headers,
 # the build files and the vendored libraries).
-SRC=(src/runtime src/game src/common include app config third_party/libvpx third_party/deko3d)
+SRC=(src/runtime src/game src/common include app config third_party/libvpx third_party/deko3d third_party/lz4)
 
 # Bytes 0x40 to 0x47 of the NSO header: the start of the module ID.
 id=$(od -An -tx1 -j64 -N8 "$NSO" | tr -d ' \n')

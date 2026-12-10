@@ -72,9 +72,6 @@ typedef struct {
 
 #define O2N_CMP_SAVED 1     /* stored, still given back */
 #define O2N_CMP_RESTORED 2  /* restored once, the entry waits for a trim */
-#define O2N_CMP_DEAD 3      /* a restore failed; the entry waits for a trim
-                               too (the faulting thread cannot free: it may
-                               hold the heap's lock) */
 
 typedef struct {
     /* The exception entry (src/runtime/commit_asm.s) reads these offsets. */
@@ -101,22 +98,17 @@ typedef struct {
     uint64_t dropped_game;   /* entries the game's own maps or unmaps dropped */
     uint64_t trimmed;        /* entries o2n_cmp_trim freed */
     uint64_t compress_ns, restore_ns;
-    /* The restore's window and stack (o2n_reclaim_compress sets them; the
-       exception entry reads keptsp and wstack). window 0: no window (the
-       host tests restore straight into the chunk). */
-    uint64_t window;      /* 64 KiB of free stack-region address space */
-    uint64_t wstack;      /* the top of O2N_CMP_STACK bytes of the runtime's
-                             heap, for the restore's C frames */
-    uint64_t keptsp;      /* the exception entry's frame, over the call */
-    uint32_t window_busy; /* the window (and with it the stack) is in use */
+    /* The fault restore uses its own stack, serialized with other restores. */
+    uint64_t restore_pad;
+    uint64_t wstack;
+    uint64_t keptsp;
+    uint32_t restore_busy;
     uint32_t window_pad;
     /* The bytes' hash of the last scan of each chunk, and when it was read
        (o2n_cmp_stable; the reclaim pass is the only writer). */
     uint64_t *hashes;
     uint64_t *hash_at;
-    /* Restores before SVCs whose alias failed (written in place instead),
-       and those that failed outright. */
-    uint32_t window_fails, restore_fails;
+    uint32_t restore_fails;
 } O2nOwnCmp;
 
 extern O2nOwnCmp g_o2n_owncmp;
@@ -125,7 +117,7 @@ _Static_assert(offsetof(O2nOwnCmp, ready) == 0x00 && offsetof(O2nOwnCmp, bits) =
                    offsetof(O2nOwnCmp, base) == 0x10 && offsetof(O2nOwnCmp, size) == 0x18,
                "commit_asm.s");
 _Static_assert(offsetof(O2nOwnCmp, wstack) == 0xc8 && offsetof(O2nOwnCmp, keptsp) == 0xd0 &&
-                   offsetof(O2nOwnCmp, window_busy) == 0xd8,
+                   offsetof(O2nOwnCmp, restore_busy) == 0xd8,
                "commit_asm.s");
 
 /* Sets c up over [base, base + size) (both chunk aligned, size not 0); bits
@@ -183,15 +175,11 @@ void o2n_cmp_retract(O2nOwnCmp *c, uint64_t addr);
 
 /* Restores the compressed chunk at addr into the O2N_GB_CHUNK bytes at dst
    (mapped again first, by the caller). Returns 0, 1 if it is not compressed,
-   2 if the restore failed (the chunk's data is then lost; the entry is
-   marked O2N_CMP_DEAD, so the crash the caller goes to says the truth and
-   nothing restores from it again). No heap, no locks: the exception entry
-   calls it. */
+   2 if the restore failed. On failure the compressed copy and mark remain;
+   the caller must make the destination inaccessible before other threads run.
+   Callers serialize restores. No heap allocation. */
 uint32_t o2n_cmp_restore(O2nOwnCmp *c, uint64_t addr, void *dst, bool fault);
 
-/* Restores every compressed chunk that [addr, addr + size) touches (the
-   pre-SVC and pool mapping paths). Atomics only. */
-void o2n_cmp_restore_range(O2nOwnCmp *c, uint64_t addr, uint64_t size);
 
 /* The chunk index of the first compressed chunk at or after addr in
    [addr, addr + size), or UINT64_MAX if there is none. Atomics only. */
@@ -201,9 +189,8 @@ uint64_t o2n_cmp_first_compressed(const O2nOwnCmp *c, uint64_t addr, uint64_t si
    the whole chunks inside are no longer compressed, and their entries go. */
 void o2n_cmp_forget(O2nOwnCmp *c, uint64_t addr, uint64_t size);
 
-/* Frees the entries restored or failed since the last trim (the exception
-   entry's path cannot: the faulting thread may hold the heap's lock). The
-   game must be paused. */
+/* Frees entries restored since the last trim (the exception entry cannot
+   free: the faulting thread may hold the heap's lock). The game must be paused. */
 void o2n_cmp_trim(O2nOwnCmp *c);
 
 /* Bytes the backend holds now (the store's own memory, accounted against

@@ -93,7 +93,6 @@
 #define CMP_BITS  0x08
 #define CMP_BASE  0x10
 #define CMP_SIZE  0x18
-#define CMP_WINDOW  0xc0 /* the restore window's address (0: none) */
 #define CMP_WSTACK  0xc8 /* the top of the restore's own stack */
 #define CMP_KEPTSP  0xd0 /* the entry's frame, over the restore call */
 #define CMP_BUSY    0xd8 /* the restore window (and stack) is in use */
@@ -460,31 +459,13 @@ __wrap___libnx_exception_entry:
     stp     x17, x8, [sp, #0x50]
     stp     x2, xzr, [sp, #0x60]
     str     xzr, [sp, #0x70]        /* the window is not held (yet) */
-    /* A compressed chunk (o2n/owncmp.h)? The restore window is claimed
-       before the map: the map makes fresh zero pages visible, and only the
-       window keeps their fill invisible (svcMapMemory locks the chunk with
-       no access while the decompressor fills it through the alias). The
-       chunk's bytes are whole before any thread can touch it. Without the
-       window (the compressed give-back is off) the map runs as before. */
+    /* Compressed chunks use a serialized restore on the runtime stack.
+       That restore pauses the other game threads before mapping the chunk. */
     adrp    x5, g_o2n_owncmp
     add     x5, x5, :lo12:g_o2n_owncmp
     ldr     w6, [x5, #CMP_READY]
     cbz     w6, 93f
-    ldr     x9, [x5, #CMP_BASE]
-    ldr     x7, [x5, #CMP_SIZE]
-    lsr     x7, x7, #16             /* chunks covered: the compressed range
-                                       stops at the side range when it is */
-    sub     x6, x2, x9
-    lsr     x6, x6, #16             /* chunk index (O2N_GB_SHIFT) */
-    cmp     x6, x7
-    b.hs    93f
-    ldr     x11, [x5, #CMP_BITS]
-    cbz     x11, 93f
-    lsr     x7, x6, #6
-    ldr     x11, [x11, x7, lsl #3]
-    lsr     x11, x11, x6
-    tbz     x11, #0, 93f
-    ldr     x10, [x5, #CMP_WINDOW]
+    ldr     x10, [x5, #CMP_WSTACK]
     cbz     x10, 93f
     /* The window is claimed. A holder restoring before an SVC may share
        this core at a lower priority, so a busy window sleeps (a real sleep:
@@ -505,7 +486,9 @@ __wrap___libnx_exception_entry:
     add     x13, x5, #CMP_BUSY
     mov     w12, #1
     b       97b
-93: ldr     x0, [sp, #0x60]
+93: ldr     w7, [sp, #0x70]
+    cbnz    w7, 88f                 /* compressed: pause before mapping */
+    ldr     x0, [sp, #96]
     mov     x1, #0x10000
     svc     #0x2C                   /* MapPhysicalMemory(chunk, 64 KiB): clears x8..x17 */
     cbz     w0, 95f
@@ -541,12 +524,9 @@ __wrap___libnx_exception_entry:
     cbnz    w6, 98f                 /* the map failed */
     cbz     w7, 40f                 /* mapped, not compressed: the bit clear
                                        follows */
-    /* The restore, on the runtime's own stack (the kernel's exception stack
-       is 0x140 bytes, far too small for the decompress chain): the window
-       is held, so the chunk is invisible while its bytes come back. The
-       call clobbers x0, x1 and x9..x17 (they wait on the stack); sp waits
-       in keptsp. No locks, no heap, no logging in the restore: the faulting
-       thread may hold any of the runtime's locks. */
+88: ldr     x2, [sp, #0x60]
+    /* The restore stack is large enough for the pause and decompressor.
+       The call maps only after the other game threads have been paused. */
     adrp    x9, g_o2n_owncmp
     add     x9, x9, :lo12:g_o2n_owncmp
     mov     x12, sp

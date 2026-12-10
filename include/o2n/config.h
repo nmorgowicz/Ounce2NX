@@ -396,8 +396,8 @@ typedef struct {
     uint32_t lazy_heap_mib;  /* O2N_LAZY_HEAP_MIB_MIN..MAX */
     uint32_t lazy_chunk_kib; /* a power of two, 4..2048 */
     /* memory_compress = on|off: the compressed give-back of cold non-zero
-       chunks of the game's own memory (o2n/owncmp.h). On without the line,
-       and only with memory = lazy. An invalid value keeps on and sets
+       chunks of the game's own memory (o2n/owncmp.h). Off without the line,
+       and only with memory = lazy. An invalid value keeps off and sets
        mem_bad_line. */
     uint32_t memory_compress;
     /* The first line of a key the runtime no longer takes (1-based, 0 if
@@ -454,6 +454,10 @@ typedef struct {
        in a stall report. Off by default; invalid values set sync_trace_bad_line. */
     uint32_t sync_trace;
     uint32_t sync_trace_bad_line;
+    /* thread_slice = on | off: rotate equal-priority game threads that share
+       a core. Off by default; invalid values set thread_slice_bad_line. */
+    uint32_t thread_slice;
+    uint32_t thread_slice_bad_line;
     /* gpu_barrier_l2 = off | on | alternate: whether a game barrier that
        invalidates texture or shader caches also flushes and invalidates the
        GPU's L2 cache (O2N_BARRIER_L2_*). off, the default, is what the

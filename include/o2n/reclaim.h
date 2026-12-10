@@ -16,6 +16,18 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define O2N_CMP_EVENT_COUNT 64
+enum { O2N_CMP_EVENT_COMPRESS = 1, O2N_CMP_EVENT_MAP, O2N_CMP_EVENT_FAULT,
+       O2N_CMP_EVENT_RECOVERY };
+typedef struct {
+    uint64_t addr, size, tick, thread;
+    uint32_t path, result;
+} O2nCmpEvent;
+
+/* A bounded, lock-free snapshot for exception diagnostics. */
+uint64_t o2n_cmp_event_count(void);
+bool o2n_cmp_event_get(uint64_t index, O2nCmpEvent *event);
+
 /* Allocates the pass's bookkeeping and turns partial-chunk reclaims on.
    Launcher thread, after the lazy heap is set up. Returns false (and logs)
    if it cannot; reclaims are then off. */
@@ -28,22 +40,18 @@ bool o2n_reclaim_init(void);
 void o2n_reclaim_own(void);
 
 /* Compressed give-back of cold non-zero chunks of the game's own memory
-   (o2n/owncmp.h): wanted = the game.ini's memory_compress, on with memory =
-   lazy by default. It turns on with the own-memory reclaims (a pass then
+   (o2n/owncmp.h): wanted = the game.ini's memory_compress, off by default
+   and only with memory = lazy. It turns on with the own-memory reclaims (a pass then
    compresses what the zero give-back left, after it). Launcher thread,
    after o2n_reclaim_own. */
 void o2n_reclaim_compress(bool wanted);
 
-/* MapPhysicalMemory with the compressed chunks of [addr, addr + size)
-   restored first and their age started over (o2n/owncmp.h): the map fn of
-   the give-back ops while compressed give-back is on. Game threads (raw
-   SVC, no locks); the result is the map's. */
+/* Maps the range and restores compressed chunks while the other game
+   threads are paused. Returns the mapping or restore failure. */
 uint32_t o2n_cmp_svc_map(uint64_t addr, uint64_t size);
 
-/* Restores the compressed chunk at addr on the faulting thread (the
-   exception entry calls it, commit_asm.s, with the restore window claimed
-   and on the restore's own stack). Returns 0, 1 if it is not compressed,
-   2 if the restore failed (the crash path says so). No locks, no heap. */
+/* Maps and restores a faulted chunk on the restore stack with the restore
+   lock held. Returns 0 on success or 2 on failure. */
 uint32_t o2n_cmp_restore_fault_locked(uint64_t addr);
 
 /* Supervisor thread, every poll: a pass when the free memory is below the
