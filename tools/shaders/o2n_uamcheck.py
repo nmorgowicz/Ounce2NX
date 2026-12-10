@@ -56,7 +56,8 @@ def sources(work):
 def compiler(uam, tmp):
     opts = types.SimpleNamespace(tools={"uam": sb.file_hash([uam]),
                                         "uam_id": sb.uam_source_id(uam)},
-                                 uam=uam, work=tmp, timeout=3600, maxregs={}, mem=None)
+                                 uam=uam, work=tmp, timeout=3600, maxregs={}, mem=None,
+                                 batch_jobs=0)
     return sb.Compiler(opts)
 
 

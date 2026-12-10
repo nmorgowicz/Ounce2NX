@@ -62,6 +62,13 @@
 	 "id": "942c07f6147fda9d",
 	 "what": "the GLSL copy propagation pass allocates no empty 'dsts' sets, so a build is faster; not the codegen",
 	 "rule": []
+	},
+	{
+	 "id": "85fe4a740d6f68b6",
+	 "what": "a block reached by a tree edge and then a cross edge (the exit block of a main function that returns early) is no longer left out of the code: such a shader came out without its EXIT",
+	 "rule": [
+	  {"glsl": "\\breturn\\s*;[ \\t]*\\r?\\n[ \\t]{4,}\\}"}
+	 ]
 	}
  ]
 }

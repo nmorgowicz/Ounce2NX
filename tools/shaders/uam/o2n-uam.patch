@@ -275,6 +275,48 @@ index 7ac4268..34e2e3b 100644
     case TGSI_FILE_BUFFER:
     case TGSI_FILE_MEMORY:
        for (c = 0; c < 4; ++c) {
+diff --git a/mesa-imported/codegen/nv50_ir_graph.cpp b/mesa-imported/codegen/nv50_ir_graph.cpp
+index e9a9981..574ad78 100644
+--- a/mesa-imported/codegen/nv50_ir_graph.cpp
++++ b/mesa-imported/codegen/nv50_ir_graph.cpp
+@@ -280,6 +280,10 @@ public:
+    virtual void reset() { pos = 0; }
+ 
+ private:
++   // Node::tag while searching: the edges seen so far, and whether the first
++   // of them was a cross edge (which queued the node already).
++   enum { TAG_COUNT = 0xffff, TAG_CROSS = 0x10000 };
++
+    void search(Graph::Node *node, const int sequence)
+    {
+       Stack bb, cross;
+@@ -300,14 +304,24 @@ private:
+             switch (ei.getType()) {
+             case Graph::Edge::TREE:
+             case Graph::Edge::FORWARD:
+-               if (++(ei.getNode()->tag) == ei.getNode()->incidentCountFwd())
++               if ((++(ei.getNode()->tag) & TAG_COUNT) == ei.getNode()->incidentCountFwd())
+                   bb.push(ei.getNode());
+                break;
+             case Graph::Edge::BACK:
+                continue;
+             case Graph::Edge::CROSS:
+-               if (++(ei.getNode()->tag) == 1)
++               if ((++(ei.getNode()->tag) & TAG_COUNT) == 1) {
++                  ei.getNode()->tag |= TAG_CROSS;
+                   cross.push(ei.getNode());
++               } else
++               // The last edge into a node that no earlier edge queued (a
++               // tree edge came first): without this the node was never
++               // visited, and the CFG lacked it. The exit block of a main
++               // function that returns early is one: it has a tree edge from
++               // the fall-through and a cross edge from each return.
++               if (!(ei.getNode()->tag & TAG_CROSS) &&
++                   (ei.getNode()->tag & TAG_COUNT) == ei.getNode()->incidentCountFwd())
++                  bb.push(ei.getNode());
+                break;
+             default:
+                assert(!"unknown edge kind in CFG");
 diff --git a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
 index a3ff9a6..b655e50 100644
 --- a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
