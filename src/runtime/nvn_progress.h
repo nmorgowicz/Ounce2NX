@@ -50,6 +50,9 @@ void nvn_progress_marker_bound(NvnQueueHost *q, const NvnReplayState *rs);
    markers set. */
 void nvn_progress_marker_submitted(NvnQueueHost *q);
 
+/* Start or end of a queue-slot lifetime: discard its marker state. */
+void nvn_progress_queue_reset(uint32_t qi);
+
 /* The marker lines of a graphics stall report (nvn_dk.c gpu_stuck_report).
    With markers set. */
 void nvn_progress_marker_report(void);

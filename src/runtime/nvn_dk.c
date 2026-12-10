@@ -4347,6 +4347,7 @@ static uint32_t queue_init(uint32_t slot, uint32_t flags)
     NvnQueueHost *q = &g_nvn.queues[slot - 1];
     QueueRing *r = &g_rings[slot - 1];
     memset(r, 0, sizeof(*r));
+    nvn_progress_queue_reset(slot - 1);
     memset(&q->rs, 0, sizeof(q->rs));
     if (slot >= 1 && slot <= NVN_MAX_QUEUES) {
         memset(g_push_cs[slot - 1], 0, sizeof(g_push_cs[0]));
@@ -4502,6 +4503,7 @@ static uint32_t queue_fini(uint32_t slot)
     q->main = false;
     q->cb = NULL;
     r->ring = NULL;
+    nvn_progress_queue_reset(slot - 1);
     __atomic_store_n(&q->used, 0, __ATOMIC_RELEASE);
     return 0;
 }

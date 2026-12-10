@@ -7,6 +7,7 @@
 #include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "nvn_progress.h"
+#include "nvn_progress_observation.h"
 #include "nvn_stall.h"
 
 /* Restricted diagnostic draw markers. Slots are reclaimed only after a
@@ -20,6 +21,7 @@ typedef struct {
     volatile uint32_t state; /* 0 free, 1 in current list, 2 submitted, 3 completed, 4 polling */
 } DrawMarker;
 static DrawMarker g_draw_marker_ring[DRAW_MARKER_RING];
+static NvnMarkerObservation g_replay_observed[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_record[NVN_MAX_QUEUES];
 static uint64_t g_draw_marker_last_key[NVN_MAX_QUEUES];
 static uint32_t g_draw_marker_last_op[NVN_MAX_QUEUES];
@@ -34,6 +36,23 @@ uint32_t nvn_progress_op_mask;
    its caches to flush, so a passed fence means the draw's work is done, not
    only that the GPU's front end passed it. */
 bool nvn_progress_marker_flush;
+
+void nvn_progress_queue_reset(uint32_t qi)
+{
+    if (qi >= NVN_MAX_QUEUES) {
+        return;
+    }
+    for (uint32_t i = 0; i < DRAW_MARKER_RING; i++) {
+        if (g_draw_marker_ring[i].queue == qi) {
+            __atomic_store_n(&g_draw_marker_ring[i].state, 0, __ATOMIC_RELEASE);
+        }
+    }
+    nvn_marker_observation_reset(&g_replay_observed[qi]);
+    g_draw_marker_last_record[qi] = 0;
+    g_draw_marker_last_key[qi] = 0;
+    g_draw_marker_last_op[qi] = 0;
+    g_draw_marker_last_seq[qi] = 0;
+}
 
 void o2n_nvn_set_draw_markers(const uint64_t *keys, uint32_t n)
 {
@@ -53,7 +72,7 @@ void o2n_nvn_set_draw_marker_flush(bool flush)
     nvn_progress_marker_flush = flush;
 }
 
-static void draw_marker_poll(uint32_t i)
+static void draw_marker_poll(uint32_t i, bool replay_poll)
 {
     DrawMarker *m = &g_draw_marker_ring[i];
     uint32_t expected = 2;
@@ -69,6 +88,13 @@ static void draw_marker_poll(uint32_t i)
             __atomic_store_n(&g_draw_marker_last_key[qi], m->key, __ATOMIC_RELAXED);
             __atomic_store_n(&g_draw_marker_last_op[qi], m->op, __ATOMIC_RELAXED);
             __atomic_store_n(&g_draw_marker_last_seq[qi], m->seq, __ATOMIC_RELEASE);
+        }
+        if (qi < NVN_MAX_QUEUES) {
+            NvnMarkerObservation *o = &g_replay_observed[qi];
+            bool newest = !o->valid || m->seq > o->seq;
+            uint64_t ticks = replay_poll && newest ? armGetSystemTick() : 0;
+            nvn_marker_observation_update(o, replay_poll, m->record, m->key, m->seq, m->op,
+                                          m->aux, ticks);
         }
         __atomic_store_n(&m->state, 3, __ATOMIC_RELEASE);
     } else {
@@ -87,7 +113,7 @@ static void draw_marker_after(NvnQueueHost *q, uint64_t key, uint32_t op, uint32
         DrawMarker *m = &g_draw_marker_ring[i];
         uint32_t state = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
         if (state == 2) {
-            draw_marker_poll(i);
+            draw_marker_poll(i, true);
             state = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
         }
         if (state != 0 && state != 3) {
@@ -152,7 +178,7 @@ bool nvn_progress_marker_bracket(uint32_t qi, uint64_t *done_rec)
     for (uint32_t i = 0; i < DRAW_MARKER_RING; i++) {
         if (g_draw_marker_ring[i].queue == qi &&
             __atomic_load_n(&g_draw_marker_ring[i].state, __ATOMIC_ACQUIRE) == 2) {
-            draw_marker_poll(i);
+            draw_marker_poll(i, false);
         }
     }
     uint64_t done_seq = __atomic_load_n(&g_draw_marker_last_seq[qi], __ATOMIC_ACQUIRE);
@@ -171,6 +197,21 @@ static const char *marker_name(uint32_t op)
     case O2N_OP_MARKER_PROGRAM: return "program";
     default: return "draw/dispatch";
     }
+}
+
+static void replay_observation_log(uint32_t qi)
+{
+    const NvnMarkerObservation *o = &g_replay_observed[qi];
+    if (!o->valid) {
+        O2N_INFO("stall: NVN markers queue %u: observation during replay before failure "
+                 "notification unavailable (no successful replay-time fence poll)",
+                 qi + 1);
+        return;
+    }
+    O2N_INFO("stall: NVN markers queue %u: observed during replay before failure notification: "
+             "record %lu %s key %016lx aux 0x%lx at %lu ns (not proof the channel was healthy)",
+             qi + 1, (unsigned long)o->record, marker_name(o->op), (unsigned long)o->key,
+             (unsigned long)o->aux, (unsigned long)armTicksToNs(o->ticks));
 }
 
 static const char *counter_pool_cache(uint64_t addr)
@@ -197,10 +238,11 @@ void nvn_progress_marker_report(void)
     uint32_t pending = 0;
     for (uint32_t i = 0; i < DRAW_MARKER_RING; i++) {
         if (__atomic_load_n(&g_draw_marker_ring[i].state, __ATOMIC_ACQUIRE) == 2) {
-            draw_marker_poll(i);
+            draw_marker_poll(i, false);
         }
     }
     for (uint32_t qi = 0; qi < NVN_MAX_QUEUES; qi++) {
+        replay_observation_log(qi);
         uint64_t first = UINT64_MAX;
         const DrawMarker *unconfirmed = NULL;
         uint32_t unconfirmed_state = 0;
@@ -237,10 +279,12 @@ void nvn_progress_marker_report(void)
                 uint64_t record = __atomic_load_n(&g_draw_marker_last_record[qi], __ATOMIC_RELAXED);
                 uint64_t key = __atomic_load_n(&g_draw_marker_last_key[qi], __ATOMIC_RELAXED);
                 if (op) {
-                    O2N_INFO("stall: NVN markers queue %u: last-passed record %lu %s",
+                    O2N_INFO("stall: NVN markers queue %u: last-passed after report-time polls "
+                             "record %lu %s",
                              qi + 1, (unsigned long)record, marker_name(op));
                 } else {
-                    O2N_INFO("stall: NVN markers queue %u: last-passed record %lu %s key %016lx",
+                    O2N_INFO("stall: NVN markers queue %u: last-passed after report-time polls "
+                             "record %lu %s key %016lx",
                              qi + 1, (unsigned long)record, marker_name(op), (unsigned long)key);
                 }
             } else {
