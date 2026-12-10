@@ -83,7 +83,18 @@ choices stay in `local.ini`.
 Everything else goes to the console in `game.ini` (`sdftp.py push-ini`, no
 new title needed):
 
-- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
+- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`, and
+  `memory_compress = on | off` (on by default, with `memory = lazy` only):
+  when memory runs short, the runtime also compresses cold non-zero 64 KiB
+  chunks of the memory the game maps itself (not touched for 8 passes or
+  more, and two scans of its bytes at least 8 s apart read the same hash,
+  oldest first, only if they compress to half their bytes or better) and
+  gives them back; a touch of that memory, an SVC argument naming it or a
+  pool made over it restores it first (the chunk is filled through an
+  address-space alias that keeps it invisible until its bytes are whole).
+  The compressed store takes at most 48 MiB of the runtime's heap, counted
+  against the gain; the reclaim log lines report what it held, the ratio and
+  the restores;
 - settings defaults: `render`, `dynamic_floor`, `texture_size` and the
   like, as in `config/settings.ini.example`;
 - patches, options, scene sizes, shader swaps and GPU switches, including

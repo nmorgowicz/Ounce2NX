@@ -50,6 +50,7 @@ const uint8_t k_dk_stage[NVN_STAGES] = {DkStage_Vertex,   DkStage_Fragment, DkSt
 #include "o2n/cpuload.h"
 #include "o2n/gate.h"
 #include "o2n/giveback.h"
+#include "o2n/owncmp.h"
 #include "o2n/bisect.h"
 #include "o2n/dither.h"
 #include "o2n/gfx.h"
@@ -1681,7 +1682,7 @@ static uint64_t g_gb_lost_bits[(GB_MAX_ALIAS >> O2N_GB_SHIFT) / 64]; /* O2nGbKee
 static bool g_gb_up, g_gb_tried;
 uint8_t g_nvn_gb_test, g_nvn_force_noimage;
 static uint32_t g_gb_pools, g_gb_take_fail;
-static const O2nGbOps k_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero};
+static const O2nGbOps k_gb_ops = {o2n_commit_svc_unmap, o2n_cmp_svc_map, o2n_safe_all_zero};
 
 bool o2n_nvn_own_images(void)
 {
@@ -2108,6 +2109,9 @@ void o2n_nvn_gb_forget(uint64_t addr, uint64_t size)
     if (__atomic_load_n(&g_gb_up, __ATOMIC_ACQUIRE)) {
         (void)o2n_gb_forget(&g_o2n_gb, addr, size);
         o2n_gb_keep_forget(&g_o2n_gb_keep, &g_o2n_gb, addr, size);
+        /* The compressed chunks inside are no longer held: the game mapped
+           or unmapped the memory itself (o2n/owncmp.h). */
+        o2n_cmp_forget(&g_o2n_owncmp, addr, size);
     }
 }
 

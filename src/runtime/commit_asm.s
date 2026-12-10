@@ -26,7 +26,11 @@
  *    back the game's own memory too (g_o2n_gb.own), a permission fault in
  *    that range (a reclaim's read-only moment) and a translation fault in a
  *    chunk whose bit is clear (mapped again by another thread meanwhile)
- *    are retried like the lazy heap's repeats;
+ *    are retried like the lazy heap's repeats; after the map, a chunk the
+ *    compressed give-back holds (o2n/owncmp.h) is restored first
+ *    (o2n_cmp_restore_fault_locked, on the runtime's own stack with the
+ *    restore window held), the entry going to the crash path when that
+ *    fails;
  *  - a data abort at o2n_safe_all_zero's load resumes at its fix-up, which
  *    returns -1 (diagnostics read memory the game owns: a buffer in an IPC
  *    request is NotMapped until the reply, kern_k_page_table_base.cpp);
@@ -81,6 +85,18 @@
 #define GB_TAKEN  0x30
 #define GB_FAULTS 0x38
 #define GB_OWN    0x40
+
+/* O2nOwnCmp (o2n/owncmp.h; offsets asserted there): the compressed
+   give-back's chunks (commit_asm.s maps a given-back chunk again, then the
+   C restore decompresses it). */
+#define CMP_READY 0x00
+#define CMP_BITS  0x08
+#define CMP_BASE  0x10
+#define CMP_SIZE  0x18
+#define CMP_WINDOW  0xc0 /* the restore window's address (0: none) */
+#define CMP_WSTACK  0xc8 /* the top of the restore's own stack */
+#define CMP_KEPTSP  0xd0 /* the entry's frame, over the restore call */
+#define CMP_BUSY    0xd8 /* the restore window (and stack) is in use */
 
     .macro load_state reg
     adrp    \reg, g_o2n_commit
@@ -435,7 +451,7 @@ __wrap___libnx_exception_entry:
     load_state x4
     b       4b
 92: and     x2, x2, #0xffffffffffff0000
-    sub     sp, sp, #0x70           /* x0, x1, x9..x17, the chunk index, the chunk, waits */
+    sub     sp, sp, #0x80           /* x0, x1, x9..x17, the chunk, waits, held */
     stp     x0, x1, [sp, #0x00]
     stp     x9, x10, [sp, #0x10]
     stp     x11, x12, [sp, #0x20]
@@ -443,6 +459,52 @@ __wrap___libnx_exception_entry:
     stp     x15, x16, [sp, #0x40]
     stp     x17, x8, [sp, #0x50]
     stp     x2, xzr, [sp, #0x60]
+    str     xzr, [sp, #0x70]        /* the window is not held (yet) */
+    /* A compressed chunk (o2n/owncmp.h)? The restore window is claimed
+       before the map: the map makes fresh zero pages visible, and only the
+       window keeps their fill invisible (svcMapMemory locks the chunk with
+       no access while the decompressor fills it through the alias). The
+       chunk's bytes are whole before any thread can touch it. Without the
+       window (the compressed give-back is off) the map runs as before. */
+    adrp    x5, g_o2n_owncmp
+    add     x5, x5, :lo12:g_o2n_owncmp
+    ldr     w6, [x5, #CMP_READY]
+    cbz     w6, 93f
+    ldr     x9, [x5, #CMP_BASE]
+    ldr     x7, [x5, #CMP_SIZE]
+    lsr     x7, x7, #16             /* chunks covered: the compressed range
+                                       stops at the side range when it is */
+    sub     x6, x2, x9
+    lsr     x6, x6, #16             /* chunk index (O2N_GB_SHIFT) */
+    cmp     x6, x7
+    b.hs    93f
+    ldr     x11, [x5, #CMP_BITS]
+    cbz     x11, 93f
+    lsr     x7, x6, #6
+    ldr     x11, [x11, x7, lsl #3]
+    lsr     x11, x11, x6
+    tbz     x11, #0, 93f
+    ldr     x10, [x5, #CMP_WINDOW]
+    cbz     x10, 93f
+    /* The window is claimed. A holder restoring before an SVC may share
+       this core at a lower priority, so a busy window sleeps (a real sleep:
+       a yield only gives the core to equal priorities). The SVC clears
+       x8..x17 and keeps x0..x7 apart from x0, its argument. */
+    add     x13, x5, #CMP_BUSY
+    mov     w12, #1
+97: ldaxr   w11, [x13]
+    cbnz    w11, 89f
+    stlxr   w11, w12, [x13]
+    cbnz    w11, 97b
+    str     w12, [sp, #0x70]        /* held: the release below runs */
+    b       93f
+89: clrex
+    movz    x0, #0x86a0
+    movk    x0, #0x1, lsl #16       /* 100000 ns */
+    svc     #0x0B                   /* SleepThread */
+    add     x13, x5, #CMP_BUSY
+    mov     w12, #1
+    b       97b
 93: ldr     x0, [sp, #0x60]
     mov     x1, #0x10000
     svc     #0x2C                   /* MapPhysicalMemory(chunk, 64 KiB): clears x8..x17 */
@@ -475,8 +537,59 @@ __wrap___libnx_exception_entry:
     ldp     x15, x16, [sp, #0x40]
     ldp     x17, x8, [sp, #0x50]
     ldp     x0, x1, [sp, #0x00]
-    add     sp, sp, #0x70
-    cbnz    w6, 99f
+    ldr     w7, [sp, #0x70]         /* the window is held */
+    cbnz    w6, 98f                 /* the map failed */
+    cbz     w7, 40f                 /* mapped, not compressed: the bit clear
+                                       follows */
+    /* The restore, on the runtime's own stack (the kernel's exception stack
+       is 0x140 bytes, far too small for the decompress chain): the window
+       is held, so the chunk is invisible while its bytes come back. The
+       call clobbers x0, x1 and x9..x17 (they wait on the stack); sp waits
+       in keptsp. No locks, no heap, no logging in the restore: the faulting
+       thread may hold any of the runtime's locks. */
+    adrp    x9, g_o2n_owncmp
+    add     x9, x9, :lo12:g_o2n_owncmp
+    mov     x12, sp
+    str     x12, [x9, #CMP_KEPTSP]
+    ldr     x10, [x9, #CMP_WSTACK]
+    mov     sp, x10
+    mov     x0, x2                  /* the chunk address */
+    bl      o2n_cmp_restore_fault_locked
+    adrp    x9, g_o2n_owncmp
+    add     x9, x9, :lo12:g_o2n_owncmp
+    ldr     x10, [x9, #CMP_KEPTSP]
+    mov     sp, x10
+    add     x13, x9, #CMP_BUSY
+    stlr    wzr, [x13]              /* the window is free (release) */
+    cmp     w0, #2
+    b.eq    96f                     /* the restore failed: the crash path says
+                                       so; the window is free already */
+    b       40f
+98: /* The map or the restore failed (w6): release the window if this thread
+       holds it, give the frame back and let the crash path say so. */
+    cbz     w7, 96f
+    adrp    x6, g_o2n_owncmp
+    add     x6, x6, :lo12:g_o2n_owncmp
+    add     x13, x6, #CMP_BUSY
+    stlr    wzr, [x13]
+96: ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldp     x17, x8, [sp, #0x50]
+    ldp     x0, x1, [sp, #0x00]
+    add     sp, sp, #0x80
+    b       99f
+
+    /* The chunk is mapped and whole: its bit in g_o2n_gb goes, the pass's
+       counters follow, and the thread resumes. */
+40: ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldp     x17, x8, [sp, #0x50]
+    ldp     x0, x1, [sp, #0x00]
+    add     sp, sp, #0x80
     adrp    x4, g_o2n_gb
     add     x4, x4, :lo12:g_o2n_gb
     ldr     x5, [x4, #GB_BITS]

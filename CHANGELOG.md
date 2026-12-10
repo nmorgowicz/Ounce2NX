@@ -7,6 +7,13 @@ a version's list into its release notes (`scripts/release-notes.sh`).
 
 ### New
 
+- When memory runs short, the runtime can compress cold non-zero chunks of
+  the memory a game maps itself and give them back, after the all-zero
+  chunks (the compressed give-back). What the game touches again, an SVC
+  argument names, or a pool is made over is restored first. A game profile
+  turns it off with `memory_compress = off` (on by default, with
+  `memory = lazy`). The reclaim log lines report the chunks and the ratio,
+  the restores and the store's size.
 - The desktop app runs natively on Windows: a portable folder with no
   WSL, plus `.cmd` scripts to build it from source.
 - While translating and compiling shaders, the progress says about how

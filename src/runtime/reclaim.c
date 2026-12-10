@@ -2,6 +2,7 @@
    process runs short. See o2n/reclaim.h. Runtime threads only. */
 
 #include <switch.h>
+#include <switch/kernel/virtmem.h>
 
 #include <malloc.h>
 
@@ -16,6 +17,7 @@
 #include "o2n/gfx.h"
 #include "o2n/giveback.h"
 #include "o2n/loader.h"
+#include "o2n/owncmp.h"
 #include "o2n/reclaim.h"
 
 /* A pass runs when less than this is free in the process. The NVN service
@@ -101,6 +103,10 @@ static struct {
        names them), batches that left them all out (too many pools or SVC
        ranges), bytes given back. */
     uint64_t own_runs, own_busy, own_not_zero, own_failed, own_skipped, own_refused, own_bytes;
+    /* The compressed give-back: chunks left out (a pool or an SVC names
+       them, or they are no plain memory), failed unmaps, pauses that could
+       not list the ranges in flight. */
+    uint64_t cmp_skipped, cmp_failed, cmp_refused;
     /* The data finalized pools left (o2n/giveback.h O2nGbKeep): runs given
        back, bytes, runs forgotten because their bytes are not all zero or
        they are no plain memory any more, failed unmaps, runs left (a live
@@ -261,6 +267,22 @@ static uint32_t g_nspans;
 static bool g_spans_full;
 static bool g_own_on; /* own-memory reclaims, after their self-test */
 static uint64_t g_own_lo, g_own_hi, g_own_cursor;
+
+/* The compressed give-back (o2n/owncmp.h): wanted (game.ini
+   memory_compress), and on once the own-memory reclaims passed their
+   self-test and the store's bookkeeping fits. */
+static bool g_cmp_wanted, g_cmp_on;
+/* Cold non-zero chunks the prescan kept, oldest first at the pass (the
+   game's own memory, outside the pools). */
+typedef struct {
+    uint64_t addr;
+    uint8_t age;
+} ColdRun;
+#define OWN_CMP_MAX 4096 /* chunks per pass at most (256 MiB) */
+#define OWN_CMP_HASH 256 /* candidates whose bytes are hashed per pass at most */
+static ColdRun g_cold[OWN_CMP_MAX];
+static uint32_t g_ncold;
+static uint32_t g_hashes; /* candidates hashed this pass, at most OWN_CMP_HASH */
 static struct {
     uint64_t read, pooled, out, unread, zero, queries;
     bool too_many_pools;
@@ -420,6 +442,26 @@ static uint64_t own_scan_part(uint64_t from, uint64_t to, uint32_t *budget)
                     own_run_add(c);
                     continue;
                 }
+                /* Not zero: a candidate of the compressed give-back if it
+                   has not been mapped again for O2N_CMP_COLD_PASSES passes
+                   or more, and two scans of its bytes at least
+                   O2N_CMP_STABLE_NS apart read the same hash (the game's
+                   working set is not churned: a chunk the game still writes
+                   does not come back). At most OWN_CMP_HASH candidates'
+                   hashes a pass, on top of the scan's own read. */
+                uint8_t age = g_o2n_owncmp.ages[(c - g_o2n_owncmp.base) >> O2N_GB_SHIFT];
+                if (g_cmp_on && age >= O2N_CMP_COLD_PASSES && g_ncold < OWN_CMP_MAX &&
+                    g_hashes < OWN_CMP_HASH &&
+                    o2n_cmp_store_bytes(&g_o2n_owncmp) < O2N_CMP_STORE_BUDGET) {
+                    g_hashes++;
+                    if (o2n_cmp_stable(&g_o2n_owncmp, c,
+                                       o2n_cmp_hash((const void *)(uintptr_t)c),
+                                       armTicksToNs(armGetSystemTick()))) {
+                        g_cold[g_ncold].addr = c;
+                        g_cold[g_ncold].age = age;
+                        g_ncold++;
+                    }
+                }
                 own_run_end();
             }
         }
@@ -490,6 +532,8 @@ static void prescan(uint64_t want)
 {
     g_nruns = 0;
     g_run_bytes = 0;
+    g_ncold = 0;
+    g_hashes = 0;
     memset(&g_scan, 0, sizeof(g_scan));
     g_scan.want = want;
     g_block_lo = g_block_hi = 0; /* the memory map changed since the last prescan */
@@ -532,6 +576,38 @@ static void log_scan(void)
                  (unsigned long)g_stat.own_failed, (unsigned long)g_stat.own_skipped,
                  (unsigned long)g_stat.own_refused,
                  (unsigned long)__atomic_load_n(&g_o2n_gb.faults, __ATOMIC_RELAXED));
+        if (g_cmp_on) {
+            uint64_t given = g_o2n_owncmp.given, store = o2n_cmp_store_bytes(&g_o2n_owncmp);
+            O2N_INFO_LONG("memory reclaim: compressed give-back: %lu MiB given back in all (%lu "
+                     "chunks, cold after %u passes; the store holds %lu MiB of its %lu MiB "
+                     "budget, so the gain is %lu MiB); %lu restores before SVCs and pool "
+                     "mappings, %lu from faults, %lu failed, %lu chunks did not compress to "
+                     "half, %lu left out (a pool or an SVC names them, or no plain memory), "
+                     "%lu failed unmaps, %lu dropped by the game's own maps and unmaps, %lu "
+                     "restored entries freed; %lu ms compressing, %lu ms restoring; %u "
+                     "restores before SVCs without the window, %u failed",
+                     (unsigned long)(given >> 20), (unsigned long)(given >> O2N_GB_SHIFT),
+                     (unsigned)O2N_CMP_COLD_PASSES, (unsigned long)(store >> 20),
+                     (unsigned long)(O2N_CMP_STORE_BUDGET >> 20),
+                     (unsigned long)(g_o2n_owncmp.out > store ? (g_o2n_owncmp.out - store) >> 20
+                                                              : 0),
+                     (unsigned long)g_o2n_owncmp.restores_map,
+                     (unsigned long)g_o2n_owncmp.restores_fault,
+                     (unsigned long)g_o2n_owncmp.restore_failed,
+                     (unsigned long)g_o2n_owncmp.too_big,
+                     (unsigned long)g_stat.cmp_skipped, (unsigned long)g_stat.cmp_failed,
+                     (unsigned long)g_o2n_owncmp.dropped_game,
+                     (unsigned long)g_o2n_owncmp.trimmed,
+                     (unsigned long)(g_o2n_owncmp.compress_ns / 1000000ull),
+                     (unsigned long)(g_o2n_owncmp.restore_ns / 1000000ull),
+                     __atomic_load_n(&g_o2n_owncmp.window_fails, __ATOMIC_RELAXED),
+                     __atomic_load_n(&g_o2n_owncmp.restore_fails, __ATOMIC_RELAXED));
+        }
+        if (g_stat.cmp_refused) {
+            O2N_INFO_LONG("memory reclaim: compressed give-back: %lu passes could not list the "
+                     "ranges in flight",
+                     (unsigned long)g_stat.cmp_refused);
+        }
         if (g_stat.kept_runs || g_stat.kept_changed || g_stat.kept_busy || g_stat.kept_failed ||
             g_stat.kept_refused || g_stat.kept_locked || g_stat.kept_reused_left) {
             O2N_INFO_LONG("memory reclaim: data finalized pools left: %lu MiB given back in all "
@@ -702,8 +778,71 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
         }
         /* The pools as they are now, for the own runs (sorted, no lock). */
         own_ok = ok && g_own_on && !g_held_full && own_spans();
+        /* The game is paused, so no fault restores while entries go: the
+           store's restored entries (the exception entry cannot free: the
+           faulting thread may hold the heap's lock) are freed here. */
+        if (own_ok && g_cmp_on) {
+            o2n_cmp_trim(&g_o2n_owncmp);
+        }
     }
-    if (ok && kept) {
+    if (ok && kept == 3) {
+        /* The compressed give-back (o2n/owncmp.h): the cold non-zero chunks
+           the prescan kept, each with one read, one compress and one unmap.
+           A chunk a pool covers or an SVC names, one given back already or
+           no plain memory stays as it is; a failed unmap leaves it mapped
+           (the store entry goes, it is writable again). */
+        g_stat.pauses++;
+        if (!own_ok) {
+            g_stat.cmp_refused++;
+            *more = 0;
+        } else {
+            *more = 0;
+            while (*next < g_ncold && *got < want &&
+                   o2n_cmp_store_bytes(&g_o2n_owncmp) < O2N_CMP_STORE_BUDGET) {
+                *more = 1;
+                const ColdRun *cd = &g_cold[(*next)++];
+                uint64_t a = cd->addr;
+                if (in_spans(a, OWN_CHUNK) || held_by_svc(a, OWN_CHUNK) ||
+                    o2n_gb_is_out(&g_o2n_gb, a) ||
+                    o2n_cmp_is_compressed(&g_o2n_owncmp, a) || !plain(a, OWN_CHUNK)) {
+                    g_stat.cmp_skipped++;
+                } else if (protect(a, OWN_CHUNK, false)) {
+                    g_stat.cmp_failed++;
+                } else if (o2n_cmp_save(&g_o2n_owncmp, a, (const void *)(uintptr_t)a,
+                                        OWN_CHUNK) &&
+                           !o2n_commit_svc_unmap(a, OWN_CHUNK)) {
+                    /* Unmapped: the marks go on while no one can fault on
+                       the chunk (compressed first, so a fault that slips in
+                       before o2n_gb_mark_out finds the data in the store). */
+                    if (o2n_cmp_given(&g_o2n_owncmp, a) && o2n_gb_mark_out(&g_o2n_gb, a, OWN_CHUNK)) {
+                        *got += OWN_CHUNK;
+                    } else {
+                        /* A race took the chunk's g_o2n_gb bit first: the
+                           chunk is unmapped and its only copy is in the
+                           store. Retracting would free that copy and lose
+                           the chunk: map it again and restore instead (the
+                           restore takes the compressed mark off and the
+                           trim frees the entry with the game paused). A map
+                           that fails leaves the marks as they are: the
+                           chunk's data stays in the store and a fault or a
+                           pre-SVC map restores it. */
+                        if (o2n_commit_svc_map(a, OWN_CHUNK) == 0) {
+                            o2n_cmp_restore(&g_o2n_owncmp, a, (void *)(uintptr_t)a, false);
+                        } else {
+                            g_stat.cmp_failed++;
+                        }
+                    }
+                } else {
+                    o2n_cmp_retract(&g_o2n_owncmp, a);
+                    (void)protect(a, OWN_CHUNK, true);
+                    g_stat.cmp_failed++;
+                }
+                if (armTicksToNs(armGetSystemTick() - t0) >= pause_ns) {
+                    break;
+                }
+            }
+        }
+    } else if (ok && kept) {
         g_stat.pauses++;
         if (own_ok) {
             *more = kept_batch(next, want, got, t0, pause_ns, kept == 2);
@@ -818,6 +957,17 @@ static void prescan_low(uint64_t want)
     }
 }
 
+static int cold_cmp(const void *a, const void *b)
+{
+    /* The oldest first: the most passes without being mapped again, then
+       the lower address (stable enough; ties go either way). */
+    const ColdRun *x = a, *y = b;
+    if (x->age != y->age) {
+        return y->age - x->age;
+    }
+    return x->addr < y->addr ? -1 : x->addr > y->addr;
+}
+
 /* failed: a map has failed (the game's, or the runtime's own of given-back
    memory): the reused runs of the kept data may go too, last. */
 static uint64_t pass(uint64_t want, bool background, bool failed)
@@ -825,6 +975,9 @@ static uint64_t pass(uint64_t want, bool background, bool failed)
     if (!g_ready || !g_o2n_commit.enabled || !want ||
         __atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE)) {
         return 0;
+    }
+    if (g_cmp_on) {
+        o2n_cmp_age_pass(&g_o2n_owncmp);
     }
     if (want > RECLAIM_MAX_PASS) {
         want = RECLAIM_MAX_PASS;
@@ -866,6 +1019,25 @@ static uint64_t pass(uint64_t want, bool background, bool failed)
                 break;
             }
             if (more == 2 && ++locked > 8) {
+                break;
+            }
+            if (more) {
+                svcSleepThread(gap_ns);
+            }
+        }
+    }
+    /* Then the compressed give-back (o2n/owncmp.h): the cold non-zero chunks
+       the prescan kept, oldest first, with the game paused as the runs
+       above were. It stops when want is met or the store is full (its own
+       bytes count against the gain). */
+    if (g_cmp_on && g_ncold && !stopped) {
+        qsort(g_cold, g_ncold, sizeof(ColdRun), cold_cmp);
+        uint32_t cnext = 0;
+        int more = 1;
+        while (more && cnext < g_ncold && got < want &&
+               o2n_cmp_store_bytes(&g_o2n_owncmp) < O2N_CMP_STORE_BUDGET &&
+               resource_left() > RECLAIM_RESOURCE_SPARE) {
+            if (!batch(&cnext, want, &got, pause_ns, 3, &more)) {
                 break;
             }
             if (more) {
@@ -929,6 +1101,7 @@ void o2n_reclaim_tick(void)
     uint64_t want = left < RECLAIM_BELOW ? RECLAIM_BELOW - left : 0;
     want += oom ? RECLAIM_OOM_WANT : (64ull << 20);
     uint64_t passes0 = g_stat.passes, refused0 = g_stat.refused;
+    uint64_t cmp_given0 = g_o2n_owncmp.given;
     uint32_t rc0 = g_stat.last_rc; /* kept for its log line, unless this pass sets one */
     g_stat.last_rc = 0;
     uint64_t got = pass(want, left >= RECLAIM_URGENT && !oom, oom);
@@ -964,6 +1137,16 @@ void o2n_reclaim_tick(void)
         bool ran = g_stat.passes != passes0 && g_stat.refused == refused0 && !cut;
         if (!got && (ran || !g_o2n_commit.enabled)) {
             __atomic_add_fetch(&g_o2n_commit.oom_empty, 1, __ATOMIC_RELEASE);
+        }
+        /* Whether compression found memory for the failed map: the chunks it
+           gave back are the ones the zero give-back had left. */
+        uint64_t cmp_given = g_o2n_owncmp.given - cmp_given0;
+        if (cmp_given) {
+            O2N_INFO("memory reclaim: the pass for the failed map gave back %lu MiB, %lu MiB of "
+                     "it compressed (%lu chunks, the store holds %lu MiB; the map can try again)",
+                     (unsigned long)(got >> 20), (unsigned long)(cmp_given >> 20),
+                     (unsigned long)(cmp_given >> O2N_GB_SHIFT),
+                     (unsigned long)(o2n_cmp_store_bytes(&g_o2n_owncmp) >> 20));
         }
     }
     if (got < (1ull << 20) && (g_stat.passes & (g_stat.passes - 1))) {
@@ -1218,6 +1401,161 @@ void o2n_reclaim_own(void)
              "most %lu KiB",
              (unsigned long)g_own_lo, (unsigned long)g_own_hi,
              (unsigned long)(OWN_RUN_MAX >> 10));
+    if (g_cmp_wanted) {
+        o2n_reclaim_compress(true);
+    }
+}
+
+void o2n_reclaim_compress(bool wanted)
+{
+    g_cmp_wanted = wanted;
+    if (!wanted || !g_own_on || o2n_cmp_ready(&g_o2n_owncmp)) {
+        return;
+    }
+    /* The bookkeeping over the game's own memory (o2n/reclaim.h own range):
+       one bit, one age byte and one hash pair per 64 KiB chunk. */
+    uint64_t size = g_own_hi - g_own_lo;
+    size_t words = o2n_gb_words(size);
+    size_t chunks = size >> O2N_GB_SHIFT;
+    uint64_t *bits = calloc(words, sizeof(uint64_t));
+    uint8_t *ages = calloc(chunks, 1);
+    uint64_t *hashes = calloc(chunks, sizeof(uint64_t));
+    uint64_t *hash_at = calloc(chunks, sizeof(uint64_t));
+    /* The restore's window: 64 KiB of free stack-region address space (the
+       kernel allows MapMemory only onto free space there, and the
+       reservation keeps libnx's allocator out). While a chunk's bytes come
+       back, svcMapMemory locks the chunk itself with no access, so no game
+       thread can see the fresh zero pages the map made until they are
+       whole. The restore runs on its own stack (O2N_CMP_STACK): the
+       kernel's exception stack is 0x140 bytes, far too small for the
+       decompress chain. Without either, the compressed give-back stays off:
+       restoring into a chunk other threads can see would corrupt them. */
+    void *w = NULL;
+    VirtmemReservation *rv = NULL;
+    virtmemLock();
+    w = virtmemFindStack(O2N_GB_CHUNK, 0);
+    if (w) {
+        rv = virtmemAddReservation(w, O2N_GB_CHUNK);
+    }
+    virtmemUnlock();
+    uint8_t *ws = NULL;
+    if (w && rv) {
+        ws = malloc(O2N_CMP_STACK);
+    }
+    if (!bits || !ages || !hashes || !hash_at || !ws || !w || !rv ||
+        !o2n_cmp_init(&g_o2n_owncmp, g_own_lo, size, bits, ages, hashes, hash_at,
+                      o2n_cmp_backend_ram(), O2N_CMP_ENTRIES_MAX, O2N_CMP_STORE_BUDGET)) {
+        free(bits);
+        free(ages);
+        free(hashes);
+        free(hash_at);
+        free(ws);
+        if (rv) {
+            virtmemLock();
+            virtmemRemoveReservation(rv);
+            virtmemUnlock();
+        }
+        O2N_ERR("memory reclaim: no memory for the compressed give-back's bookkeeping or its "
+                "restore window; it is off (the zero give-back works as before)");
+        return;
+    }
+    g_o2n_owncmp.window = (uint64_t)(uintptr_t)w;
+    g_o2n_owncmp.wstack = (uint64_t)(uintptr_t)ws + O2N_CMP_STACK;
+    g_cmp_on = true;
+    O2N_INFO("memory reclaim: compressed give-back: passes also compress cold non-zero chunks "
+             "of the game's own memory (not touched for %u passes or more, oldest first, at "
+             "most half their bytes) and give them back; the store holds at most %lu MiB of "
+             "the runtime's heap",
+             (unsigned)O2N_CMP_COLD_PASSES, (unsigned long)(O2N_CMP_STORE_BUDGET >> 20));
+}
+
+/* One compressed chunk restored through the window. The caller holds the
+   window: svcMapMemory maps the chunk's memory at it and locks the chunk
+   itself with no access (its state is Normal, which the kernel allows as a
+   MapMemory source; the alias makes every other thread's access fault and
+   wait), the decompressor writes through the window (its bytes land in the
+   chunk's pages), and svcUnmapMemory makes the chunk readable and writable
+   again with its bytes whole. No game thread can see the chunk until then. */
+static uint32_t cmp_restore_windowed(O2nOwnCmp *c, uint64_t addr, bool fault)
+{
+    Result rc = svcMapMemory((void *)(uintptr_t)c->window, (void *)(uintptr_t)addr,
+                             O2N_GB_CHUNK);
+    if (R_FAILED(rc)) {
+        /* No alias: the bytes still come back, written in place. The chunk
+           is visible while they do, as it is for a restore without the
+           window, but nothing is lost and its compressed mark goes. */
+        __atomic_fetch_add(&c->window_fails, 1u, __ATOMIC_RELAXED);
+        return o2n_cmp_restore(c, addr, (void *)(uintptr_t)addr, fault);
+    }
+    uint32_t r = o2n_cmp_restore(c, addr, (void *)(uintptr_t)c->window, fault);
+    Result ur = svcUnmapMemory((void *)(uintptr_t)c->window, (void *)(uintptr_t)addr,
+                               O2N_GB_CHUNK);
+    return R_SUCCEEDED(ur) ? r : 2; /* the chunk stays locked: say so */
+}
+
+/* Claims the window (and with it the restore stack). A holder on this core
+   at a lower priority would never run again under a spin, so a busy window
+   sleeps (a yield only gives the core to equal priorities). */
+static void cmp_window_claim(O2nOwnCmp *c)
+{
+    while (__atomic_exchange_n(&c->window_busy, 1u, __ATOMIC_ACQ_REL)) {
+        svcSleepThread(100000);
+    }
+}
+
+uint32_t o2n_cmp_svc_map(uint64_t addr, uint64_t size)
+{
+    O2nOwnCmp *c = &g_o2n_owncmp;
+    /* The window is claimed before the map: from the map on, the chunk is
+       visible (fresh zero pages), and only the window keeps its fill
+       invisible. Without a compressed chunk in the range there is nothing
+       to fill, and the map runs as before. */
+    bool held = false;
+    if (o2n_cmp_ready(c) && c->window &&
+        o2n_cmp_first_compressed(c, addr, size) != UINT64_MAX) {
+        cmp_window_claim(c);
+        held = true;
+    }
+    uint32_t rc = o2n_commit_svc_map(addr, size);
+    if (!rc && o2n_cmp_ready(c)) {
+        if (held) {
+            uint64_t at = addr, done = addr + size;
+            for (;;) {
+                uint64_t i = o2n_cmp_first_compressed(c, at, done - at);
+                if (i == UINT64_MAX) {
+                    break;
+                }
+                uint64_t a = c->base + (i << O2N_GB_SHIFT);
+                if (cmp_restore_windowed(c, a, false) == 2) {
+                    __atomic_fetch_add(&c->restore_fails, 1u, __ATOMIC_RELAXED);
+                }
+                at = a + O2N_GB_CHUNK;
+            }
+        } else {
+            o2n_cmp_restore_range(c, addr, size);
+        }
+        o2n_cmp_touch(c, addr, size);
+    }
+    if (held) {
+        __atomic_store_n(&c->window_busy, 0u, __ATOMIC_RELEASE);
+    }
+    return rc;
+}
+
+uint32_t o2n_cmp_restore_fault_locked(uint64_t addr)
+{
+    /* No locks, no heap, no logging: the exception entry calls it on the
+       faulting thread, on the restore stack (commit_asm.s), with the window
+       claimed (the entry claims it before it maps the chunk, so the chunk's
+       fill is invisible from the map on). The kernel lets one thread at a
+       time into a user exception, so the threads whose faults land on the
+       chunk while its bytes come back wait to enter and then resume; the
+       window holds the threads that do not fault out (cmp_restore_windowed). */
+    O2nOwnCmp *c = &g_o2n_owncmp;
+    if (!o2n_cmp_ready(c) || !c->window) {
+        return 1;
+    }
+    return cmp_restore_windowed(c, addr, true);
 }
 
 bool o2n_reclaim_init(void)

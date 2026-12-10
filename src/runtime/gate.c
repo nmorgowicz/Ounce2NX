@@ -19,6 +19,8 @@
 #include "o2n/commit_boot.h"
 #include "o2n/giveback.h"
 #include "o2n/mapstat.h"
+#include "o2n/reclaim.h"
+#include "o2n/owncmp.h"
 #include "o2n/util.h"
 
 #define RC_NOT_IMPLEMENTED 0x4201u /* kernel NotImplemented */
@@ -826,7 +828,7 @@ static uint32_t g_lazy_fail_logged, g_lazy_missed_logged[0x80];
    an IPC buffer: mapped again first, as lazy memory is, since the kernel
    answers unmapped memory there with an error, not a fault. Raw SVCs and
    atomics only. Returns the last map's result. */
-static const O2nGbOps k_gate_gb_ops = {o2n_commit_svc_unmap, o2n_commit_svc_map,
+static const O2nGbOps k_gate_gb_ops = {o2n_commit_svc_unmap, o2n_cmp_svc_map,
                                        o2n_safe_all_zero};
 static uint32_t g_gb_fail_logged;
 
@@ -1206,6 +1208,33 @@ static void phys_free_mib(uint64_t *free_mib)
 static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site)
 {
     O2nGatePhys *p = &g_o2n_gate_phys;
+    /* Compressed chunks the range touches are restored first (o2n/owncmp.h).
+       Unmapping (0x2D) a chunk the range covers only in part would leave a
+       stale copy that a later fault restores over the half the game keeps;
+       a map (0x2C) over memory the game already owns keeps the bytes of
+       pages already mapped on the console, so every compressed chunk in the
+       range comes back before it. Chunks a 0x2D covers whole are the game
+       dropping its own memory: the SVC and o2n_nvn_gb_forget below drop
+       their store entries. */
+    if (__atomic_load_n(&g_o2n_gb.bits, __ATOMIC_ACQUIRE) && in[1]) {
+        uint64_t lo = in[0] & ~(O2N_GB_CHUNK - 1);
+        if (n == 0x2C) {
+            uint64_t hi = (in[0] + in[1] + O2N_GB_CHUNK - 1) & ~(O2N_GB_CHUNK - 1);
+            if (o2n_cmp_first_compressed(&g_o2n_owncmp, lo, hi - lo) != UINT64_MAX) {
+                (void)gb_ahead(lo, hi - lo, n);
+            }
+        } else {
+            if (lo != in[0]) {
+                (void)gb_ahead(lo, O2N_GB_CHUNK, n);
+            }
+            if ((in[0] + in[1]) & (O2N_GB_CHUNK - 1)) {
+                uint64_t last = (in[0] + in[1]) & ~(O2N_GB_CHUNK - 1);
+                if (last != lo || lo == in[0]) { /* not the first edge again */
+                    (void)gb_ahead(last, O2N_GB_CHUNK, n);
+                }
+            }
+        }
+    }
     uint64_t before = mapped_in(in[0], in[1]);
     o2n_svc_invoke(r, n);
     uint32_t rc = (uint32_t)r[0];

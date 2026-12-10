@@ -234,6 +234,29 @@ uint32_t o2n_gb_back(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
     return 0;
 }
 
+uint64_t o2n_gb_mark_out(O2nGiveback *g, uint64_t addr, uint64_t size)
+{
+    uint64_t a, b;
+    if (!span(g, addr, size, false, &a, &b) || ((b - a) << O2N_GB_SHIFT) != size) {
+        return 0;
+    }
+    for (uint64_t i = a; i < b; i++) {
+        if (bit(g, i)) {
+            return 0; /* given back already: the caller would hold it twice */
+        }
+    }
+    set_bits(g, a, b - a);
+    note_drops(g, a, b - a, false);
+    __atomic_add_fetch(&g->given, size, __ATOMIC_RELAXED);
+    uint64_t out = __atomic_add_fetch(&g->out, size, __ATOMIC_RELAXED);
+    uint64_t peak = __atomic_load_n(&g->peak, __ATOMIC_RELAXED);
+    while (out > peak &&
+           !__atomic_compare_exchange_n(&g->peak, &peak, out, true, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED)) {
+    }
+    return size;
+}
+
 O2nReclaimResult o2n_gb_reclaim(O2nGiveback *g, uint64_t addr, uint64_t size,
                                 const O2nReclaimOps *ops)
 {

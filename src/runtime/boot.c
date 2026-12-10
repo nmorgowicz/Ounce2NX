@@ -2239,6 +2239,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2N_ERR("lazy memory is not available; the game gets the real heap");
         } else {
             o2n_reclaim_own();
+            o2n_reclaim_compress(gi->memory_compress);
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");

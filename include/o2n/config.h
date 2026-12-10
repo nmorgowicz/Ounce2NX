@@ -395,6 +395,11 @@ typedef struct {
     O2nMemoryMode memory;
     uint32_t lazy_heap_mib;  /* O2N_LAZY_HEAP_MIB_MIN..MAX */
     uint32_t lazy_chunk_kib; /* a power of two, 4..2048 */
+    /* memory_compress = on|off: the compressed give-back of cold non-zero
+       chunks of the game's own memory (o2n/owncmp.h). On without the line,
+       and only with memory = lazy. An invalid value keeps on and sets
+       mem_bad_line. */
+    uint32_t memory_compress;
     /* The first line of a key the runtime no longer takes (1-based, 0 if
        none) and which key it is (o2n_config_gone names it and says why):
        the boot refuses it. */

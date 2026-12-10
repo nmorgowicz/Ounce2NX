@@ -107,6 +107,12 @@ uint64_t o2n_gb_give(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
    `dropped` (if set). Returns the bytes given back. */
 uint64_t o2n_gb_drop(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops);
 
+/* Marks the whole chunks inside [addr, addr + size) (aligned, inside the
+   covered range, none of them given back yet) as given back: the caller has
+   unmapped them already and holds their bytes elsewhere (o2n/owncmp.h, the
+   compressed give-back). Returns the bytes marked. */
+uint64_t o2n_gb_mark_out(O2nGiveback *g, uint64_t addr, uint64_t size);
+
 /* Bytes of the chunks [addr, addr + size) touches that o2n_gb_drop gave back
    and that are still given back: nothing wrote them since, so they read zero
    where data was. Atomics only. */

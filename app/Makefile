@@ -214,6 +214,19 @@ o2n_dk_zcull.o: o2n_dk_zcull.cpp
 OFILES      += o2n_dk_zcull.o
 $(OUTPUT).elf: o2n_dk_zcull.o
 -include o2n_dk_zcull.d
+
+# lz4 (third_party/lz4: upstream's v1.10.0 block compressor and
+# decompressor, unmodified), as a single object: the compressed give-back's
+# compressor (src/common/owncmp.c). Upstream code: its warnings are off.
+LZ4_DIR     := $(TOPDIR)/../third_party/lz4
+lz4.o: $(LZ4_DIR)/lz4.c $(LZ4_DIR)/lz4.h
+	@echo lz4.c
+	@$(CC) -O2 $(ARCH) -ffunction-sections -fdata-sections -DNDEBUG -D__SWITCH__ -w \
+           -MMD -MP -c $< -o $@
+OFILES      += lz4.o
+$(OUTPUT).elf: lz4.o
+-include lz4.d
+owncmp.o: CFLAGS += -I$(LZ4_DIR)
 endif
 
 %.bin.o %_bin.h : %.bin
