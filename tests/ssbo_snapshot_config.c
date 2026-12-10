@@ -68,6 +68,28 @@ int main(void)
             return 1;
         }
     }
+    /* draw_skip */
+    load("");
+    assert(!gi.draw_skip.on && !gi.draw_skip_bad_line);
+    load("draw_skip = 04865110b5bd18b8\n");
+    assert(!gi.draw_skip_bad_line && gi.draw_skip.on && gi.draw_skip.after == 0 &&
+           gi.draw_skip.key == 0x04865110b5bd18b8ull);
+    load("draw_skip = 04865110B5BD18B8 after 1500\n");
+    assert(!gi.draw_skip_bad_line && gi.draw_skip.on && gi.draw_skip.after == 1500);
+    load("draw_skip = 04865110b5bd18b8\ndraw_skip = 04865110b5bd18b8 after 5\n");
+    assert(gi.draw_skip_bad_line == 4 && !gi.draw_skip.on);
+    static const char *const bad_skip[] = {
+        "draw_skip = 04865110b5bd18b\n", "draw_skip = 04865110b5bd18b8 after\n",
+        "draw_skip = 04865110b5bd18b8 after x\n", "draw_skip = 04865110b5bd18b8 later 5\n",
+        "draw_skip = 04865110b5bd18b8 after 5 x\n", "draw_skip = \n",
+    };
+    for (unsigned i = 0; i < sizeof(bad_skip) / sizeof(bad_skip[0]); i++) {
+        load(bad_skip[i]);
+        if (gi.draw_skip_bad_line != 3 || gi.draw_skip.on) {
+            fprintf(stderr, "draw_skip case %u accepted: %s", i, bad_skip[i]);
+            return 1;
+        }
+    }
     remove("ssbo_test.ini");
     return 0;
 }

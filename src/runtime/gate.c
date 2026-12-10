@@ -12,6 +12,7 @@
 #include <switch/result.h>
 
 #include "o2n/config.h"
+#include "o2n/gfx.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
 #include "o2n/commit.h"
@@ -1588,6 +1589,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         o2n_gate_describe(caller_of(f), where, sizeof(where));
         O2N_INFO("game called svcExitProcess (caller %s); backtrace:", where);
         o2n_gate_log_backtrace(O2N_LOG_INFO, game_fp);
+        o2n_nvn_draw_skip_report("exit");
         o2n_gate_stop(O2N_STOP_EXIT, 0, 0, 0, site_of(f));
         o2n_gate_park();
     }

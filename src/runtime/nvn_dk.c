@@ -916,6 +916,46 @@ static bool bisect_leaves_out(const NvnReplayState *rs)
     return false;
 }
 
+/* game.ini draw_skip: one shader key whose draws are left out from a present
+   on, the same way a bisect phase leaves them out (the draw is not replayed;
+   no marker or fence is made for it). */
+static uint64_t g_dskip_key, g_dskip_after, g_dskip_left_out;
+static bool g_dskip_on;
+
+void o2n_nvn_set_draw_skip(uint64_t key, uint64_t after)
+{
+    g_dskip_key = key;
+    g_dskip_after = after;
+    g_dskip_on = true;
+}
+
+static bool draw_skip_leaves_out(const NvnReplayState *rs)
+{
+    if (g_presents_seen < g_dskip_after) {
+        return false;
+    }
+    for (uint32_t st = 0; st < DkStage_MaxGraphics; st++) {
+        NvnProgHost *p = rs->gprog[st] ? nvn_prog_host(rs->gprog[st]) : NULL;
+        for (uint32_t i = 0; p && i < p->n; i++) {
+            if (p->sh[i] && p->sh[i]->dk_stage == st && p->sh[i]->key == g_dskip_key) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The left-out count, for each frame pacing status line and at exit. */
+void o2n_nvn_draw_skip_report(const char *when)
+{
+    if (g_dskip_on) {
+        O2N_INFO("NVN: draw_skip %016lx from present %lu (diagnostic): %lu draws left out so far "
+                 "(%s)",
+                 (unsigned long)g_dskip_key, (unsigned long)g_dskip_after,
+                 (unsigned long)g_dskip_left_out, when);
+    }
+}
+
 static void bisect_tick(uint64_t presents)
 {
     if (!g_bisect_n) {
@@ -5817,6 +5857,10 @@ static bool draw_ready(NvnQueueHost *q)
     if (q->rs.gs_check) {
         q->rs.gs_check = 0;
         gs_check(&q->rs);
+    }
+    if (g_dskip_on && draw_skip_leaves_out(&q->rs)) {
+        g_dskip_left_out++;
+        return false;
     }
     if (g_bisect_phase && bisect_leaves_out(&q->rs)) {
         g_bisect_left_out++;
@@ -12916,6 +12960,7 @@ static void fp_window_log(void)
              (unsigned long)(avg / 10), (unsigned long)(avg % 10), (unsigned long)h[0],
              (unsigned long)h[1], (unsigned long)h[2], (unsigned long)h[3], (unsigned long)h[4],
              (unsigned long)h[5], (unsigned long)h[6]);
+    o2n_nvn_draw_skip_report("status");
     if (g_vpw.frames) {
         O2N_INFO("frame pacing: scene size (each frame's viewport with the most draws on render "
                  "targets with colour and depth, at least 320 wide) in %u frames: smallest %ux%u, largest %ux%u, last %ux%u",
@@ -13618,6 +13663,7 @@ static bool fence_passed(DkFence *f)
 
 uint32_t o2n_nvn_window_flush(void *ctx)
 {
+    o2n_nvn_draw_skip_report("exit");
     (void)ctx;
     if (!g_fp.failed && g_fp.w.frames >= FP_PARTIAL_MIN) {
         O2N_INFO("frame pacing: the game went to the background; the summary of the %lu frames "

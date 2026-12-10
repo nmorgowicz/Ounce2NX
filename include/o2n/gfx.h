@@ -252,6 +252,13 @@ void o2n_nvn_set_op_markers(uint32_t mask);
    work and its cache flush, instead of only the GPU's front end passing it.
    Boot, before the game. */
 void o2n_nvn_set_draw_marker_flush(bool flush);
+
+/* game.ini draw_skip: from the game's present `after` on, draws with a
+   program holding this shader key are left out of replay like a gpu_bisect
+   phase leaves them out. */
+void o2n_nvn_set_draw_skip(uint64_t key, uint64_t after);
+/* Logs draw_skip's left-out count (nothing when it is off). */
+void o2n_nvn_draw_skip_report(const char *when);
 /* game.ini ssbo_snapshot: one GPU-side copy of a bound storage buffer before
    the first draw of a shader (nvn_snap.c), written to logs/ssbo-snapshot.bin
    once the GPU has finished it. Boot, before the game. */

@@ -345,6 +345,11 @@ typedef struct O2nSsboSnapshot {
     uint64_t key, after;
     uint32_t stage, slot, bytes; /* stage: NVN 0 vertex, 1 fragment */
 } O2nSsboSnapshot;
+/* One diagnostic shader whose draws are left out of replay from a present on. */
+typedef struct {
+    uint64_t key, after;
+    bool on;
+} O2nDrawSkip;
 
 typedef struct {
     uint64_t key;
@@ -623,6 +628,12 @@ typedef struct {
        line refuses boot. */
     O2nSsboSnapshot ssbo_snapshot;
     uint32_t ssbo_snapshot_bad_line;
+    /* draw_skip = <key> [after <present>]: from that present on every draw
+       whose vertex or fragment program has the key is left out of replay
+       (diagnostic, changes the picture); a malformed or repeated line
+       refuses boot. */
+    O2nDrawSkip draw_skip;
+    uint32_t draw_skip_bad_line;
     /* Diagnostic replay operations to mark, selected by game.ini op_marker. */
     uint32_t op_marker, op_marker_bad_line;
     /* upscale = <group> [<value>]: the option group of the game's

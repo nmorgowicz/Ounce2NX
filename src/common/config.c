@@ -404,6 +404,42 @@ static bool parse_ssbo_snapshot(const char *v, O2nSsboSnapshot *s)
     return *e == 0;
 }
 
+/* "draw_skip = <key> [after <present>]". */
+static bool parse_draw_skip(const char *v, O2nDrawSkip *d)
+{
+    const char *e;
+    char *end;
+    if (!parse_key16(v, &d->key, &e) || (*e != 0 && *e != ' ' && *e != '\t')) {
+        return false;
+    }
+    d->after = 0;
+    while (*e == ' ' || *e == '\t') {
+        e++;
+    }
+    if (*e != 0) {
+        if (strncmp(e, "after", 5) != 0 || (e[5] != ' ' && e[5] != '\t')) {
+            return false;
+        }
+        e += 5;
+        while (*e == ' ' || *e == '\t') {
+            e++;
+        }
+        if (*e < '0' || *e > '9') {
+            return false;
+        }
+        d->after = strtoull(e, &end, 10);
+        e = end;
+        while (*e == ' ' || *e == '\t') {
+            e++;
+        }
+        if (*e != 0) {
+            return false;
+        }
+    }
+    d->on = true;
+    return true;
+}
+
 
 /* The option named by the first n bytes of v: its index + 1, 0 if none. */
 static uint32_t option_ref(const O2nGameInfo *gi, const char *v, size_t n)
@@ -1439,6 +1475,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 memset(&gi->ssbo_snapshot, 0, sizeof(gi->ssbo_snapshot));
                 if (!gi->ssbo_snapshot_bad_line) {
                     gi->ssbo_snapshot_bad_line = lineno;
+                }
+            }
+        } else if (strcmp(key, "draw_skip") == 0) {
+            if (gi->draw_skip.on || !parse_draw_skip(val, &gi->draw_skip)) {
+                memset(&gi->draw_skip, 0, sizeof(gi->draw_skip));
+                if (!gi->draw_skip_bad_line) {
+                    gi->draw_skip_bad_line = lineno;
                 }
             }
         } else if (strcmp(key, "stall_dump") == 0) {

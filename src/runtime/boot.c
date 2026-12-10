@@ -1344,6 +1344,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "multiple of 4, at most %u> [after <present>]', once",
              O2N_GAME_INFO_NAME, gi->ssbo_snapshot_bad_line, O2N_SSBO_SNAPSHOT_MAX);
     }
+    if (gi->draw_skip_bad_line) {
+        FAIL("%s line %u: draw_skip must be '<16-digit shader key> [after <present>]', once",
+             O2N_GAME_INFO_NAME, gi->draw_skip_bad_line);
+    }
     if (gi->op_marker_bad_line) {
         FAIL("%s line %u: op_marker must be a comma-separated subset of barrier,counter,program,wait",
              O2N_GAME_INFO_NAME, gi->op_marker_bad_line);
@@ -2050,6 +2054,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      O2N_GAME_INFO_NAME, s->stage ? "fragment" : "vertex", s->slot, s->bytes,
                      (unsigned long)s->key, s->after ? " from a later present" : "");
             o2n_nvn_set_ssbo_snapshot(s);
+        }
+        if (gi->draw_skip.on) {
+            O2N_INFO("%s: DIAGNOSTIC (game.ini draw_skip): from present %lu every draw with "
+                     "shader %016lx is left out of replay; this changes the picture",
+                     O2N_GAME_INFO_NAME, (unsigned long)gi->draw_skip.after,
+                     (unsigned long)gi->draw_skip.key);
+            o2n_nvn_set_draw_skip(gi->draw_skip.key, gi->draw_skip.after);
         }
     }
     if (gi->timestamps == O2N_TS_RAW) {
