@@ -629,9 +629,97 @@ static void sync_stall_report(void)
     }
 }
 
-/* A fault report: the queue's last 16 lists, the newest first, with their
-   records, whether the GPU passed each (its report), and the report's raw
-   GPU timestamp. */
+/* A fence belongs to the list that wrote it only while its slice still has
+   that exact owner. The current command buffer may have newer, unsent work
+   in slices whose previous fences have already passed; those are not polled
+   as evidence for the last sent list. */
+static bool list_has_active_slice(const QueueRing *r, uint32_t slice)
+{
+    for (uint32_t i = 0; i < r->ntouched; i++) {
+        if (r->touched[i] == slice) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *fence_poll_name(DkResult result)
+{
+    switch (result) {
+    case DkResult_Success: return "signaled";
+    case DkResult_Timeout: return "not-signaled-at-poll";
+    case DkResult_Fail: return "poll-error";
+    default: return "unknown-result";
+    }
+}
+
+static void list_fence_snapshot_log(uint32_t qi, const QueueRing *r)
+{
+    if (!r->sent_rec) {
+        return;
+    }
+    const NvnQueueHost *q = &g_nvn.queues[qi];
+    uint32_t seq = r->sent_seq;
+    bool report = r->prog_cpu && r->prog_ok[seq % PROG_N];
+    uint64_t ts = report ? r->prog_cpu[seq % PROG_N].ts : 0;
+    char timestamp[32];
+    if (report) {
+        snprintf(timestamp, sizeof(timestamp), "0x%lx", (unsigned long)ts);
+    } else {
+        snprintf(timestamp, sizeof(timestamp), "unavailable");
+    }
+    bool failed = q->in_error || (q->q && dkQueueIsInErrorState(q->q));
+    O2N_ERR("NVN: queue %u: last sent list %u ending at record %lu: existing slice-fence "
+            "snapshot; timestamp %s; channel %s; poll DkFenceWait(fence, 0): success means "
+            "signaled, timeout means not signaled at poll, fail means poll error",
+            qi + 1, seq, (unsigned long)r->sent_rec, timestamp,
+            failed ? "failed" : "not-failed");
+    if (seq >= r->seq || r->list_rec[seq % PROG_N] != r->sent_rec) {
+        O2N_ERR("NVN: queue %u: list %u slice-fence snapshot unavailable: sent-list ownership "
+                "metadata does not match its record end",
+                qi + 1, seq);
+        return;
+    }
+
+    uint32_t owners = 0, active = 0;
+    for (uint32_t s = 0; s < r->nslices; s++) {
+        bool unsent = list_has_active_slice(r, s);
+        if (unsent) {
+            active++;
+            O2N_ERR("NVN: queue %u: slice %u is owned by newer active unsent work; no fence "
+                    "poll attributed to list %u",
+                    qi + 1, s, seq);
+        }
+        if (r->slice_seq[s] != seq) {
+            continue;
+        }
+        owners++;
+        if (unsent || !r->armed[s]) {
+            O2N_ERR("NVN: queue %u: list %u slice %u fence unavailable: slice has been reused "
+                    "or belongs to newer unsent work",
+                    qi + 1, seq, s);
+        } else if (!r->slice_fenced[s]) {
+            O2N_ERR("NVN: queue %u: list %u slice %u fence unavailable: no per-slice fence "
+                    "followed this list's commands",
+                    qi + 1, seq, s);
+        } else {
+            DkResult result = dkFenceWait((DkFence *)&r->fence[s], 0);
+            O2N_ERR("NVN: queue %u: list %u slice %u fence poll: %s (DkResult %d)%s",
+                    qi + 1, seq, s, fence_poll_name(result), (int)result,
+                    failed
+                        ? " (failed channel: this is only the poll result, not an execution-point diagnosis)"
+                        : "");
+        }
+    }
+    if (!owners) {
+        O2N_ERR("NVN: queue %u: list %u slice-fence snapshot unavailable: no slice still has "
+                "exact ownership of this sent list%s",
+                qi + 1, seq, active ? "; newer active unsent slices were listed above" : "");
+    }
+}
+
+/* A fault report's last 16 lists, the newest first, with their records,
+   whether the GPU passed each (its report), and the report's raw GPU timestamp. */
 static void list_table_log(uint32_t qi, const QueueRing *r)
 {
     for (uint32_t back = 1; back <= 16 && back <= r->seq; back++) {
@@ -647,6 +735,7 @@ static void list_table_log(uint32_t qi, const QueueRing *r)
                 r->prog_ok[s % PROG_N] ? "armed" : "not armed", (unsigned long)ts,
                 back == 1 ? " (not sent yet)" : "");
     }
+    list_fence_snapshot_log(qi, r);
 }
 
 /* The faults the submit poll does not see: a ring wait that does not end
