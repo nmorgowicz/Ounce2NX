@@ -13,7 +13,8 @@
 void pack_open(void);
 
 /* The shader with this key, loaded from the pack (or kept from before);
-   NULL when the pack lacks it or it cannot load. */
+   NULL when the pack lacks it or it cannot load. Its entry's bytes are
+   freed inside (shader_buf_free); callers only free the record. */
 NvnShader *load_shader(uint64_t key);
 
 /* Keeps a loaded shader in the table for later loads; sh_table_reset
@@ -24,8 +25,8 @@ void sh_table_reset(void);
 /* Asks the prefetch thread to read a registered shader's pack entry. */
 void pf_request(uint64_t key);
 
-/* A program's stage i that the pack lacks: its code dumped (the first
-   DUMP_MAX keys of a run). */
+/* A program's stage i that the pack lacks or its entry could not be read:
+   its code dumped (the first DUMP_MAX keys of a run). */
 void dump_write(const NvnProgHost *p, uint32_t i);
 
 /* Notes the image handle a shader's image slot k read (shader-images.txt),

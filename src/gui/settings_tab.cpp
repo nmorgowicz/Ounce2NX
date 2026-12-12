@@ -37,7 +37,7 @@ int cpuThreads()
     return std::max(1, (int)std::thread::hardware_concurrency());
 }
 
-// The builder's default (o2n_shbuild.py default_jobs): every thread but two.
+// Keep two threads available by default for interactive desktop use.
 int defaultThreads()
 {
     return std::max(1, cpuThreads() - 2);

@@ -154,6 +154,11 @@ $(GAME_THREAD_OBJS): CFLAGS += -mgeneral-regs-only -fno-tree-loop-distribute-pat
 # conversion, which uses NEON) likewise, and so do nn::codec's decoder entry
 # points (vdec.o, with their protocol core).
 nvn.o nvn_fmt.o nvn_vmap.o movie.o movie_core.o yuv.o vdec.o vdec_core.o: CFLAGS += -fno-tree-loop-distribute-patterns
+# The audio renderer's hooks run on game threads but its resampler takes
+# floats, so audren_cpu.o keeps FP registers (like nvn.o above); its render
+# thread and audout output are runtime threads, so the file keeps libnx and
+# newlib for those.
+audren_cpu.o: CFLAGS += -fno-tree-loop-distribute-patterns
 # Graphics hooks log their caller's backtrace from their own frame record.
 gfx.o: CFLAGS += -fno-omit-frame-pointer
 

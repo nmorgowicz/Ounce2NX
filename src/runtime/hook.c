@@ -102,6 +102,11 @@ uint64_t o2n_probe_reserve_words(uint32_t n)
     return (uint64_t)n * O2N_PROBE_VENEER_WORDS + 2;
 }
 
+uint64_t o2n_hook_tramp_reserve_words(uint32_t n)
+{
+    return (uint64_t)n * O2N_TRAMP_WORDS + 2;
+}
+
 const char *o2n_probe_unmovable(uint32_t insn)
 {
     if ((insn & 0x1F000000u) == 0x10000000u) {
@@ -241,4 +246,70 @@ int o2n_hook_install(uint8_t *img, uint64_t img_size, const O2nNsoHeader *h, uin
         O2N_DEBUG("hook %s at +0x%lx", defs[i].name, (unsigned long)off);
     }
     return count;
+}
+
+bool o2n_hook_install_tramp(uint8_t *img, uint64_t text_size, uint64_t img_addr,
+                            O2nRewriteTarget *t, const char *name, uint64_t off, uint32_t index,
+                            uint64_t target, uint32_t insns, uint64_t *tramp_addr, char *err,
+                            size_t errsz)
+{
+    const char *what = name ? name : "hook";
+    if (!insns || insns > O2N_TRAMP_MAX_INSNS) {
+        o2n_snprintf(err, errsz, "hook %s: %u displaced instructions, 1 to %u", what, insns,
+                     O2N_TRAMP_MAX_INSNS);
+        return false;
+    }
+    if (off >= text_size || (off & 3) || off + (uint64_t)insns * 4 > text_size) {
+        o2n_snprintf(err, errsz, "hook %s: +0x%lx and the next %u instruction(s) are not in text",
+                     what, (unsigned long)off, insns);
+        return false;
+    }
+    for (uint32_t i = 0; i < insns; i++) {
+        uint32_t insn = o2n_rd32(img + off + (uint64_t)i * 4);
+        const char *why = o2n_probe_unmovable(insn);
+        if (why) {
+            o2n_snprintf(err, errsz,
+                         "hook %s: the instruction at +0x%lx (0x%08x) cannot move: %s", what,
+                         (unsigned long)(off + (uint64_t)i * 4), insn, why);
+            return false;
+        }
+    }
+    /* The veneer, then the trampoline, then nothing unless both encode: the
+       patch area is written only on success. The branch back is checked
+       before anything else is written. */
+    t->patch_used = O2N_ALIGN_UP(t->patch_used, 2);
+    uint64_t tramp_words = O2N_ALIGN_UP((uint64_t)insns + 1, 2);
+    if (t->patch_used + O2N_HOOK_VENEER_WORDS + tramp_words > t->patch_cap) {
+        o2n_snprintf(err, errsz, "hook %s: patch area full", what);
+        return false;
+    }
+    uint32_t veneer[O2N_HOOK_VENEER_WORDS];
+    uint32_t entry_insn;
+    if (!o2n_hook_encode(img_addr + off, t->patch_addr + t->patch_used * 4, index, target, veneer,
+                         &entry_insn)) {
+        o2n_snprintf(err, errsz, "hook %s: veneer out of branch range", what);
+        return false;
+    }
+    uint64_t tramp = t->patch_addr + (t->patch_used + O2N_HOOK_VENEER_WORDS) * 4;
+    uint32_t words[O2N_TRAMP_WORDS] = {0};
+    for (uint32_t i = 0; i < insns; i++) {
+        words[i] = o2n_rd32(img + off + (uint64_t)i * 4);
+    }
+    if (!branch26(tramp + (uint64_t)insns * 4, img_addr + off + (uint64_t)insns * 4, 0x14000000u,
+                  &words[insns])) {
+        o2n_snprintf(err, errsz, "hook %s: trampoline out of branch range", what);
+        return false;
+    }
+    for (uint32_t i = 0; i < O2N_HOOK_VENEER_WORDS; i++) {
+        o2n_wr32(t->patch + t->patch_used + i, veneer[i]);
+    }
+    for (uint32_t i = 0; i < tramp_words; i++) {
+        o2n_wr32(t->patch + t->patch_used + O2N_HOOK_VENEER_WORDS + i, words[i]);
+    }
+    t->patch_used += O2N_HOOK_VENEER_WORDS + tramp_words;
+    o2n_wr32(img + off, entry_insn);
+    *tramp_addr = tramp;
+    O2N_DEBUG("hook %s at +0x%lx: trampoline at 0x%lx over %u instruction(s)", what,
+              (unsigned long)off, (unsigned long)tramp, insns);
+    return true;
 }

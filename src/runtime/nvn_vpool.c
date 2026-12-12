@@ -155,6 +155,22 @@ void o2n_nvn_vpool_device_reset(void)
 }
 
 /* --- ranges and runs ------------------------------------------------------------ */
+/* Whether a run mapped for the GPU (not pending) in any virtual pool covers
+   pages of physical pool pslot in [lo, hi). */
+static uint32_t g_dropped_logs;
+static bool phys_mapped(uint32_t pslot, uint64_t lo, uint64_t hi)
+{
+    for (uint32_t s = 1, top = nvn_pools_top(); s <= top; s++) {
+        const NvnPoolHost *v = &g_nvn.pools[s - 1];
+        for (uint32_t i = 0; v->vp && i < v->vp->n; i++) {
+            const VpRun *e = &v->vp->run[i];
+            if (e->r.pslot == pslot && !e->pending && e->r.poff < hi && lo < e->r.poff + e->r.size) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
 {
@@ -520,11 +536,29 @@ uint32_t o2n_nvn_vmap(uint32_t slot, const NvnVmapReq *q, uint32_t n)
                             .pslot = q[i].pslot,
                             .kind = KIND_PITCH};
             /* Nothing points into the pool yet (no texture, buffer or
-               address of it was handed out), the CPU may not touch the
-               pages and they are not committed: they are mapped when the
-               first texture or buffer over them is made. */
+               address of it was handed out) and the pages are not
+               committed: they are mapped when the first texture or buffer
+               over them is made. The physical pool's pages are either kept
+               from the CPU, or reached by the GPU only through virtual
+               pools (GPU no access): a CPU write before then commits its
+               page as lazy memory does, and the mapping takes it with its
+               data (one game's 305 MiB physical pool, CPU cached, was 96%
+               never written). Its all-zero chunks are given back first, so
+               the run waits for the textures over it. */
+            bool phys_cpu = (p->flags & NVN_POOL_PHYSICAL) && (p->flags & NVN_POOL_GPU_NO_ACCESS) &&
+                            !(p->flags & NVN_POOL_CPU_NO_ACCESS);
+            if (phys_cpu && g_nvn_gb_test != 2 && !__atomic_load_n(&v->vraw, __ATOMIC_ACQUIRE) &&
+                !phys_mapped(q[i].pslot, r.poff, r.poff + r.size)) {
+                uint64_t got = o2n_nvn_drop_zero((uint64_t)(uintptr_t)(p->cpu + r.poff), r.size);
+                if (got && g_dropped_logs++ < 8) {
+                    O2N_INFO("NVN: virtual memory pool %u: %lu MiB of pool %u's pages were all "
+                             "zero and are given back until a texture or buffer uses them",
+                             slot, (unsigned long)(got >> 20), q[i].pslot);
+                }
+            }
             bool defer = g_nvn_gb_test != 2 && !__atomic_load_n(&v->vraw, __ATOMIC_ACQUIRE) &&
-                         (p->flags & NVN_POOL_CPU_NO_ACCESS) &&
+                         ((p->flags & NVN_POOL_CPU_NO_ACCESS) ||
+                          ((p->flags & NVN_POOL_PHYSICAL) && (p->flags & NVN_POOL_GPU_NO_ACCESS))) &&
                          o2n_nvn_uncommitted((uint64_t)(uintptr_t)(p->cpu + r.poff), r.size) != 0;
             uint32_t rc = defer ? run_pending(v, vp, &r) : run_map(slot, v, vp, &r);
             if (rc) {

@@ -17,6 +17,8 @@
 #include "o2n/config.h"
 #include "o2n/dksh_edit.h"
 #include "o2n/log.h"
+
+#include "nvn_shader_buf.h"
 #include "o2n/nvn_pack.h"
 #include "o2n/util.h"
 
@@ -230,8 +232,9 @@ bool o2n_nvn_pack_lacks(uint64_t key)
            !o2n_pack_runtime_find(swap_key(key), &part);
 }
 
-/* Service thread: shader i of program p, which the pack lacks, to its file
-   (once a key). Its code is kept for this (o2n_nvn_pack_lacks). */
+/* Service thread: shader i of program p, which the pack lacks or its entry
+   could not be read, to its file (once a key). Its code is kept for this
+   (o2n_nvn_pack_lacks). */
 void dump_write(const NvnProgHost *p, uint32_t i)
 {
     uint64_t key = p->key[i];
@@ -246,6 +249,7 @@ void dump_write(const NvnProgHost *p, uint32_t i)
         }
     }
     g_dump[g_ndump++] = key;
+    bool lacks = o2n_nvn_pack_lacks(key);
     uint32_t nctl = 0;
     if (ctl) {
         o2n_memcpy(&nctl, ctl + 0x30, 4);
@@ -258,9 +262,10 @@ void dump_write(const NvnProgHost *p, uint32_t i)
         nctl = room < 0x200 ? (room < 0x48 ? 0x48 : room) : 0x200;
     }
     if (!ctl || !code || !ncode || o2n_nvn_code_gone((uint64_t)(uintptr_t)code, ncode)) {
-        O2N_INFO("NVN: shader %016lx (not in the pack): not written (control %s, length 0x%x; "
+        O2N_INFO("NVN: shader %016lx (%s): not written (control %s, length 0x%x; "
                  "code %s, 0x%x bytes)",
-                 (unsigned long)key, ctl ? "kept" : "none", nctl, code ? "kept" : "none", ncode);
+                 (unsigned long)key, lacks ? "not in the pack" : "pack read failed",
+                 ctl ? "kept" : "none", nctl, code ? "kept" : "none", ncode);
         return;
     }
     mkdir(O2N_LOG_DIR "/shader-dumps", 0777);
@@ -272,9 +277,10 @@ void dump_write(const NvnProgHost *p, uint32_t i)
     }
     bool ok = fwrite(ctl, 1, nctl, f) == nctl && fwrite(code, 1, ncode, f) == ncode;
     fclose(f);
-    O2N_INFO("NVN: shader %016lx (not in the pack): control 0x%x and code 0x%x bytes written to "
+    O2N_INFO("NVN: shader %016lx (%s): control 0x%x and code 0x%x bytes written to "
              "%s%s",
-             (unsigned long)key, nctl, ncode, path, ok ? "" : " (the write failed)");
+             (unsigned long)key, lacks ? "not in the pack" : "pack read failed", nctl, ncode,
+             path, ok ? "" : " (the write failed)");
 }
 
 /* Every distinct key loaded goes to logs/shaders-loaded.txt with the file it
@@ -461,7 +467,7 @@ static void pf_evict_locked(const PfEnt *keep)
         if (!old) {
             return;
         }
-        free(old->buf);
+        shader_buf_free(old->buf);
         old->buf = NULL;
         g_pf.bytes -= old->size;
         old->state = PF_FREE;
@@ -492,9 +498,11 @@ static void pf_main(void *arg)
         uint8_t *buf = NULL;
         uint32_t size = ix ? ix->size : 0;
         if (ix) {
-            buf = malloc(size);
+            /* The buffer comes from malloc (shader_buf_alloc), as
+               load_shader reads it. */
+            buf = shader_buf_alloc(size);
             if (buf && !o2n_pack_runtime_read(part, ix->off, buf, size, true)) {
-                free(buf);
+                shader_buf_free(buf);
                 buf = NULL;
             }
         }
@@ -572,7 +580,7 @@ void pf_request(uint64_t key)
         }
     }
     if (!slot && old) {
-        free(old->buf);
+        shader_buf_free(old->buf);
         old->buf = NULL;
         g_pf.bytes -= old->size;
         old->state = PF_FREE;
@@ -595,7 +603,9 @@ void pf_request(uint64_t key)
 }
 
 /* At a load (service thread): the entry's bytes if the thread read them
-   (the caller frees them), else NULL and the caller reads them. */
+   (the caller frees them with shader_buf_free), else NULL and the caller
+   reads them. */
+
 static uint8_t *pf_take(uint64_t key, uint32_t size)
 {
     if (!g_pf.up) {
@@ -634,7 +644,7 @@ static uint8_t *pf_take(uint64_t key, uint32_t size)
             buf = e->buf;
             g_pf.found++;
         } else {
-            free(e->buf);
+            shader_buf_free(e->buf);
         }
         e->buf = NULL;
         g_pf.bytes -= e->size;
@@ -873,13 +883,17 @@ NvnShader *load_shader(uint64_t key)
     uint8_t *buf = pf_take(src, e->size);
     bool read_ok = buf != NULL;
     if (!buf) {
-        buf = malloc(e->size);
+        /* The entry's bytes come from malloc (shader_buf_alloc): the arena
+           route coincided with a silent process kill at the cutscene start
+           in two console runs, and the cause is not yet known. */
+        buf = shader_buf_alloc(e->size);
         read_ok = buf && o2n_pack_runtime_read(part, e->off, buf, e->size, false);
     }
     g_ld_read_ticks += armGetSystemTick() - t0;
     if (!read_ok) {
-        O2N_ERR("NVN: shader %016lx: pack read failed", (unsigned long)key);
-        free(buf);
+        O2N_ERR("NVN: shader %016lx: pack read failed (part %u, entry at 0x%x, %u bytes%s)",
+                (unsigned long)key, part, e->off, e->size, buf ? "" : ", no memory for it");
+        shader_buf_free(buf);
         return NULL;
     }
     const O2nPackEntry *pe = (const O2nPackEntry *)buf;
@@ -893,12 +907,12 @@ NvnShader *load_shader(uint64_t key)
         dh->magic != O2N_DKSH_MAGIC ||
         dh->program_count != 1 || (uint64_t)dh->control_size + dh->code_size > e->size - hdr) {
         O2N_ERR("NVN: shader %016lx: bad pack entry", (unsigned long)key);
-        free(buf);
+        shader_buf_free(buf);
         return NULL;
     }
     if (pe->dk_stage > DkStage_Compute) {
         O2N_ERR("NVN: shader %016lx: stage %u in the pack", (unsigned long)key, pe->dk_stage);
-        free(buf);
+        shader_buf_free(buf);
         return NULL;
     }
     /* A constant buffer pair must fit one of deko3d's uniform buffer slots;
@@ -911,7 +925,7 @@ NvnShader *load_shader(uint64_t key)
             O2N_ERR("NVN: shader %016lx: constant buffer binding %u outside deko3d's %u slots "
                     "(binding 0 is the support block)",
                     (unsigned long)key, binding, (unsigned)DK_NUM_UNIFORM_BUFS);
-            free(buf);
+            shader_buf_free(buf);
             return NULL;
         }
     }
@@ -929,7 +943,7 @@ NvnShader *load_shader(uint64_t key)
                     (unsigned long)key, scratch, g_queue_scratch, BIG_SCRATCH_MAX,
                     g_shaders_scratch == 8 ? " (later ones are counted only)" : "");
         }
-        free(buf);
+        shader_buf_free(buf);
         return NULL;
     }
     if (big) {
@@ -956,7 +970,7 @@ NvnShader *load_shader(uint64_t key)
     uint32_t off;
     if (!s || !code_alloc(dh->code_size, &mb, &off)) {
         free(s);
-        free(buf);
+        shader_buf_free(buf);
         return NULL;
     }
     memcpy((uint8_t *)dkMemBlockGetCpuAddr(mb) + off, buf + hdr + dh->control_size, dh->code_size);
@@ -968,7 +982,7 @@ NvnShader *load_shader(uint64_t key)
     if (g_dk_errors != err0 || !dkShaderIsValid(&s->shader)) {
         O2N_ERR("NVN: shader %016lx: deko3d refused it", (unsigned long)key);
         free(s);
-        free(buf);
+        shader_buf_free(buf);
         return NULL;
     }
     s->dk_stage = pe->dk_stage;
@@ -1010,7 +1024,7 @@ NvnShader *load_shader(uint64_t key)
     if (s->nsbuf && g_sbuf_nfix) {
         sbuf_fix_apply(s);
     }
-    free(buf);
+    shader_buf_free(buf);
     g_shaders_loaded++;
     if (o2n_pack_runtime_is_fix(part)) {
         g_shaders_fix++;

@@ -38,13 +38,15 @@ bool o2n_s2_nmouse_types(uint32_t *out, uint64_t handle);
 bool o2n_s2_nmouse_states(int *count, void *out, int n, uint64_t handle);
 void o2n_s2_nmouse_config(const void *config);
 
-/* nn::audio: the SDK function the audio output device notification hook
-   calls. Boot finds it by name before the game runs; 0 when the game's SDK
-   lacks it. */
+/* nn::audio: the SDK functions the audio output device notification hook
+   calls. Boot finds them by name before the game runs; 0 when the game's SDK
+   lacks one. */
 #define O2N_S2_AUDIO_CREATE_EVENT                                                                  \
     "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb"
+#define O2N_S2_AUDIO_SIGNAL_EVENT "_ZN2nn2os18SignalSystemEventEPNS0_15SystemEventTypeE"
 typedef struct {
     uint64_t create_system_event; /* nn::os::CreateSystemEvent(SystemEventType*, mode, bool) */
+    uint64_t signal_system_event; /* nn::os::SignalSystemEvent(SystemEventType*) */
 } O2nS2Audio;
 void o2n_s2_audio_set_sdk(const O2nS2Audio *sdk);
 /* nn::audio::AcquireAudioOutputDeviceNotification(nn::os::SystemEvent*) */

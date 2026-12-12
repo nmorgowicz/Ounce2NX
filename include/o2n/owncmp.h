@@ -67,11 +67,15 @@ typedef struct {
     uint64_t addr;   /* the chunk's address; 0 an empty slot, 1 a tombstone */
     void *stored;    /* what the backend holds for it */
     uint32_t bytes;  /* what save returned */
-    uint32_t state;  /* O2N_CMP_SAVED, then O2N_CMP_RESTORED */
+    uint32_t state;  /* O2N_CMP_SAVED, then O2N_CMP_RESTORED or O2N_CMP_RETIRED */
 } O2nOwnEntry;
 
 #define O2N_CMP_SAVED 1     /* stored, still given back */
 #define O2N_CMP_RESTORED 2  /* restored once, the entry waits for a trim */
+#define O2N_CMP_RETIRED 3   /* the game mapped or unmapped over it: its bytes
+                              wait for a trim to free (o2n_cmp_forget marks
+                              it; only a trim, with the game paused, drops
+                              them, so a guest thread never frees) */
 
 typedef struct {
     /* The exception entry (src/runtime/commit_asm.s) reads these offsets. */
@@ -109,6 +113,9 @@ typedef struct {
     uint64_t *hashes;
     uint64_t *hash_at;
     uint32_t restore_fails;
+    /* Why a restore found nothing to load: no store entry for the chunk, or
+       its entry not in the saved state (o2n_cmp_restore). */
+    uint32_t restore_no_entry, restore_not_saved;
 } O2nOwnCmp;
 
 extern O2nOwnCmp g_o2n_owncmp;
@@ -186,11 +193,15 @@ uint32_t o2n_cmp_restore(O2nOwnCmp *c, uint64_t addr, void *dst, bool fault);
 uint64_t o2n_cmp_first_compressed(const O2nOwnCmp *c, uint64_t addr, uint64_t size);
 
 /* The game mapped or unmapped [addr, addr + size) itself (o2n_gb_forget):
-   the whole chunks inside are no longer compressed, and their entries go. */
+   the whole chunks inside are no longer compressed and their entries are
+   retired (O2N_CMP_RETIRED). The bytes are NOT freed here: a guest thread
+   has no newlib reent, so free() would abort. o2n_cmp_trim frees retired
+   entries later, with the game paused. Atomics only. */
 void o2n_cmp_forget(O2nOwnCmp *c, uint64_t addr, uint64_t size);
 
-/* Frees entries restored since the last trim (the exception entry cannot
-   free: the faulting thread may hold the heap's lock). The game must be paused. */
+/* Frees entries restored or retired since the last trim (the exception
+   entry and a guest thread cannot free: the faulting thread may hold the
+   heap's lock, and a guest thread has no reent). The game must be paused. */
 void o2n_cmp_trim(O2nOwnCmp *c);
 
 /* Bytes the backend holds now (the store's own memory, accounted against

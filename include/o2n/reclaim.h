@@ -82,3 +82,11 @@ void o2n_reclaim_log_status(bool final);
    the stall report), so one never resumes a thread the other paused. */
 void o2n_pause_lock(void);
 void o2n_pause_unlock(void);
+
+/* The game mapped or unmapped [addr, addr + size) itself (gate.c phys_call,
+   on a game thread): what it covers whole is no longer given back, and the
+   compressed chunks inside have their store entries retired (o2n_cmp_forget
+   marks them). The bytes are freed later, by a reclaim pass or the next
+   trim, with the game paused: a guest thread has no newlib reent, so
+   free() there would abort (LibnxError_BadReent). */
+void o2n_reclaim_gb_forget(uint64_t addr, uint64_t size);

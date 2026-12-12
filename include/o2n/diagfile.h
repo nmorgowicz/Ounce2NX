@@ -13,9 +13,18 @@
  * never calls deko3d. One thread posts (the graphics service thread).
  */
 
+/* Diagnostic files (the screen dumps, the pass readback crops, the snapshot
+   file) written to the card by the launcher's main thread, one piece of at
+   most O2N_DIAGFILE_STEP bytes each supervisor tick (o2n_diagfile_tick). The
+   graphics service thread that made the data never waits for the SD card:
+   written there, a 2 MiB screen dump held the game 5.8 to 7.6 s (Pokopia).
+*/
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "o2n/config.h"
 
 #define O2N_DIAGFILE_STEP (64u << 10)
 
@@ -33,7 +42,7 @@ typedef size_t (*O2nDiagFill)(O2nDiagFile *d, uint64_t at, uint8_t *buf, size_t 
 typedef void (*O2nDiagDone)(O2nDiagFile *d, bool ok);
 
 struct O2nDiagFile {
-    char path[96];
+    char path[O2N_PATH_MAX];
     uint64_t size;
     O2nDiagFill fill;      /* NULL: the file is segs[0..nsegs), one after another */
     const O2nDiagSeg *segs;

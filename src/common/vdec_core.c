@@ -74,6 +74,11 @@ static void fill(O2nVdCore *c, O2nVdFilled *f, O2nVdDropped *d)
             b->ts = h.ts;
             b->eos = h.eos;
             c->pictures++;
+            /* The picture is in its buffer now: the caller writes it into
+               the buffer's pool image (vdec.c's vd_apply) before the sync
+               event fires. A game that never releases holds its buffers
+               for good, so this is the only moment its picture reaches the
+               image the GPU samples. */
         } else {
             b->w = b->h = 0;
             b->ts = 0;

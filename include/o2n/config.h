@@ -88,11 +88,29 @@ typedef enum {
     O2N_STOP_RUN = 2,      /* enter the game */
 } O2nBootStop;
 
+/* audio_renderer (game.ini, from the game's local.ini): which renderer plays
+   the game's audio (audren_cpu.c). service passes the Switch 2 audren:u
+   updates to the Switch 1 renderer; cpu runs the game's own SDK renderer in
+   CPU + manual mode and outputs through audout. */
+typedef enum {
+    O2N_AUDIO_SERVICE = 0, /* the Switch 1 audren:u renderer (the default) */
+    O2N_AUDIO_CPU,         /* the game's own SDK renderer, CPU + manual */
+} O2nAudioRenderer;
+
 typedef struct {
     int version;
     int log_level;        /* O2nLogLevel */
     O2nTraceMode svc_trace;
     O2nTraceMode ipc_trace;
+    /* Audio diagnostic (audio_trace): the first N calls of the audio
+       services are logged with their results (ipc.c). 0: off. */
+    uint32_t audio_trace;
+    /* Audio diagnostic (audio_dump): the CPU + manual renderer
+       (audio_renderer = cpu) writes the first N seconds of its final 48 kHz
+       stereo PCM16 output to the game's log folder as audio.raw, and logs
+       the peak and RMS of every second before and after the int16
+       conversion (audren_cpu.c). 0 (the default): off. */
+    uint32_t audio_dump;
     O2nBootStop boot_stop;
     uint32_t retry_stop;  /* 0 = never stop a retry loop */
     bool overlay;         /* status strip over the game's picture (frames, activity, log) */
@@ -149,12 +167,23 @@ typedef struct {
     /* Both sticks pressed in at once start a draw dump of 2 frames (nvn_dk.c,
        "on sticks frames N"; once per start). Off unless turned on. */
     bool draw_dump_sticks;
+    /* replay_flatten = on|off: the service thread's NVN replay walks each
+       command list into a flat array before replaying its records
+       (nvn_dk.c replay_list). On (the default). */
+    bool replay_flatten;
     /* The player's choice for the game's option sets (O2nGameInfo option),
        by name: "option = <name> on|off" lines. An option without a line
        here takes its default from game.ini. */
     char option_name[O2N_OPTION_MAX][O2N_OPTION_NAME_MAX];
     bool option_on[O2N_OPTION_MAX];
     uint32_t option_count;
+    /* audio_renderer = service | cpu: which renderer plays the game's audio.
+       service (the default) passes the Switch 2 audren:u updates to the
+       Switch 1 renderer; cpu runs the game's own SDK renderer in CPU + manual
+       mode and outputs through audout (audren_cpu.c). An invalid value keeps
+       service and sets audio_renderer_bad_line. */
+    O2nAudioRenderer audio_renderer;
+    uint32_t audio_renderer_bad_line;
 } O2nConfig;
 
 void o2n_config_defaults(O2nConfig *cfg);
@@ -177,6 +206,11 @@ typedef enum {
     O2N_CLOCKS_MEMORY_1600, /* 0x92220007: the same with memory at 1600 MHz */
     O2N_CLOCKS_SYSTEM,      /* no request: the system's own (GPU 307.2 MHz) */
 } O2nHandheldClocks;
+
+/* cpu_boost (game.ini, from the profile's cpu_boost line): when on, the
+   runtime pins the CPU at 1785 MHz in handheld mode with a clkrst session
+   (nvn_dk.c cpu_boost_apply), overriding the apm configuration and a clock
+   tool such as sys-clk. Off by default. */
 
 /* Lazy memory defaults. The heap size is a runtime choice: the reference
    emulator notes Switch 2 titles getting about 9.5 GiB of heap (unverified
@@ -345,6 +379,21 @@ typedef struct O2nSsboSnapshot {
     uint64_t key, after;
     uint32_t stage, slot, bytes; /* stage: NVN 0 vertex, 1 fragment */
 } O2nSsboSnapshot;
+/* One render-target snapshot (nvn_snap.c): game.ini
+   target_snapshot = <key> [sticks | after <present>]. Armed at once, from
+   the game's present `after` on, or (sticks) once both sticks are pressed
+   in; then the next draw with the key is snapshotted, once. */
+#define O2N_TARGET_SNAPSHOT_MAX 4u
+typedef struct O2nTargetSnapshot {
+    uint64_t key, after;
+    uint32_t sticks, pad;
+} O2nTargetSnapshot;
+typedef struct {
+    uint64_t key, count; /* count 0: all matching draws */
+} O2nDebugAttachment;
+/* game.ini texture_log = <id> ...: the texture descriptor ids whose every
+   registration is logged (nvn.c), up to this many over all lines. */
+#define O2N_TEXTURE_LOG_MAX 16u
 /* One diagnostic shader whose draws are left out of replay from a present on. */
 typedef struct {
     uint64_t key, after;
@@ -410,6 +459,9 @@ typedef struct {
        line. An invalid value keeps retail and sets clocks_bad_line. */
     O2nHandheldClocks handheld_clocks;
     uint32_t clocks_bad_line;
+    /* cpu_boost = on | off; off without the line. An invalid value keeps off
+       and sets clocks_bad_line. */
+    uint32_t cpu_boost;
     /* RomFS paths left out of the served image (romfs_hide lines), for files
        the console has no way to use (e.g. movies without a decoder for their
        codec): the game finds them missing and takes its own path for that.
@@ -637,6 +689,24 @@ typedef struct {
        line refuses boot. */
     O2nSsboSnapshot ssbo_snapshot;
     uint32_t ssbo_snapshot_bad_line;
+    /* target_snapshot = <key> [sticks | after <present>], up to
+       O2N_TARGET_SNAPSHOT_MAX lines with different keys: GPU-side copies of
+       the frame's earlier render targets and the draw's UBOs just before a
+       draw using the shader, and of its color targets just after
+       (nvn_snap.c). A malformed line, a repeated key or a line past the
+       limit refuses boot. */
+    O2nTargetSnapshot target_snapshot[O2N_TARGET_SNAPSHOT_MAX];
+    uint32_t target_snapshot_count;
+    uint32_t target_snapshot_bad_line;
+    O2nDebugAttachment debug_attachment;
+    uint32_t debug_attachment_bad_line;
+    /* texture_log = <id> ... (decimal texture descriptor ids, lines add up):
+       each registration of those ids is logged with the texture it names;
+       an id past the texture id range or past O2N_TEXTURE_LOG_MAX ids in all
+       refuses boot. */
+    uint32_t texture_log[O2N_TEXTURE_LOG_MAX];
+    uint32_t texture_log_count;
+    uint32_t texture_log_bad_line;
     /* draw_skip = <key> [after <present>]: from that present on every draw
        whose vertex or fragment program has the key is left out of replay
        (diagnostic, changes the picture); a malformed or repeated line
@@ -670,6 +740,25 @@ typedef struct {
     bool scene_fxaa;
     uint32_t scene_fxaa_opt;
     uint32_t scene_fxaa_bad_line;
+    /* audio_trace = <n>: the first n calls of the audio services are logged
+       with their results and the first renderer update headers (ipc.c).
+       0 (the default): off. A bad line sets audio_trace_bad_line. */
+    uint32_t audio_trace;
+    uint32_t audio_trace_bad_line;
+    /* audio_dump = <seconds>: the CPU + manual renderer (audio_renderer =
+       cpu) writes the first N seconds of its final 48 kHz stereo PCM16
+       output to the game's log folder as audio.raw, with the peak and RMS
+       of every second before and after the int16 conversion in the log
+       (audren_cpu.c). 0 (the default), off: off; an invalid value is
+       ignored. */
+    uint32_t audio_dump;
+    /* audio_renderer = service | cpu: which renderer plays the game's audio.
+       service (the default) passes the Switch 2 audren:u updates to the
+       Switch 1 renderer; cpu runs the game's own SDK renderer in CPU + manual
+       mode and outputs through audout (audren_cpu.c). An invalid value keeps
+       service and sets audio_renderer_bad_line. */
+    O2nAudioRenderer audio_renderer;
+    uint32_t audio_renderer_bad_line;
 } O2nGameInfo;
 
 /* False if the file is missing or has no valid title_id. */
@@ -681,6 +770,9 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path);
    follows cfg's upscaling instead (o2n_upscaling_member; with none, the
    plain member), and *chosen says whether upscaling is set. */
 bool o2n_option_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t k, bool *chosen);
+/* Whether the game's audio runs on the CPU + manual renderer (game.ini
+   audio_renderer = cpu): true when the option is on. */
+bool o2n_audio_renderer_cpu(const O2nGameInfo *gi, const O2nConfig *cfg);
 /* The length of name's group ("res" in "res:720"), 0 if it has none. */
 size_t o2n_option_group_len(const char *name);
 /* True if a and b are members of the same group. */

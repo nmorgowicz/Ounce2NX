@@ -1198,6 +1198,31 @@ def ini_text(profile):
         info += ("# The clocks the runtime asks for in handheld mode, from local.ini\n"
                  "# (docs/profile.md).\nhandheld_clocks = %s\n" % clocks)
         print("game.ini: handheld_clocks = %s" % clocks)
+    boost = read_key_lines(prof["local_ini"], "cpu_boost")
+    if boost:
+        at, v = boost[-1]
+        if v not in ("on", "off"):
+            die("%s: cpu_boost must be on or off" % at)
+        info += ("# Pin the CPU at 1785 MHz in handheld mode, from local.ini\n"
+                 "# (docs/profile.md).\ncpu_boost = %s\n" % v)
+        print("game.ini: cpu_boost = %s" % v)
+    rend = read_key_lines(prof["local_ini"], "audio_renderer")
+    if rend:
+        at, v = rend[-1]
+        if v not in ("service", "cpu"):
+            die("%s: audio_renderer must be service or cpu" % at)
+        info += ("# Which renderer plays the game's audio, from local.ini\n"
+                 "# (docs/profile.md).\naudio_renderer = %s\n" % v)
+        print("game.ini: audio_renderer = %s" % v)
+    dump = read_key_lines(prof["local_ini"], "audio_dump")
+    if dump:
+        at, v = dump[-1]
+        if not (v.isdigit() and int(v) <= 3600):
+            die("%s: audio_dump must be 0 to 3600 (seconds)" % at)
+        if v != "0":
+            info += ("# The first N seconds of the CPU audio renderer's output, from\n"
+                     "# local.ini (docs/profile.md).\naudio_dump = %s\n" % v)
+            print("game.ini: audio_dump = %s" % v)
     lang = read_language(profile)
     if lang:
         info += "# The language the game is told to use (docs/profile.md).\nlanguage = %s\n" % lang

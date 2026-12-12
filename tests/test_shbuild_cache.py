@@ -320,6 +320,64 @@ class ShbuildCacheTest(unittest.TestCase):
         self.assertEqual(self.uam.submitted, [("batch", "r")])
         self.assertEqual(self.memo("r")["maxreg"], 64)
 
+    def test_cache_entry_is_an_independent_copy(self):
+        # put stores the module; truncating the producer's dksh file must
+        # not touch the cache, and a later get must still place the original.
+        cache = os.path.join(self.tmp.name, "cache")
+        opts = self.opts(cache=cache)
+        jobs = [self.add("k", "shared source")]
+        self.run_all(jobs, opts)
+        base = o2n_shbuild.CompileCache(cache, UAM_HASH, {"UAM_RA_RETRIES": "16"})._base(
+            hashlib.sha1(b"shared source").hexdigest(), "vs", 0)
+        entry = base + ".dksh"
+        self.assertTrue(os.path.isfile(entry))
+        with open(entry, "rb") as f:
+            stored = f.read()
+        with open(self.dksh("k"), "wb"):
+            pass  # the supported recovery path: an emptied output
+        with open(entry, "rb") as f:
+            self.assertEqual(f.read(), stored)  # the cache is untouched
+        # A fresh work dir gets the original module back from the cache.
+        work2 = os.path.join(self.tmp.name, "work2")
+        for sub in ("glsl", "dksh", "comp", "tmp"):
+            os.makedirs(os.path.join(work2, sub))
+        with open(os.path.join(work2, "glsl", "k.json"), "w") as f:
+            json.dump({"stage": "vs"}, f)
+        with open(os.path.join(work2, "glsl", "k.glsl.gz"), "wb") as f:
+            f.write(gzip.compress(b"shared source", 6, mtime=0))
+        o2 = types.SimpleNamespace(work=work2, uam="fake-uam",
+                                   tools={"uam": UAM_HASH, "uam_id": UAM_ID},
+                                   maxregs={}, mem=8 << 30, timeout=60, batch_jobs=8,
+                                   j=1, label="", extract="", cache=cache)
+        self.uam.submitted.clear()
+        comp = {}
+        o2n_shbuild.compile_all(o2, comp, [{"key": "k", "stage": "vs"}])
+        self.assertEqual(self.uam.submitted, [])  # served from the cache
+        with open(os.path.join(work2, "dksh", "k.dksh"), "rb") as f:
+            self.assertEqual(f.read(), stored)
+
+    def test_cache_get_does_not_share_with_the_consumer(self):
+        # get places an independent copy: truncating the consumer's module
+        # must not touch the cache, and the next get still places the original.
+        cache = os.path.join(self.tmp.name, "cache2")
+        cc = o2n_shbuild.CompileCache(cache, UAM_HASH, {})
+        data = b"module bytes"
+        dst = os.path.join(self.tmp.name, "out.dksh")
+        with open(dst, "wb") as f:
+            f.write(data)
+        cc.put(hashlib.sha1(data).hexdigest(), "vs", 0, dst, {"rc": 0, "err": "", "secs": 0, "note": ""})
+        base = cc._base(hashlib.sha1(data).hexdigest(), "vs", 0)
+        with open(dst, "rb") as f:
+            self.assertEqual(f.read(), data)
+        with open(dst, "wb"):
+            pass  # truncate the consumer's copy
+        with open(base + ".dksh", "rb") as f:
+            self.assertEqual(f.read(), data)  # the cache is untouched
+        again = os.path.join(self.tmp.name, "out2.dksh")
+        self.assertIsNotNone(cc.get(hashlib.sha1(data).hexdigest(), "vs", 0, again))
+        with open(again, "rb") as f:
+            self.assertEqual(f.read(), data)
+
 
 if __name__ == "__main__":
     unittest.main()

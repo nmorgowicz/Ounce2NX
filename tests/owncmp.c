@@ -170,10 +170,15 @@ static void test_table_full(void)
     assert(o2n_cmp_save(&c, base() + 2 * O2N_GB_CHUNK, mem + 2 * O2N_GB_CHUNK,
                         O2N_GB_CHUNK) == 0); /* the table is full */
     assert(o2n_cmp_given(&c, base()));
-    o2n_cmp_forget(&c, base(), O2N_GB_CHUNK); /* the game's unmap drops it */
+    o2n_cmp_forget(&c, base(), O2N_GB_CHUNK); /* the game's unmap retires it */
     assert(o2n_cmp_given(&c, base() + O2N_GB_CHUNK));
+    /* The retired entry keeps its slot until a trim frees it, so the table
+       is still full and the next save fails. */
     assert(o2n_cmp_save(&c, base() + 2 * O2N_GB_CHUNK, mem + 2 * O2N_GB_CHUNK,
-                        O2N_GB_CHUNK) > 0); /* the tombstone freed a slot */
+                        O2N_GB_CHUNK) == 0);
+    o2n_cmp_trim(&c); /* the trim frees the retired entry: a slot goes */
+    assert(o2n_cmp_save(&c, base() + 2 * O2N_GB_CHUNK, mem + 2 * O2N_GB_CHUNK,
+                        O2N_GB_CHUNK) > 0);
     assert(o2n_cmp_restore(&c, base() + O2N_GB_CHUNK, mem + O2N_GB_CHUNK, false) == 0);
     o2n_cmp_trim(&c);
 }
@@ -210,13 +215,17 @@ static void test_states(void)
     assert(o2n_cmp_cold(&c, base() + 5 * O2N_GB_CHUNK));
     o2n_cmp_touch(&c, base() + 5 * O2N_GB_CHUNK, O2N_GB_CHUNK);
     assert(!o2n_cmp_cold(&c, base() + 5 * O2N_GB_CHUNK));
-    /* Compressed again, then the game maps and unmaps over it: dropped. */
+    /* Compressed again, then the game maps and unmaps over it: retired, its
+       bytes kept until a trim frees them. */
     assert(o2n_cmp_save(&c, base() + 5 * O2N_GB_CHUNK, chunk, O2N_GB_CHUNK) > 0);
     assert(o2n_cmp_given(&c, base() + 5 * O2N_GB_CHUNK));
+    uint64_t held = o2n_cmp_store_bytes(&c);
     o2n_cmp_forget(&c, base() + 4 * O2N_GB_CHUNK, 4 * O2N_GB_CHUNK);
     assert(!o2n_cmp_is_compressed(&c, base() + 5 * O2N_GB_CHUNK));
-    assert(o2n_cmp_store_bytes(&c) == 0 && c.dropped_game == 1);
+    assert(o2n_cmp_store_bytes(&c) == held && c.dropped_game == 1); /* retired, not freed */
     assert(c.given == 2 * O2N_GB_CHUNK && c.out == 0);
+    o2n_cmp_trim(&c); /* the trim frees the retired entry */
+    assert(o2n_cmp_store_bytes(&c) == 0);
     /* A restore after the drop finds nothing (the memory is the game's). */
     assert(o2n_cmp_restore(&c, base() + 5 * O2N_GB_CHUNK, chunk, true) == 1);
 }
@@ -240,8 +249,11 @@ static void test_overlapping_forget(void)
     assert(o2n_cmp_is_compressed(&c, base() + 7 * O2N_GB_CHUNK));
     o2n_cmp_forget(&c, base() + 7 * O2N_GB_CHUNK, O2N_GB_CHUNK);
     assert(!o2n_cmp_is_compressed(&c, base() + 7 * O2N_GB_CHUNK));
-    assert(o2n_cmp_store_bytes(&c) > 0);
+    assert(o2n_cmp_store_bytes(&c) > 0); /* chunk 6 still held, 7 retired */
     o2n_cmp_forget(&c, base(), sizeof(mem));
+    assert(!o2n_cmp_is_compressed(&c, base() + 6 * O2N_GB_CHUNK));
+    assert(o2n_cmp_store_bytes(&c) > 0); /* retired entries kept until a trim */
+    o2n_cmp_trim(&c);
     assert(o2n_cmp_store_bytes(&c) == 0);
 }
 
@@ -335,6 +347,192 @@ static void test_first_compressed(void)
     assert(o2n_cmp_first_compressed(&c, base(), 0) == UINT64_MAX);
 }
 
+/* The restore's store lookup: a chunk whose saved entry is gone (dropped by
+   the game's own map or unmap while the compressed mark stayed) restores as
+   "nothing stored", never as corrupt bytes. */
+static void test_restore_missing_entry(void)
+{
+    O2nOwnCmp c;
+    init(&c, O2N_CMP_STORE_BUDGET);
+    fill_pattern(1, 71);
+    uint64_t a = base() + O2N_GB_CHUNK;
+    assert(o2n_cmp_save(&c, a, mem + O2N_GB_CHUNK, O2N_GB_CHUNK) > 0);
+    assert(o2n_cmp_given(&c, a));
+    /* The game maps and unmaps over the chunk: its compressed mark goes and
+       its store entry is retired (the bytes are kept until a trim). */
+    o2n_cmp_forget(&c, a, O2N_GB_CHUNK);
+    assert(!o2n_cmp_is_compressed(&c, a));
+    assert(o2n_cmp_store_bytes(&c) > 0); /* retired, not freed yet */
+    o2n_cmp_trim(&c);
+    assert(o2n_cmp_store_bytes(&c) == 0);
+    /* A restore of the chunk now finds no entry: return 1, not 2. */
+    static uint8_t back[O2N_GB_CHUNK];
+    assert(o2n_cmp_restore(&c, a, back, true) == 1);
+    assert(c.restore_failed == 0);
+}
+
+/* The store's probe must not stop at a tombstone: a live entry behind one
+   (its key deleted from an earlier slot of the same chain) is still found.
+   Two addresses whose hash lands on the same start slot: save both, restore
+   the first and trim it (a tombstone), then restore the second — its bytes
+   must come back whole, with no failure. */
+static void test_tombstone_probe(void)
+{
+    O2nOwnCmp c;
+    init(&c, O2N_CMP_STORE_BUDGET);
+    fill_pattern(3, 91);
+    fill_pattern(4, 92);
+    uint64_t a = base() + 3 * O2N_GB_CHUNK, b = base() + 4 * O2N_GB_CHUNK;
+    assert(o2n_cmp_save(&c, a, mem + 3 * O2N_GB_CHUNK, O2N_GB_CHUNK) > 0);
+    assert(o2n_cmp_given(&c, a));
+    assert(o2n_cmp_save(&c, b, mem + 4 * O2N_GB_CHUNK, O2N_GB_CHUNK) > 0);
+    assert(o2n_cmp_given(&c, b));
+    /* Restore a and trim it: its slot becomes a tombstone. */
+    static uint8_t back[O2N_GB_CHUNK];
+    assert(o2n_cmp_restore(&c, a, back, true) == 0);
+    o2n_cmp_trim(&c);
+    /* b is behind the tombstone in the probe chain: its entry is still
+       found and its bytes come back whole. */
+    assert(o2n_cmp_restore(&c, b, back, false) == 0);
+    assert(memcmp(back, mem + 4 * O2N_GB_CHUNK, O2N_GB_CHUNK) == 0);
+    assert(c.restore_failed == 0);
+}
+
+/* A restore that fails keeps its stored copy and its compressed mark for a
+   retry, and the chunk's bytes are never overwritten with zeros: the only
+   copy is the store's, so a failed decompression must leave the destination
+   untouched (a live thread must not read zeros) and the entry must survive
+   the trim. */
+static void test_restore_failed_keeps_copy(void)
+{
+    O2nOwnCmp c;
+    init(&c, O2N_CMP_STORE_BUDGET);
+    fill_pattern(2, 111);
+    uint64_t a = base() + 2 * O2N_GB_CHUNK;
+    assert(o2n_cmp_save(&c, a, mem + 2 * O2N_GB_CHUNK, O2N_GB_CHUNK) > 0);
+    assert(o2n_cmp_given(&c, a));
+    uint64_t store = o2n_cmp_store_bytes(&c);
+    /* Corrupt the stored bytes so the load fails. */
+    bool found = false;
+    for (uint32_t i = 0; i < c.cap && !found; i++) {
+        if (c.e[i].addr == a) {
+            memset(c.e[i].stored, 0xa5, 64);
+            found = true;
+        }
+    }
+    assert(found);
+    /* The destination holds the chunk's last good bytes. A failed
+       decompression writes only what it decoded before the error, never the
+       whole chunk, so it cannot zero the buffer out from under a live
+       thread: the bytes past the partial write are the ones that were
+       there. */
+    static uint8_t back[O2N_GB_CHUNK];
+    memcpy(back, mem + 2 * O2N_GB_CHUNK, O2N_GB_CHUNK);
+    assert(o2n_cmp_restore(&c, a, back, true) == 2);
+    assert(c.restore_failed == 1);
+    assert(memcmp(back + 64, mem + 2 * O2N_GB_CHUNK + 64, O2N_GB_CHUNK - 64) == 0);
+    assert(o2n_cmp_store_bytes(&c) == store); /* the copy is kept */
+    assert(o2n_cmp_is_compressed(&c, a)); /* the mark is kept for a retry */
+    o2n_cmp_trim(&c);
+    assert(o2n_cmp_store_bytes(&c) == store); /* a failed entry is not trimmed */
+}
+
+/* Insertion across a tombstone: a duplicate key is rejected, and a genuinely
+   new key reuses the tombstone instead of taking a fresh slot. */
+static void test_insert_across_tombstone(void)
+{
+    O2nOwnCmp c;
+    init(&c, O2N_CMP_STORE_BUDGET);
+    fill_pattern(5, 101);
+    fill_pattern(6, 102);
+    uint64_t a = base() + 5 * O2N_GB_CHUNK, b = base() + 6 * O2N_GB_CHUNK;
+    assert(o2n_cmp_save(&c, a, mem + 5 * O2N_GB_CHUNK, O2N_GB_CHUNK) > 0);
+    assert(o2n_cmp_given(&c, a));
+    assert(o2n_cmp_save(&c, b, mem + 6 * O2N_GB_CHUNK, O2N_GB_CHUNK) > 0);
+    assert(o2n_cmp_given(&c, b));
+    /* Retire a's entry (a tombstone once trimmed) but keep b's; a's key is
+       gone. The trim frees the retired entry, leaving the tombstone. */
+    o2n_cmp_forget(&c, a, O2N_GB_CHUNK);
+    assert(!o2n_cmp_is_compressed(&c, a));
+    o2n_cmp_trim(&c);
+    /* Re-saving a (a new key at the same address) reuses the tombstone. */
+    fill_pattern(5, 103);
+    assert(o2n_cmp_save(&c, a, mem + 5 * O2N_GB_CHUNK, O2N_GB_CHUNK) > 0);
+    assert(o2n_cmp_given(&c, a));
+    assert(o2n_cmp_is_compressed(&c, a));
+    /* b is still there and restorable. */
+    static uint8_t back[O2N_GB_CHUNK];
+    assert(o2n_cmp_restore(&c, b, back, false) == 0);
+    assert(memcmp(back, mem + 6 * O2N_GB_CHUNK, O2N_GB_CHUNK) == 0);
+    assert(c.restore_failed == 0);
+}
+
+/* A guest thread's forget must not free: it retires the entry (the bytes
+   stay), and only a trim — with the game paused — drops them, exactly once.
+   A counting backend proves the drop happens zero times before the trim and
+   once after, and that the stored pointer is never leaked or double-freed. */
+static int g_drops;
+static void *g_last_stored;
+static size_t count_save(void *ctx, const void *src, size_t n, void *scratch, size_t cap,
+                          void **stored)
+{
+    (void)ctx;
+    return o2n_cmp_backend_ram()->save(NULL, src, n, scratch, cap, stored);
+}
+static bool count_load(void *ctx, const void *stored, size_t n, void *dst, size_t dstn)
+{
+    (void)ctx;
+    return o2n_cmp_backend_ram()->load(NULL, stored, n, dst, dstn);
+}
+static void count_drop(void *ctx, void *stored, size_t n)
+{
+    (void)ctx;
+    (void)n;
+    g_drops++;
+    g_last_stored = stored;
+    free(stored);
+}
+static const O2nOwnBackend k_count = {NULL, count_save, count_load, count_drop};
+
+static void test_forget_retires_then_trim_frees(void)
+{
+    O2nOwnCmp c;
+    memset(mem, 0, sizeof(mem));
+    memset(bits, 0, sizeof(bits));
+    memset(ages, 0, sizeof(ages));
+    memset(hashes, 0, sizeof(hashes));
+    memset(hash_at, 0, sizeof(hash_at));
+    assert(o2n_cmp_init(&c, base(), sizeof(mem), bits, ages, hashes, hash_at, &k_count,
+                        O2N_CMP_ENTRIES_MAX, O2N_CMP_STORE_BUDGET));
+    g_drops = 0;
+    g_last_stored = NULL;
+    fill_pattern(1, 131);
+    uint64_t a = base() + O2N_GB_CHUNK;
+    assert(o2n_cmp_save(&c, a, mem + O2N_GB_CHUNK, O2N_GB_CHUNK) > 0);
+    assert(o2n_cmp_given(&c, a));
+    assert(o2n_cmp_is_compressed(&c, a));
+    uint64_t stored_bytes = o2n_cmp_store_bytes(&c);
+    assert(stored_bytes > 0 && g_drops == 0);
+    /* The guest thread's forget: the mark goes, the entry is retired, and
+       nothing is freed yet. */
+    o2n_cmp_forget(&c, a, O2N_GB_CHUNK);
+    assert(!o2n_cmp_is_compressed(&c, a));
+    assert(g_drops == 0); /* ZERO frees on the guest thread */
+    assert(o2n_cmp_store_bytes(&c) == stored_bytes); /* the bytes are still held */
+    assert(c.dropped_game == 1);
+    /* A trim (the game paused) frees the retired entry, exactly once. */
+    o2n_cmp_trim(&c);
+    assert(g_drops == 1);
+    assert(g_last_stored != NULL);
+    assert(o2n_cmp_store_bytes(&c) == 0);
+    assert(c.trimmed == 1);
+    /* A second trim frees nothing more (no double free, no leak). */
+    o2n_cmp_trim(&c);
+    assert(g_drops == 1);
+    assert(o2n_cmp_store_bytes(&c) == 0);
+}
+
+
 int main(void)
 {
     test_bad_init();
@@ -346,7 +544,12 @@ int main(void)
     test_overlapping_forget();
     test_stable();
     test_restore_failed();
+    test_restore_failed_keeps_copy();
     test_first_compressed();
+    test_restore_missing_entry();
+    test_tombstone_probe();
+    test_insert_across_tombstone();
+    test_forget_retires_then_trim_frees();
     printf("owncmp: ok\n");
     return 0;
 }

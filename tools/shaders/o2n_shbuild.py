@@ -39,11 +39,21 @@ options:
                   --fix-pack says when the parts are written whole instead).
                   Without it the parts are written and that fix pack removed
   -j N            translator and uam processes at once (default: every CPU
-                  thread but two, at least one)
+                  thread; the build runs at a low priority, nice 10, so the
+                  rest of the machine comes first)
   --batch-jobs N  shaders one uam process compiles before the next (the
                   process start was most of the wall time; default 8, and
                   it shrinks on its own when memory is tight; 0: one
                   process per shader)
+  --cache DIR     a compile cache shared by work dirs (default: O2N_SHADER_CACHE
+                  when set and not "off", else none; the engine passes
+                  <work root>/uam-cache).
+                  Each compiled source goes in it under the hash of its GLSL,
+                  stage, register cap, the uam binary and uam's environment
+                  settings, so another game version, a new work dir or a
+                  re-extraction compiles only the sources no build compiled
+                  before (see "Compile cache")
+  --no-cache      no compile cache, whatever O2N_SHADER_CACHE says
   --timeout S     seconds per uam compile (default 3600)
   --mem-gib N     memory the uam compiles may use at once (default: the
                   memory free when the build starts, less 2 GiB). Each
@@ -95,6 +105,17 @@ orders anything by address (its uses lists did, and its scheduler read
 uninitialised memory), so this is only a safeguard. UAM_RA_RETRIES is 16 unless set
 (more spill rounds before uam gives up; it changes nothing for shaders
 that need 3 or fewer).
+
+Compile cache (--cache): before uam runs on a source, the cache is asked
+for the module the same uam made from the same source; a hit is copied into
+dksh/ and recorded in comp/ like a compile. Every new result goes into the
+cache: modules, uam's refusals, and modules made without 'precise'; not
+crashes or timeouts of both tries (another machine may finish them). Entries
+are written through a temporary file and renamed, so builds sharing a cache
+at once only ever read whole ones; a module in dksh/ or the cache is never
+written in place and never shared with the other, so truncating or rebuilding
+one leaves the other as it was. The cache can be deleted at any time: what
+is gone is compiled again.
 
 Retries, each reported in results.tsv:
   - textureSize on a texture the translator took as 2D: uam rejects the
@@ -401,9 +422,28 @@ def read_maxregs(path):
     return caps
 
 
+def cpu_threads():
+    """The CPU threads this process may run on (a container or WSL may have
+    fewer than the machine)."""
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
 def default_jobs():
-    """Every CPU thread but two (for the rest of the machine), at least one."""
-    return max(1, (os.cpu_count() or 1) - 2)
+    """Every CPU thread. The build runs at a low priority (main: nice 10),
+    so the rest of the machine still comes first; leaving two threads idle
+    instead cost a quarter of the build on an 8-thread PC, half on 4."""
+    return cpu_threads()
+
+
+def lower_priority():
+    """This build and the processes it starts (translator, uam) give way to
+    everything else on the machine (POSIX nice 10)."""
+    if hasattr(os, "nice"):
+        with contextlib.suppress(OSError):
+            os.nice(10)
 
 
 def default_uam_path(is_nt=None):
@@ -437,6 +477,9 @@ class Opts:
         self.j = default_jobs()
         self.timeout, self.mem = 3600, None
         self.batch_jobs = 8  # shaders per uam process; 0: one process each
+        self.cache = os.environ.get("O2N_SHADER_CACHE", "").strip() or None
+        if self.cache and self.cache.lower() in ("0", "off", "none"):
+            self.cache = None
         self.uam = default_uam_path()
         self.xlate = os.path.join(ROOT, "external", "xlate", "o2n_xlate.dll")
         pos = []
@@ -450,8 +493,11 @@ class Opts:
                 self.second = False
             elif a == "--fix-pack":
                 self.fix_pack = True
+            elif a == "--no-cache":
+                self.cache = None
             elif a in ("--keys", "--images", "--pack", "--part-mib", "-j", "--timeout",
-                       "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile"):
+                       "--mem-gib", "--uam", "--xlate", "--host", "--maxregs", "--profile",
+                       "--cache"):
                 v = next(it, None)
                 if v is None:
                     die("%s needs a value" % a)
@@ -479,6 +525,8 @@ class Opts:
                     self.maxregs.update(read_maxregs(v))
                 elif a == "--profile":
                     self.profile = v
+                elif a == "--cache":
+                    self.cache = v or None
                 else:
                     self.xlate = v
             elif a.startswith("-"):
@@ -1322,6 +1370,86 @@ def batch_line(st, cap, src, dst):
     return "%s\t%d\t%s\t%s" % (UAM_STAGE[st], cap, src, dst)
 
 
+def unlink_quiet(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+
+
+def place(src, dst):
+    """dst becomes an independent copy of src, replacing whatever was at
+    dst; never written in place and never shared with src, so a module in
+    dksh/ (or the cache) can be truncated or rebuilt without touching the
+    other."""
+    tmp = "%s.%d.%d.tmp" % (dst, os.getpid(), threading.get_ident())
+    unlink_quiet(tmp)
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+# Environment settings uam reads that change what it makes (O2N_UAM_MAXREG
+# is the register cap, part of the key on its own).
+UAM_ENV = re.compile(r"(UAM_|O2N_UAM_|NV50_)")
+
+
+class CompileCache:
+    """Compiled sources shared by every work dir that names the same cache
+    directory (--cache; see "Compile cache" above)."""
+
+    def __init__(self, root, uam_hash, env):
+        self.root = os.path.abspath(os.path.expanduser(root))
+        settings = sorted("%s=%s" % kv for kv in env.items()
+                          if UAM_ENV.match(kv[0]) and kv[0] != "O2N_UAM_MAXREG")
+        self.salt = "o2n-uam-cache 1\0%s\0%s" % (uam_hash, "\0".join(settings))
+        self.hits = self.stored = 0
+        self.lock = threading.Lock()
+        os.makedirs(self.root, exist_ok=True)
+
+    def _base(self, glsl_hash, stage, cap):
+        k = hashlib.sha1(("%s\0%s\0%s\0%d" % (self.salt, glsl_hash, stage, cap)).encode())
+        k = k.hexdigest()
+        return os.path.join(self.root, k[:2], k)
+
+    def has(self, glsl_hash, stage, cap):
+        return os.path.exists(self._base(glsl_hash, stage, cap) + ".json")
+
+    def get(self, glsl_hash, stage, cap, dst):
+        """The record of the earlier compile ({rc, err, secs, note}) with its
+        module placed at dst, or None."""
+        b = self._base(glsl_hash, stage, cap)
+        rec = read_json(b + ".json")
+        if not isinstance(rec, dict) or not isinstance(rec.get("rc"), int):
+            return None
+        try:
+            if rec["rc"] == 0:
+                if not nonempty(b + ".dksh"):
+                    return None
+                place(b + ".dksh", dst)
+            else:
+                unlink_quiet(dst)
+        except OSError:
+            return None
+        with self.lock:
+            self.hits += 1
+        return rec
+
+    def put(self, glsl_hash, stage, cap, dst, rec):
+        """Keeps the result: rec ({rc, err, secs, note}) and, for rc 0, the
+        module at dst. A failure to write it only costs a compile later."""
+        b = self._base(glsl_hash, stage, cap)
+        try:
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            if rec["rc"] == 0:
+                place(dst, b + ".dksh")
+            tmp = "%s.json.%d.%d.tmp" % (b, os.getpid(), threading.get_ident())
+            with open(tmp, "w") as f:
+                json.dump({k: rec[k] for k in ("rc", "err", "secs", "note")}, f)
+            os.replace(tmp, b + ".json")
+        except OSError:
+            return
+        with self.lock:
+            self.stored += 1
+
+
 class Compiler:
     def __init__(self, opts):
         self.opts = opts
@@ -1341,6 +1469,12 @@ class Compiler:
         self.prefix = ["setarch", "-R"] if shutil.which("setarch") else []
         self.budget = MemBudget(opts.mem if opts.mem else free_memory() - (2 << 30))
         self.batch = self.probe_batch()
+        self.cache = None
+        if getattr(opts, "cache", None):
+            try:
+                self.cache = CompileCache(opts.cache, self.uam_hash, self.env)
+            except OSError as e:
+                print("o2n_shbuild: no compile cache (%s: %s)" % (opts.cache, e), flush=True)
 
     def probe_batch(self):
         """True when this uam knows --batch (a list of shaders, one process):
@@ -1379,6 +1513,7 @@ class Compiler:
         env = self.env
         if cap:
             env = dict(env, O2N_UAM_MAXREG=str(cap))
+        unlink_quiet(dst)  # may be a link into the compile cache: never written in place
         try:
             with self.slot(src):
                 r = subprocess.run(self.prefix + [self.opts.uam, "-s", UAM_STAGE[st], "-o", dst,
@@ -1430,8 +1565,19 @@ class Compiler:
             # run must not reach the pack.
             with contextlib.suppress(OSError):
                 os.unlink(dst)
+        if self.cache:
+            # The module is missing or empty here: the compile cache may
+            # still hold the module the same uam made from the same source.
+            hit = self.cache.get(glsl_hash, self.stage_of(key), cap, dst)
+            if hit is not None:
+                self.note_reused(key, hit["rc"])
+                return key, hit["rc"], hit.get("err", ""), hit.get("secs", 0), hit.get("note", "")
         self.note_reused(key, m["rc"])
         return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
+
+    def stage_of(self, key):
+        """The stage of a key from the work dir's jobs, for the cache key."""
+        return self.opts.rows.get(key, ("vs",))[0] if getattr(self.opts, "rows", None) else "vs"
 
     def compile(self, job, glsl_hash=None):
         """(key, rc, error, seconds, note) for one job; the result is kept in
@@ -1454,15 +1600,27 @@ class Compiler:
         hit = self.cached(key, glsl_hash, cap)
         if hit is not None:
             return hit
+        if self.cache:
+            hit = self.cache.get(glsl_hash, st, cap, dst)
+            if hit is not None:
+                self.write_memo(memo, glsl_hash, hit["rc"], hit.get("err", ""),
+                                hit.get("secs", 0), hit.get("note", ""), cap)
+                self.note_reused(key, hit["rc"])
+                return key, hit["rc"], hit.get("err", ""), hit.get("secs", 0), hit.get("note", "")
         if data is None:
             data = read_glsl(self.opts, key)
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
             f.write(data)
         try:
-            return self._compile(key, st, src, dst, memo, glsl_hash, data, cap)
+            out = self._compile(key, st, src, dst, memo, glsl_hash, data, cap)
         finally:
             os.unlink(src)
+        _key, rc, err, secs, note = out
+        if self.cache and rc >= 0:  # not a crash or timeout of both tries
+            self.cache.put(glsl_hash, st, cap, dst,
+                           {"rc": rc, "err": err, "secs": secs, "note": note})
+        return out
 
     def _compile(self, key, st, src, dst, memo, h, data, cap):
         # A stale module must not pass for this compile's output if uam
@@ -1521,6 +1679,16 @@ class Compiler:
             if hit is not None:
                 done.append(hit)
                 continue
+            if self.cache:
+                hit = self.cache.get(h, st, cap, os.path.join(w, "dksh", key + ".dksh"))
+                if hit is not None:
+                    self.write_memo(os.path.join(w, "comp", key + ".json"), h, hit["rc"],
+                                    hit.get("err", ""), hit.get("secs", 0),
+                                    hit.get("note", ""), cap)
+                    self.note_reused(key, hit["rc"])
+                    done.append((key, hit["rc"], hit.get("err", ""), hit.get("secs", 0),
+                                 hit.get("note", "")))
+                    continue
             if data is None:
                 data = read_glsl(self.opts, key)
             if size is None:
@@ -1593,6 +1761,10 @@ class Compiler:
             # secs/rounds come from uam's ==O2N-STATS line. An older uam
             # prints none: no share of the batch's wall time is invented.
             self.write_memo(e["memo"], e["h"], rc, err[:2000], secs, "", e["cap"], rounds)
+            if self.cache and rc >= 0:  # not a crash or timeout of both tries
+                self.cache.put(e["h"], e["st"], e["cap"], e["dst"],
+                               {"rc": rc, "err": err[:2000],
+                                "secs": 0.0 if secs is None else secs, "note": ""})
             done.append((e["key"], rc, err[:2000], 0.0 if secs is None else secs, ""))
         return done
 
@@ -1761,14 +1933,17 @@ def compile_all(opts, comp, todo):
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
               "reach them (tools/shaders/uam/changes.json)" % (lab, c.kept, len(reps)),
               flush=True)
+    if c.cache and (c.cache.hits or c.cache.stored):
+        print("o2n_shbuild: %s%d of %d sources taken from the compile cache, %d added to it "
+              "(%s)" % (lab, c.cache.hits, len(reps), c.cache.stored, c.cache.root), flush=True)
     dk = os.path.join(opts.work, "dksh")
     for g in groups.values():
         rep = g[0]["key"]
         rc, err, _secs, note = comp[rep]
         for j in g[1:]:
             k = j["key"]
-            if rc == 0:
-                shutil.copyfile(os.path.join(dk, rep + ".dksh"), os.path.join(dk, k + ".dksh"))
+            if rc == 0:  # an independent copy: the representative may be in the cache
+                place(os.path.join(dk, rep + ".dksh"), os.path.join(dk, k + ".dksh"))
             else:
                 # The source failed: a stale module of a copy must not reach
                 # the pack either.
@@ -1942,6 +2117,7 @@ def norm(msg):
 
 def main():
     opts = Opts(sys.argv[1:])
+    lower_priority()
     for sub in ("glsl", "dksh", "comp"):
         os.makedirs(os.path.join(opts.work, sub), exist_ok=True)
     rows = load_extract(opts.extract)

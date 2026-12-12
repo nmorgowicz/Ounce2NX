@@ -32,7 +32,11 @@
 
 #define VD_MAX_DEC 8
 #define VD_MAX_POOL 64
-#define VD_MAX_FRAMES 48
+/* As many pictures as the protocol's waiting queue (O2N_VD_PICS) can hold,
+   plus the buffers' own (O2N_VD_BUFS) and the one being decoded: the worker
+   blocks once the queue is full, but the buffers' pictures and the one in
+   flight still need memory (vdec_vpx.c's frame_get). */
+#define VD_MAX_FRAMES (O2N_VD_PICS + O2N_VD_BUFS + 1)
 #define VD_MAX_SPT 64
 
 #define VD_MAGIC 0x4456324fu      /* "O2VD": a decoder type or a pool type the runtime made */
@@ -132,6 +136,10 @@ typedef struct {
     /* Picture properties asked for before the picture came (game threads,
        g_vd.lk): with the SDK's movie player, its frame read then fails. */
     uint32_t props_early;
+    /* Protocol calls the game made (g_vd.lk): registers, acquires and
+       releases, and the pictures the core placed into buffers. Logged at
+       Finalize: they show which way the game drives the decoder. */
+    uint32_t nreg, nacq, nrel;
     /* Worker: the image it wrote before o2n_vd_done (vd_image_publish), so
        vd_apply does not write the same picture into the same image again.
        The worker alone touches these. */

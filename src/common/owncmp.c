@@ -189,13 +189,16 @@ void o2n_cmp_touch(O2nOwnCmp *c, uint64_t addr, uint64_t size)
 
 /* The slot of addr (linear probing from the hash), or of the first empty or
    tombstone slot met when there is none. *found says which; *fresh says the
-   slot was empty (not a tombstone). */
+   slot was empty (not a tombstone). A tombstone does not end the probe: a
+   live entry behind one (its key deleted from an earlier slot) must still be
+   found, so the probe continues to the first empty slot or the end. */
 static uint32_t slot(const O2nOwnCmp *c, uint64_t addr, bool *found, bool *fresh)
 {
     /* fresh may be NULL: the callers that only look an entry up pass none. */
 
     uint64_t h = (addr >> O2N_GB_SHIFT) * 0x9e3779b97f4a7c15ull;
     uint32_t i = (uint32_t)(h >> 32) & (c->cap - 1);
+    uint32_t tomb = c->cap; /* the first tombstone met, for insertion */
     *found = false;
     if (fresh) {
         *fresh = false;
@@ -212,12 +215,12 @@ static uint32_t slot(const O2nOwnCmp *c, uint64_t addr, bool *found, bool *fresh
             }
             return i;
         }
-        if (a == 1) {
-            return i;
+        if (a == 1 && tomb == c->cap) {
+            tomb = i;
         }
         i = (i + 1) & (c->cap - 1);
     }
-    return c->cap;
+    return tomb;
 }
 
 /* Empties the slot (the caller has dropped its bytes from the backend if it
@@ -273,6 +276,8 @@ bool o2n_cmp_init(O2nOwnCmp *c, uint64_t base, uint64_t size, uint64_t *bits, ui
     c->trimmed = 0;
     c->compress_ns = 0;
     c->restore_ns = 0;
+    c->restore_no_entry = 0;
+    c->restore_not_saved = 0;
     __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
     return true;
 }
@@ -378,7 +383,9 @@ uint32_t o2n_cmp_restore(O2nOwnCmp *c, uint64_t addr, void *dst, bool fault)
     bool found;
     uint32_t i = slot(c, addr, &found, NULL);
     bool ok = false;
-    if (found) {
+    if (!found) {
+        __atomic_add_fetch(&c->restore_no_entry, 1, __ATOMIC_RELAXED);
+    } else {
         O2nOwnEntry *e = &c->e[i];
         uint32_t st = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE);
         if (st == O2N_CMP_SAVED) {
@@ -386,6 +393,8 @@ uint32_t o2n_cmp_restore(O2nOwnCmp *c, uint64_t addr, void *dst, bool fault)
             if (ok) {
                 __atomic_store_n(&e->state, O2N_CMP_RESTORED, __ATOMIC_RELEASE);
             }
+        } else {
+            __atomic_add_fetch(&c->restore_not_saved, 1, __ATOMIC_RELAXED);
         }
     }
     __atomic_add_fetch(&c->restore_ns, cmp_ns(cmp_clock() - t0), __ATOMIC_RELAXED);
@@ -433,8 +442,11 @@ void o2n_cmp_forget(O2nOwnCmp *c, uint64_t addr, uint64_t size)
             bool found;
             uint32_t s = slot(c, c->base + (i << O2N_GB_SHIFT), &found, NULL);
             if (found) {
-                c->backend.drop(c->backend.ctx, c->e[s].stored, c->e[s].bytes);
-                entry_remove(c, s);
+                /* Retire the entry: its bytes are kept (a guest thread has
+                   no reent, so free() here would abort) and o2n_cmp_trim
+                   frees them with the game paused. The store still holds
+                   them, so the budget accounts for them until then. */
+                __atomic_store_n(&c->e[s].state, O2N_CMP_RETIRED, __ATOMIC_RELEASE);
             }
         }
     }
@@ -451,7 +463,8 @@ void o2n_cmp_trim(O2nOwnCmp *c)
         uint64_t a = __atomic_load_n(&e->addr, __ATOMIC_ACQUIRE);
         if (a && a != 1 &&
             (st = __atomic_load_n(&e->state, __ATOMIC_ACQUIRE)) != O2N_CMP_SAVED) {
-            /* The bytes came back once; free with the game paused. */
+            /* Restored or retired: the bytes are no longer needed; free
+               them with the game paused (a guest thread never frees). */
             c->backend.drop(c->backend.ctx, e->stored, e->bytes);
             entry_remove(c, i);
             __atomic_add_fetch(&c->trimmed, 1, __ATOMIC_RELAXED);

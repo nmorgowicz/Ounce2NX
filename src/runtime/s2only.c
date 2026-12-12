@@ -263,8 +263,11 @@ void o2n_s2_nmouse_config(const void *config)
    (sdk+0x162290, through sdk+0x1622b0 and nn::diag::detail::AbortImpl()).
    The SDK's own CreateSystemEvent makes the in-process event the game was
    going to get a handle for, the shape TryWaitSystemEvent and
-   DestroySystemEvent handle. Nothing signals it, which is the Switch 1
-   answer: it has no audio output device notifications. */
+   DestroySystemEvent handle. It is signalled once here, as nxnative does: a
+   Switch 1 has no output device to change, so the notification is already
+   satisfied and an AcquireAudioOutputDeviceNotification that returned an
+   unsignalled event would leave the game's audio thread waiting on it before
+   it starts voices. Nothing signals it again. */
 static O2nS2Audio g_audio;
 
 void o2n_s2_audio_set_sdk(const O2nS2Audio *sdk)
@@ -275,17 +278,23 @@ void o2n_s2_audio_set_sdk(const O2nS2Audio *sdk)
 uint32_t o2n_s2_audio_out_notification(void *event)
 {
     typedef uint32_t (*CreateFn)(void *, int, bool);
+    typedef void (*SignalFn)(void *);
     if (!g_audio.create_system_event) {
         FIRST("nn::audio::AcquireAudioOutputDeviceNotification: the SDK's "
               "nn::os::CreateSystemEvent was not found; answered with an error (a Switch 1 has "
               "no audio output device notifications)");
         return O2N_IPC_RC_UNKNOWN_COMMAND;
     }
-    FIRST("nn::audio::AcquireAudioOutputDeviceNotification: no audio output device notifications "
-          "on a Switch 1; the event is made and never signals");
-    /* EventClearMode_ManualClear (0, as in vdec.c); an event that never
-       signals has nothing to clear. */
-    return ((CreateFn)(uintptr_t)g_audio.create_system_event)(event, 0, false);
+    FIRST("nn::audio::AcquireAudioOutputDeviceNotification: no audio output device "
+          "notifications on a Switch 1; the event is made and signalled once");
+    /* EventClearMode_ManualClear (0, as in vdec.c). The event is signalled once
+       (nxnative leaves it bound and signalled: a Switch 1 has no output device
+       to change); nothing signals it again. */
+    uint32_t rc = ((CreateFn)(uintptr_t)g_audio.create_system_event)(event, 0, false);
+    if (!rc && g_audio.signal_system_event) {
+        ((SignalFn)(uintptr_t)g_audio.signal_system_event)(event);
+    }
+    return rc;
 }
 
 /* --- nn::nifm network profile ------------------------------------------------- */

@@ -140,20 +140,50 @@ static uint32_t nvn_tile_h(const NvnTex *t)
    cut. deko3d lays each level out by its own size and the chain's tile size
    (dk_image.cpp calcLevelOffset: adjustTileSize per level), so these levels
    lie as they do in the whole chain, cut levels' bytes in (tex_cut checks
-   the sizes add up). */
-static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out);
+   the sizes add up). mk (or NULL): the maker that made *out, for a texture
+   that is not a texel buffer. */
+static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out,
+                        DkImageLayoutMaker *mk);
 
 bool o2n_nvn_layout(const NvnTex *t, DkImageLayout *out)
 {
-    return layout_make(t, 0, out);
+    return layout_make(t, 0, out, NULL);
 }
 
 bool o2n_nvn_layout_cut(const NvnTex *t, DkImageLayout *out)
 {
-    return layout_make(t, t->cut, out);
+    return layout_make(t, t->cut, out, NULL);
 }
 
-static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out)
+bool o2n_nvn_layer_stride(const NvnTex *t, uint64_t *stride)
+{
+    *stride = 0;
+    uint32_t layers = t->target == NVN_TARGET_CUBEMAP ? 6u : 0u;
+    DkImageLayout l;
+    DkImageLayoutMaker m;
+    if (!layers || !layout_make(t, t->cut, &l, &m) || (m.flags & DkImageFlags_PitchLinear)) {
+        return false;
+    }
+    /* deko3d rounds the whole size of an image of a page kind of its own
+       (depth, hardware compression) up to a big page, so that size over the
+       layers is not the stride (96x96 Z16: 6 x 24 KiB = 144 KiB, given as
+       192 KiB). The stride depends only on the bytes and texels per block,
+       sizes, levels and block sizes, so the same maker in a format of the
+       generic kind with those blocks (o2n_dk_layer_twin) has a size of
+       exactly its layers' strides. */
+    m.format = (DkImageFormat)o2n_dk_layer_twin((uint32_t)m.format);
+    m.flags &= ~(uint32_t)(DkImageFlags_HwCompression | DkImageFlags_Z16EnableZbc);
+    dkImageLayoutInitialize(&l, &m);
+    uint64_t size = dkImageLayoutGetSize(&l);
+    if (!size || size % layers) {
+        return false;
+    }
+    *stride = size / layers;
+    return true;
+}
+
+static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out,
+                        DkImageLayoutMaker *mk)
 {
     const O2nNvnFormat *f = o2n_nvn_format(t->format);
     if (!f || !f->image || t->target > NVN_TARGET_BUFFER ||
@@ -273,9 +303,15 @@ static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out)
         }
         m.tileSize = (DkTileSize)th;
         dkImageLayoutInitialize(out, &m);
+        if (mk) {
+            *mk = m;
+        }
         return true;
     }
     dkImageLayoutInitialize(out, &m);
+    if (mk) {
+        *mk = m;
+    }
     if ((t->flags & NVN_TEX_MINIMAL_LAYOUT) && !t->has_layout && per_layer_2d &&
         (fl & DkImageFlags_CustomTileSize) && m.tileSize != DkTileSize_OneGob) {
         DkImageLayout one;
@@ -283,6 +319,9 @@ static bool layout_make(const NvnTex *t, uint32_t cut, DkImageLayout *out)
         dkImageLayoutInitialize(&one, &m);
         if (dkImageLayoutGetSize(&one) != dkImageLayoutGetSize(out)) {
             *out = one;
+            if (mk) {
+                *mk = m;
+            }
         }
     }
     return true;
@@ -2199,12 +2238,16 @@ static uint32_t nocpu_convert(const NvnTex *t, uint64_t skip, uint64_t size)
     return id;
 }
 
+static void tex_note_made(const NvnTex *t);
+static void tex_note_write(const NvnTex *t, const char *how);
+
 /* A texture-targeted write (CopyBufferToTexture, CopyTextureToTexture,
    WriteTexels): the GPU or the runtime tiles that data itself. */
 static void pkg_tex_write(const NvnTex *t, const char *how)
 {
     raw_drop(t, true);
     nocpu_pend_tex_gone(t, true);
+    tex_note_write(t, how);
     if (!t || !pkg_watched(t)) {
         return;
     }
@@ -2327,9 +2370,13 @@ static void nvnDeviceGetInteger(const NvnDev *d, int what, int *out)
     (void)d;
     int32_t v = 0;
     if (!o2n_nvn_device_info((uint32_t)what, &v)) {
-        O2N_ERR("NVN: nvnDeviceGetInteger item 0x%x has no answer here; returning 0", what);
+        if (what > (int)O2N_NVN_INFO_LAST || !o2n_nvn_device_info_seen((uint32_t)what)) {
+            o2n_nvn_device_info_mark((uint32_t)what);
+            O2N_ERR("NVN: nvnDeviceGetInteger item 0x%x has no answer here; returning 0", what);
+        }
         v = 0;
-    } else {
+    } else if (!o2n_nvn_device_info_seen((uint32_t)what)) {
+        o2n_nvn_device_info_mark((uint32_t)what);
         O2N_DEBUG("NVN: nvnDeviceGetInteger 0x%x -> %d", what, v);
     }
     if (out) {
@@ -2778,6 +2825,9 @@ static bool nvnBufferInitialize(NvnBuf *buf, const NvnBufBuilder *b)
     NvnCensus *k = nvn_census(b->pool);
     __atomic_fetch_add(&k->buf, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&k->buf_bytes, (uint64_t)b->size, __ATOMIC_RELAXED);
+    if (b->pool && b->pool->magic == NVN_POOL_MAGIC) {
+        __atomic_fetch_add(&g_nvn.pools[b->pool->slot - 1].use_buf, 1, __ATOMIC_RELAXED);
+    }
     uint64_t end = (uint64_t)b->off + (uint64_t)b->size;
     uint64_t high = __atomic_load_n(&k->buf_high, __ATOMIC_RELAXED);
     while (b->off >= 0 && end > high &&
@@ -3162,6 +3212,7 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     rec.storage_size = c.a[1];
     rec.gpu = c.a[2];
     o2n_memcpy(t, &rec, sizeof(rec));
+    tex_note_made(&rec);
     /* Converted first, so the watch keeps the converted bytes as its
        reference. */
     bool watched = pkg_watched(&rec);
@@ -3978,6 +4029,189 @@ static NvnRegEntry *reg_entry(bool image, uint32_t id)
                                                     (id & (NVN_REG_PAGE - 1))];
 }
 
+/* Diagnostic lines on the textures a cube map sample can read: each cube or
+   cube array texture made, the first write of each kind to one, each
+   registration of one or of any texture through a cube view, and each
+   registration of an id game.ini texture_log lists. Registrations log once
+   per id, texture and view (a game that registers again every frame logs
+   once). Each kind has its own bound, the listed ids too, so the per-face
+   views a game registers for every cube level cannot use up the lines of the
+   ids asked for. A log line holds O2N_LOG_LINE_MAX characters and these run
+   on game threads (no o2n_log_long), so a note takes several lines. */
+#define TEX_NOTE_MADE_MAX 128u
+#define TEX_NOTE_WRITE_MAX 128u
+#define TEX_NOTE_REG_MAX 256u
+#define TEX_NOTE_LISTED_MAX 256u
+#define TEX_NOTE_SEEN 2048u
+static uint32_t g_tex_log_ids[O2N_TEXTURE_LOG_MAX], g_tex_log_n;
+static uint32_t g_tex_note_made, g_tex_note_write, g_tex_note_reg, g_tex_note_listed;
+static uint64_t g_tex_note_seen[TEX_NOTE_SEEN];
+
+void o2n_nvn_set_texture_log(const uint32_t *ids, uint32_t n)
+{
+    g_tex_log_n = n < O2N_TEXTURE_LOG_MAX ? n : O2N_TEXTURE_LOG_MAX;
+    o2n_memcpy(g_tex_log_ids, ids, g_tex_log_n * sizeof(ids[0]));
+}
+
+static bool cube_target(uint32_t target)
+{
+    return target == NVN_TARGET_CUBEMAP || target == NVN_TARGET_CUBEMAP_ARRAY;
+}
+
+/* Takes a line from the bound *n of max (what names the kind); false once
+   it is used up, the first time with a line saying so. */
+static bool tex_note_take(uint32_t *n, uint32_t max, const char *what)
+{
+    uint32_t k = __atomic_fetch_add(n, 1, __ATOMIC_RELAXED);
+    if (k == max) {
+        O2N_INFO("NVN: %s: %u logged; later ones are not", what, max);
+    }
+    return k < max;
+}
+
+/* Whether key (nonzero) is new to the seen set (taken then); a full probe
+   run counts as new. */
+static bool tex_note_first(uint64_t key)
+{
+    for (uint32_t i = 0, j = (uint32_t)(key >> 7) & (TEX_NOTE_SEEN - 1); i < 8;
+         i++, j = (j + 1) & (TEX_NOTE_SEEN - 1)) {
+        uint64_t z = 0;
+        if (__atomic_compare_exchange_n(&g_tex_note_seen[j], &z, key, false, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED)) {
+            return true;
+        }
+        if (z == key) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void tex_note_made(const NvnTex *t)
+{
+    if (!cube_target(t->target) ||
+        !tex_note_take(&g_tex_note_made, TEX_NOTE_MADE_MAX, "cube textures made")) {
+        return;
+    }
+    const O2nNvnFormat *f = o2n_nvn_format(t->format);
+    const NvnTexHost *h = nvn_tex_host(t->slot);
+    const NvnPool *p = t->pool && t->pool->magic == NVN_POOL_MAGIC ? t->pool : NULL;
+    O2N_INFO("NVN: cube texture %u made: target %u, NVN format 0x%x (deko3d format %u), %dx%d "
+             "depth %d (%u layers in deko3d), %d level(s) (%u kept), flags 0x%x",
+             t->slot, t->target, t->format, f ? f->image : 0, t->width, t->height, t->depth,
+             h ? h->layers : 0, t->levels, h ? h->levels : 0, t->flags);
+    O2N_INFO("NVN: cube texture %u storage: pool %u + 0x%lx (%s), 0x%lx bytes at GPU 0x%lx, %s "
+             "(byte 0 0x%x), tiled CPU data candidate %u, swizzle %u %u %u %u (set %u)",
+             t->slot, p ? p->slot : 0, (unsigned long)t->off,
+             !p ? "no pool" : (p->flags & NVN_POOL_CPU_NO_ACCESS) ? "CPU-inaccessible" : "CPU-visible",
+             (unsigned long)t->storage_size, (unsigned long)t->gpu,
+             t->has_layout ? "packaged layout" : "no packaged layout", t->layout[0],
+             h ? h->raw : 0u, t->swizzle[0], t->swizzle[1], t->swizzle[2], t->swizzle[3],
+             t->has_swizzle);
+}
+
+/* The first write of each kind to each cube texture (bounded): what fills
+   it. how: a string literal, so its address names the kind. */
+static void tex_note_write(const NvnTex *t, const char *how)
+{
+    if (!t || t->magic != NVN_TEX_MAGIC || !cube_target(t->target)) {
+        return;
+    }
+    uint64_t key = ((uint64_t)t->slot << 40) ^ (uint64_t)(uintptr_t)how;
+    key = (key ^ (key >> 29)) * 0xbf58476d1ce4e5b9ull | 1;
+    if (!tex_note_first(key) ||
+        !tex_note_take(&g_tex_note_write, TEX_NOTE_WRITE_MAX, "cube texture writes")) {
+        return;
+    }
+    O2N_INFO("NVN: cube texture %u (NVN format 0x%x, %dx%d): first written by %s", t->slot,
+             t->format, t->width, t->height, how);
+}
+
+/* view: what register_tex wrote the descriptor from; d: the descriptor
+   (NULL: the placeholder went in instead); moved: bytes register_tex moved
+   its address by (o2n_nvn_tic_add_offset). */
+static void tex_note_reg(int id, const NvnTex *t, const NvnView *v, bool image,
+                         const DkImageView *view, const DkImageDescriptor *d, uint64_t moved)
+{
+    bool listed = false;
+    for (uint32_t i = 0; i < g_tex_log_n; i++) {
+        listed |= g_tex_log_ids[i] == (uint32_t)id;
+    }
+    bool vcube = v && (v->set & NVN_VIEW_TARGET) && cube_target(v->target);
+    if (!listed && !vcube && !cube_target(t->target)) {
+        return;
+    }
+    /* Once per id, texture and view: FNV-1a over them. */
+    uint64_t key = 0xcbf29ce484222325ull;
+    uint32_t head[3] = {(uint32_t)id, t->slot, image};
+    const uint8_t *b = (const uint8_t *)head;
+    for (size_t i = 0; i < sizeof(head); i++) {
+        key = (key ^ b[i]) * 0x100000001b3ull;
+    }
+    b = (const uint8_t *)v;
+    for (size_t i = 0; v && i < sizeof(*v); i++) {
+        key = (key ^ b[i]) * 0x100000001b3ull;
+    }
+    if (!tex_note_first(key | 1) ||
+        !(listed ? tex_note_take(&g_tex_note_listed, TEX_NOTE_LISTED_MAX,
+                                 "texture_log registrations")
+                 : tex_note_take(&g_tex_note_reg, TEX_NOTE_REG_MAX,
+                                 "cube texture registrations"))) {
+        return;
+    }
+    const char *kind = image ? "image" : "texture";
+    const O2nNvnFormat *f = o2n_nvn_format(t->format);
+    const NvnTexHost *h = nvn_tex_host(t->slot);
+    O2N_INFO("NVN: %s registration %d%s: texture %u (target %u, NVN format 0x%x as deko3d %u, "
+             "%dx%d depth %d, %u layers, %d level(s), flags 0x%x, pool %u + 0x%lx, GPU 0x%lx)",
+             kind, id, listed ? " (texture_log)" : "", t->slot, t->target, t->format,
+             f ? f->image : 0, t->width, t->height, t->depth, h ? h->layers : 0, t->levels,
+             t->flags, t->pool && t->pool->magic == NVN_POOL_MAGIC ? t->pool->slot : 0,
+             (unsigned long)t->off, (unsigned long)t->gpu);
+    if (v) {
+        O2N_INFO("NVN: %s registration %d: view set 0x%x: target %u, NVN format 0x%x, levels "
+                 "%u+%u, layers %u+%u, swizzle %u %u %u %u",
+                 kind, id, v->set, v->target, v->format, v->base_level, v->nlevels, v->min_layer,
+                 v->nlayers, v->swizzle[0], v->swizzle[1], v->swizzle[2], v->swizzle[3]);
+    }
+    if (!d) {
+        O2N_INFO("NVN: %s registration %d: the 1x1 white placeholder descriptor (no image)", kind,
+                 id);
+        return;
+    }
+    uint32_t w[8];
+    o2n_memcpy(w, d, sizeof(w));
+    O2N_INFO("NVN: %s registration %d: descriptor: deko3d type %u format %u, swizzle %u %u %u "
+             "%u, levels %u+%u, layers %u+%u, address moved 0x%lx for its first layer",
+             kind, id, view->type ? (uint32_t)view->type : t->target + 1u,
+             view->format ? (uint32_t)view->format : (f ? f->image : 0), view->swizzle[0],
+             view->swizzle[1], view->swizzle[2], view->swizzle[3], view->mipLevelOffset,
+             view->mipLevelCount, view->layerOffset, view->layerCount, (unsigned long)moved);
+    O2N_INFO("NVN: %s registration %d: words %08x %08x %08x %08x %08x %08x %08x %08x", kind, id,
+             w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+}
+
+/* A view of a cube map that starts past face 0 (one face, or faces as an
+   array): the address of its first face (o2n_nvn_tic_add_offset), which
+   deko3d leaves at face 0 for an image of the cube map type. The faces lie
+   deko3d's layer stride apart (NvnTexHost layer_stride). Returns the bytes
+   the descriptor moved. */
+static uint64_t cube_face_offset(const NvnTex *t, const DkImageView *view, uint32_t w[8])
+{
+    const NvnTexHost *h = nvn_tex_host(t->slot);
+    if (!view->layerOffset || !h) {
+        return 0;
+    }
+    uint64_t off = o2n_nvn_face_offset(h->target, view->layerOffset, h->layer_stride);
+    if (!off && h->target == NVN_TARGET_CUBEMAP) {
+        ONCE("NVN: a view of cube map texture %u from face %u has no face stride (0x%lx); it "
+             "starts at face 0",
+             t->slot, view->layerOffset, (unsigned long)h->layer_stride);
+        return 0;
+    }
+    return off && o2n_nvn_tic_add_offset(w, off) ? off : 0;
+}
+
 static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const NvnView *v,
                          bool image)
 {
@@ -3996,27 +4230,35 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
             o2n_memcpy(dst, &g_nvn_dummy_tex, 32);
             cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);
         }
+        tex_note_reg(id, t, v, image, NULL, NULL, 0);
         return;
     }
     DkImageDescriptor d;
     dkImageDescriptorInitialize(&d, &view, image, false);
+    uint32_t w[8];
+    o2n_memcpy(w, &d, sizeof(w));
     if (view.format) {
         /* A view in a format of another block size (BC7 written as
            RGBA32_Uint blocks): deko3d keeps the image's texel size
            (o2n_nvn_tic_view_dims; the GPU's behaviour is unverified). */
         const O2nNvnFormat *f = o2n_nvn_format(t->format);
-        uint32_t w[8];
-        o2n_memcpy(w, &d, sizeof(w));
         if (f && o2n_nvn_tic_view_dims(w, f->image, (uint32_t)view.format)) {
-            o2n_memcpy(&d, w, sizeof(w));
             ONCE("NVN: texture %u (format 0x%x) registered as %s in format 0x%x of another block "
                  "size; its size is given in the view's texels",
                  t->slot, t->format, image ? "an image" : "a texture",
                  v && (v->set & NVN_VIEW_FORMAT) ? v->format : 0);
         }
     }
+    uint64_t moved = cube_face_offset(t, &view, w);
+    if (moved) {
+        ONCE("NVN: a view of one or more faces of a cube map from face %u (texture %u, %s): "
+             "its descriptor starts at that face's address",
+             view.layerOffset, t->slot, image ? "an image" : "a texture");
+    }
+    o2n_memcpy(&d, w, sizeof(w));
     o2n_memcpy(dst, &d, sizeof(d));
     cache_flush(tp->pool, tp->off + (int64_t)id * 32, 32);
+    tex_note_reg(id, t, v, image, &view, &d, moved);
     NvnRegEntry *e = reg_entry(image, (uint32_t)id);
     if (e) {
         if (v) {
@@ -5008,8 +5250,10 @@ static void nvnCommandBufferSetRenderTargets(O2nNvnCmd *c, int n, const NvnTex *
     r->ncolor = (uint32_t)n;
     r->reserved = 0;
     raw_drop(dt, true);
+    tex_note_write(dt, "a depth render target binding");
     for (int i = 0; i < n && ct; i++) {
         raw_drop(ct[i], true);
+        tex_note_write(ct[i], "a colour render target binding");
     }
     target(&r->depth, dt, dv);
     for (int i = 0; i < 8; i++) {
@@ -7104,6 +7348,16 @@ static void nvnDlssParametersSetJitterOffset(NvnDlssParams *p, float x, float y)
 {
     p->jitter[0] = x;
     p->jitter[1] = y;
+    /* Bounded evidence for projection jitter when temporal reconstruction
+       is replaced by a spatial copy. Log bits: no guest-thread libc floats. */
+    static uint32_t samples;
+    if (__atomic_fetch_add(&samples, 1, __ATOMIC_RELAXED) < 32) {
+        union { float f; uint32_t u; } jx = { .f = x }, jy = { .f = y };
+        char site[64];
+        o2n_gate_describe((uint64_t)(uintptr_t)__builtin_return_address(0), site, sizeof(site));
+        O2N_INFO("NVN: DLSS jitter setter at %s: x bits 0x%08x, y bits 0x%08x",
+                 site, jx.u, jy.u);
+    }
 }
 
 static void nvnDlssParametersSetPreExposure(NvnDlssParams *p, float e)
@@ -7176,6 +7430,13 @@ static void nvnCommandBufferEvaluateDlss(O2nNvnCmd *c, NvnDlssNet *n, const NvnD
     uint32_t key = (uint32_t)sr.width * 2654435761u ^ (uint32_t)sr.height * 40503u ^
                    (uint32_t)dr.width * 97u ^ (uint32_t)dr.height ^ (uint32_t)in->format << 24;
     bool first = __atomic_add_fetch(&n->evals, 1, __ATOMIC_RELAXED) == 1;
+    uint32_t evaluation = __atomic_load_n(&n->evals, __ATOMIC_RELAXED);
+    if (evaluation <= 32 || (evaluation <= 8192 && evaluation % 256 == 0)) {
+        union { float f; uint32_t u; } jx = { .f = p->jitter[0] },
+                                       jy = { .f = p->jitter[1] };
+        O2N_INFO("NVN: DLSS network %u evaluation %u: jitter bits 0x%08x 0x%08x, reset %u",
+                 n->serial, evaluation, jx.u, jy.u, p->reset);
+    }
     if ((__atomic_exchange_n(&last_key, key, __ATOMIC_RELAXED) != key || first) &&
         __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 32) {
         O2N_INFO("NVN: DLSS network %u: %dx%d at %d,%d of texture %u (%dx%d, format 0x%x) copied "

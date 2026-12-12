@@ -22,7 +22,7 @@ def load_engine():
 
 eng = load_engine()
 TOOLS = {"uam": "uam-new", "uam_id": "id-new", "xlate": "xlate-new",
-         "extract": "extract-new"}
+         "extract": {"extractor": "extract-new"}}
 
 
 class FakeChanges:
@@ -44,30 +44,30 @@ class TestExtractVerdict(unittest.TestCase):
 
     def test_unchanged(self):
         state, text = eng.extract_verdict({"extractor": "h", "dump": {}},
-                                          True, True, "h", True)
+                                          True, True, {"extractor": "h"}, True)
         self.assertEqual(state, "unchanged")
         self.assertIn("reused", text)
 
     def test_changed_extractor(self):
         state, text = eng.extract_verdict({"extractor": "old", "dump": {}},
-                                          True, True, "new", True)
+                                          True, True, {"extractor": "new"}, True)
         self.assertEqual(state, "changed")
         self.assertIn("extractor changed", text)
 
     def test_changed_dump(self):
         state, text = eng.extract_verdict({"extractor": "h", "dump": {}},
-                                          True, True, "h", False)
+                                          True, True, {"extractor": "h"}, False)
         self.assertEqual(state, "changed")
         self.assertIn("dump", text)
 
     def test_incomplete_is_unknown(self):
         # A record without the extractor's own outputs (summary.txt,
         # shaders.tsv) cannot promise reuse.
-        state, _ = eng.extract_verdict({"extractor": "h"}, True, False, "h", True)
+        state, _ = eng.extract_verdict({"extractor": "h"}, True, False, {"extractor": "h"}, True)
         self.assertEqual(state, "unknown")
 
     def test_unreadable_record_is_unknown(self):
-        state, _ = eng.extract_verdict(None, True, True, "h", True)
+        state, _ = eng.extract_verdict(None, True, True, {"extractor": "h"}, True)
         self.assertEqual(state, "unknown")
 
     def test_missing_extractor_is_unknown(self):

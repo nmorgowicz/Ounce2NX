@@ -1364,7 +1364,7 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         return;
     }
     uint64_t after = mapped_in(in[0], in[1]), now;
-    o2n_nvn_gb_forget(in[0], in[1]); /* no longer given back by the runtime */
+    o2n_reclaim_gb_forget(in[0], in[1]); /* no longer given back by the runtime */
     if (n == 0x2C) {
         uint64_t added = before == UINT64_MAX || after == UINT64_MAX || after < before
                              ? in[1]

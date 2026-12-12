@@ -1,5 +1,7 @@
+#include <stdarg.h>
+#include <stdio.h>
+#include "o2n/audren_cpu.h"
 #include "o2n/ipc.h"
-
 #include "o2n/config.h"
 #include "o2n/iface.h"
 #include "o2n/log.h"
@@ -263,6 +265,17 @@ static uint8_t g_dump_req[64];
 static uint32_t g_gfx_notify; /* SetGraphicsScaleChangedNotificationEnabled */
 static const O2nIpcRomStorage *g_rom;
 static uint32_t g_rom_reads_logged;
+/* Audio diagnostic (o2n_ipc_audio_set_dump): the calls left to log and the
+   number of audio calls logged so far. */
+static uint32_t g_audio_dump_left;
+static bool g_audio_enabled;
+static uint64_t g_audio_calls;
+/* The audio diagnostic's periodic summary: the audio calls and renderer
+   updates since the last summary, and the calls at the last summary. */
+static uint64_t g_audio_upd, g_audio_upd_mark;
+/* The audio diagnostic's bounded error lines for later audio failures are
+   counted by g_aud_errs, declared with the sampled trace below. */
+static uint32_t g_aud_errs;
 
 void o2n_ipc_set_rom_storage(const O2nIpcRomStorage *rs)
 {
@@ -323,6 +336,15 @@ void o2n_ipc_reset(void)
     g_dumped = 0;
     g_calls = g_failures = 0;
     o2n_spin_unlock(&g_lock);
+}
+
+void o2n_ipc_audio_set_dump(uint32_t max_calls)
+{
+    g_audio_dump_left = max_calls;
+    g_audio_enabled = max_calls != 0;
+    g_audio_calls = 0;
+    g_audio_upd = g_audio_upd_mark = 0;
+    g_aud_errs = 0;
 }
 
 static Sess *find_locked(uint32_t handle)
@@ -670,6 +692,7 @@ static void sm_rename(O2nIpcCall *c, void *msg, size_t cap)
     uint8_t *name = (uint8_t *)msg + (m.payload - (const uint8_t *)msg);
     o2n_memcpy(name, "audout:u", 8);
     c->aud_open = true;
+    c->audio = true;
     if (!(__atomic_fetch_or(&g_aud_logged, 0x80000000u, __ATOMIC_RELAXED) & 0x80000000u)) {
         O2N_INFO("ipc sm: \"aud:u\" is the Switch 2 audio entry, which a Switch 1 lacks; "
                  "asking for \"audout:u\" in its place (the runtime answers aud:u's commands)");
@@ -1000,7 +1023,24 @@ void o2n_ipc_set_writable(bool (*fn)(uint64_t addr, uint64_t size))
 #define AUD_REV_S2 0x00764552u /* "REv" */
 #define AUD_REV_S1 0x00564552u /* "REV" */
 #define AUD_PARAM_REV 0x30u
+#define AUD_PARAM_VOICES 0x10u /* the renderer parameter's voice count */
 #define AUD_UPDATE_HEADER 0x40u
+
+/* Update header section sizes, from nxnative's audren:u (REV2, Switch 1).
+   behaviour +0x04, memory pools +0x08, voices +0x0c, voice channel
+   resources +0x10, effects +0x14, mixes +0x18, sinks +0x1c, performance
+   +0x20, splitters +0x24; total +0x3c. The Switch 2 update uses the same
+   header words (only the revision differs), so the sizes are read as-is. */
+#define AUD_HDR_BEHAVIOUR 0x04u
+#define AUD_HDR_POOLS 0x08u
+#define AUD_HDR_VOICES 0x0cu
+#define AUD_HDR_RESOURCES 0x10u
+#define AUD_HDR_EFFECTS 0x14u
+#define AUD_HDR_MIXES 0x18u
+#define AUD_HDR_SINKS 0x1cu
+#define AUD_HDR_PERF 0x20u
+#define AUD_HDR_SPLITTERS 0x24u
+#define AUD_HDR_TOTAL 0x3cu
 
 static uint32_t g_aud_rev_logged; /* 1: parameter, 2: update, 4: update not writable */
 
@@ -1030,6 +1070,129 @@ typedef struct {
 
 /* Audio memory pools. The update's memory pool section follows the header
    and the behaviour section (their sizes are the header's second and third
+   words); each pool takes 0x20 bytes: its address, its size and its state. */
+#define AUD_POOL_BYTES 0x20u
+#define AUD_POOL_REQUEST_ATTACH 4u
+#define AUD_POOL_LOGS 8u
+
+/* Sample throughout the run, not just during the startup trace. The update
+   number is kept on the call so concurrent audio requests cannot steal it. */
+#define AUD_SUMMARY_EVERY 2048u
+#define AUD_ERR_MAX 32u
+
+/* The voice section of the update and its answer. The Switch 1 audren:u
+   layout is taken from nxnative's hle_audren_sv.c (REV2, hle_audren_sv.c:32):
+   a voice entry is 0x170 bytes in the request (VoiceInfo) and 0x10 in the
+   answer (played sample count u64 at +0, wave buffers consumed u32 at +8).
+   The Switch 2 update is passed through with only the revision rewritten, so
+   its voice entries are assumed to have the same layout; the raw hex of the
+   first in-use voice is logged so a wrong assumption is visible. */
+#define AUD_VOICE_IN 0x170u  /* one voice entry, request */
+#define AUD_VOICE_OUT 0x10u  /* one voice entry, answer */
+#define AUD_VOICES_LOG 16u   /* in-use voices logged per sampled update */
+#define AUD_HWOPUS_LOGS 32u  /* hwopus command lines */
+#define AUD_HWOPUS_SUMMARY 512u /* hwopus calls between the running count lines */
+
+static uint32_t g_hwopus_lines;
+static uint32_t g_hwopus_cmds[16]; /* per command ID: seen, logged */
+static _Atomic uint32_t g_hwopus_calls, g_hwopus_decodes;
+
+static const char *kind_of(const O2nIpcMsg *r);
+
+static void aud_error(const O2nIpcCall *c, uint32_t kernel_rc)
+{
+    if (__atomic_fetch_add(&g_aud_errs, 1, __ATOMIC_RELAXED) < AUD_ERR_MAX) {
+        O2N_ERR("ipc audio: %s %s %u failed: 0x%x (kernel 0x%x)", c->name,
+                kind_of(&c->req), c->req.cmd, c->result, kernel_rc);
+    }
+}
+
+/* The audio diagnostic's update header dump: every section size of the
+   update the game sends, the first pool, and the in-use voices. The voice
+   fields are read at the Switch 1 REV2 offsets (nxnative hle_audren_sv.c);
+   the raw hex of the first in-use voice is logged so a wrong assumption is
+   visible. */
+static void aud_update_dump(O2nIpcCall *c, uint64_t addr, uint64_t size)
+{
+    if ((!g_audio_dump_left && !c->audio_update) || !g_readable ||
+        !g_readable(addr, AUD_UPDATE_HEADER + 4)) {
+        return;
+    }
+    const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+    uint64_t at = AUD_UPDATE_HEADER + (uint64_t)o2n_rd32(p + AUD_HDR_BEHAVIOUR);
+    uint64_t bytes = o2n_rd32(p + AUD_HDR_POOLS);
+    uint64_t pa = 0, ps = 0, pst = 0;
+    bool have_pool = bytes >= AUD_POOL_BYTES && at + AUD_POOL_BYTES <= size &&
+                     g_readable(addr + at, AUD_POOL_BYTES);
+    if (have_pool) {
+        pa = o2n_rd64(p + at);
+        ps = o2n_rd64(p + at + 8);
+        pst = o2n_rd32(p + at + 16);
+    }
+    uint32_t nb = o2n_rd32(p + AUD_HDR_BEHAVIOUR), np = o2n_rd32(p + AUD_HDR_POOLS),
+             nv = o2n_rd32(p + AUD_HDR_VOICES), nr = o2n_rd32(p + AUD_HDR_RESOURCES),
+             nf = o2n_rd32(p + AUD_HDR_EFFECTS), nm = o2n_rd32(p + AUD_HDR_MIXES),
+             ns = o2n_rd32(p + AUD_HDR_SINKS), npf = o2n_rd32(p + AUD_HDR_PERF),
+             nsp = o2n_rd32(p + AUD_HDR_SPLITTERS), total = o2n_rd32(p + AUD_HDR_TOTAL);
+    O2N_INFO("ipc audio %s command %u: update at 0x%llx size 0x%llx: rev 0x%08x, "
+             "behaviour 0x%x pools 0x%x voices 0x%x resources 0x%x effects 0x%x mixes 0x%x "
+             "sinks 0x%x perf 0x%x splitters 0x%x total 0x%x, first pool [0x%llx, +0x%llx) "
+             "state %u",
+             c->name, c->req.cmd, (unsigned long long)addr, (unsigned long long)size,
+             o2n_rd32(p), nb, np, nv, nr, nf, nm, ns, npf, nsp, total,
+             (unsigned long long)pa, (unsigned long long)ps, (unsigned)pst);
+    /* The voice section: after the header, behaviour, memory pools and the
+       voice channel resources (nxnative hle_audren_sv.c:8: behaviour, pools,
+       resources, voices, effects, mixes, sinks, perf). At
+       most AUD_VOICES_LOG in-use voices per sampled update. The fields are
+       at the Switch 1 REV2 offsets (nxnative hle_audren_sv.c:35-38): +0x08
+       new, +0x09 in use, +0x0a play state, +0x0b sample format, +0x0c
+       sample rate, +0x18 channel count, +0x58 mix ID, +0x5c splitter ID,
+       +0x60 wave buffer count (the first of four 0x38-byte slots). */
+    uint64_t voff = at + bytes + (uint64_t)o2n_rd32(p + AUD_HDR_RESOURCES);
+    uint32_t logged = 0;
+    for (uint32_t i = 0; i < nv && logged < AUD_VOICES_LOG; i++) {
+        uint64_t v = voff + (uint64_t)i * AUD_VOICE_IN;
+        if (v + AUD_VOICE_IN > size || !g_readable(addr + v, AUD_VOICE_IN)) {
+            break;
+        }
+        const uint8_t *q = p + v;
+        if (!q[9]) {
+            continue; /* not in use */
+        }
+        char hex[33];
+        for (unsigned k = 0; k < 16; k++) {
+            o2n_snprintf(hex + k * 2, 3, "%02x", q[k]);
+        }
+        hex[32] = 0;
+        O2N_INFO("ipc audio %s command %u: voice %u in use: id %u new %u state %u fmt %u "
+                 "rate %u ch %u wbs %u mix %u splitter %u, first 16 bytes %s",
+                 c->name, c->req.cmd, i, o2n_rd32(q), q[8], q[0x0a], q[0x0b], o2n_rd32(q + 0x0c),
+                 q[0x18], q[0x60], o2n_rd32(q + 0x58), o2n_rd32(q + 0x5c), hex);
+        if (!logged) {
+            c->O2nAudVoice.addr = addr + v;
+            c->O2nAudVoice.index = i;
+        }
+        logged++;
+    }
+}
+
+/* One summary per sample; counts alone do not prove successful rendering. */
+static void aud_update_summary(O2nIpcCall *c, uint64_t n)
+{
+    if (n % AUD_SUMMARY_EVERY) {
+        return;
+    }
+    uint64_t mark = __atomic_exchange_n(&g_audio_upd_mark, n, __ATOMIC_RELAXED);
+    O2N_INFO("ipc audio summary: %llu updates since the last one (%llu updates so far, "
+             "%llu audio calls, last from %s)", (unsigned long long)(n - mark),
+             (unsigned long long)n,
+             (unsigned long long)__atomic_load_n(&g_audio_calls, __ATOMIC_RELAXED), c->name);
+    c->audio_update = n;
+}
+
+/* Audio memory pools. The update's memory pool section follows the header
+   and the behaviour section (their sizes are the header's second and third
    words); each pool takes 0x20 bytes: its address, its size and its state.
    For a pool the game asks to attach (state 4, RequestAttach) the service
    maps the memory for the audio DSP, a device mapping, which the kernel
@@ -1045,9 +1208,6 @@ typedef struct {
    (reclaim.c, plain). A reclaim that takes pages back before the service
    maps them fails that one attach; the next update asks again and the pool
    is mapped again. */
-#define AUD_POOL_BYTES 0x20u
-#define AUD_POOL_REQUEST_ATTACH 4u
-#define AUD_POOL_LOGS 8u
 
 static uint32_t (*g_commit)(uint64_t addr, uint64_t size);
 static uint32_t g_aud_pool_logs;
@@ -1070,7 +1230,8 @@ static void aud_pools(const AudUpdate *u, uint64_t addr, uint64_t size)
     }
     for (uint64_t off = at; off < at + bytes; off += AUD_POOL_BYTES) {
         uint64_t base = o2n_rd64(p + off), len = o2n_rd64(p + off + 8);
-        if (o2n_rd32(p + off + 16) != AUD_POOL_REQUEST_ATTACH || !len || base + len < base) {
+        uint32_t state = o2n_rd32(p + off + 16);
+        if (state != AUD_POOL_REQUEST_ATTACH || !len || base + len < base) {
             continue;
         }
         uint32_t rc = g_commit(base, len);
@@ -1088,6 +1249,11 @@ static void aud_update_buffer(void *ctx, uint64_t addr, uint64_t size)
     AudUpdate *u = ctx;
     if (size < AUD_UPDATE_HEADER + 4) {
         return;
+    }
+    if (g_audio_enabled) {
+        uint64_t n = __atomic_fetch_add(&g_audio_upd, 1, __ATOMIC_RELAXED) + 1;
+        aud_update_summary(u->c, n);
+        aud_update_dump(u->c, addr, size);
     }
     aud_pools(u, addr, size);
     if (!g_writable || !g_writable(addr, AUD_UPDATE_HEADER + 4)) {
@@ -1109,6 +1275,60 @@ static void aud_update_buffer(void *ctx, uint64_t addr, uint64_t size)
     }
 }
 
+/* The audio diagnostic's response voice dump: the played sample count and
+   wave buffers consumed for the same voices the request dumped. */
+static void aud_response_dump(const O2nIpcCall *c, uint64_t addr, uint64_t size)
+{
+    if (!c->O2nAudVoice.addr || !g_readable || !g_readable(addr, AUD_UPDATE_HEADER + 4)) {
+        return;
+    }
+    const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+    uint64_t at = AUD_UPDATE_HEADER + (uint64_t)o2n_rd32(p + AUD_HDR_BEHAVIOUR);
+    uint64_t bytes = o2n_rd32(p + AUD_HDR_POOLS);
+    uint64_t voff = at + bytes + (uint64_t)o2n_rd32(p + AUD_HDR_RESOURCES);
+    uint32_t nv = o2n_rd32(p + AUD_HDR_VOICES);
+    uint32_t logged = 0;
+    for (uint32_t i = 0; i < nv && logged < AUD_VOICES_LOG; i++) {
+        uint64_t v = voff + (uint64_t)i * AUD_VOICE_OUT;
+        if (v + AUD_VOICE_OUT > size || !g_readable(addr + v, AUD_VOICE_OUT)) {
+            break;
+        }
+        const uint8_t *q = p + v;
+        uint64_t played = o2n_rd64(q);
+        uint32_t consumed = o2n_rd32(q + 8);
+        O2N_INFO("ipc audio %s command %u: voice %u response: played %llu samples, %u wave "
+                 "buffers consumed",
+                 c->name, c->req.cmd, i, (unsigned long long)played, consumed);
+        logged++;
+    }
+}
+
+/* The audio diagnostic's hwopus command log: bounded to AUD_HWOPUS_LOGS
+   lines total, one per distinct command ID, plus a running count of the
+   decodes (commands 2 and 5) every AUD_HWOPUS_SUMMARY calls. A game whose
+   voice and streamed-sound clips stop being decoded, or are decoded into
+   silence, is told apart from one whose mix loses them by this line. */
+static void aud_hwopus_log(const O2nIpcCall *c, uint32_t cmd, uint32_t result)
+{
+    uint32_t n = __atomic_add_fetch(&g_hwopus_calls, 1, __ATOMIC_RELAXED);
+    if (cmd == 2 || cmd == 5) {
+        __atomic_add_fetch(&g_hwopus_decodes, 1, __ATOMIC_RELAXED);
+    }
+    if (n % AUD_HWOPUS_SUMMARY == 0) {
+        O2N_INFO("ipc audio hwopus: %u calls, %u of them decodes, since the first one",
+                 (unsigned)n, (unsigned)__atomic_load_n(&g_hwopus_decodes, __ATOMIC_RELAXED));
+    }
+    if (cmd >= 16) {
+        return;
+    }
+    uint32_t bit = 1u << cmd;
+    if (!__atomic_fetch_or(&g_hwopus_cmds[cmd], bit, __ATOMIC_RELAXED)) {
+        if (__atomic_fetch_add(&g_hwopus_lines, 1, __ATOMIC_RELAXED) < AUD_HWOPUS_LOGS) {
+            O2N_INFO("ipc audio %s command %u -> 0x%x", c->name, cmd, result);
+        }
+    }
+}
+
 static void aud_revision(O2nIpcCall *c, void *msg, size_t cap)
 {
     if (!c->parsed || !c->req.cmif || c->req.control || c->req.tipc || c->req.domain) {
@@ -1127,8 +1347,18 @@ static void aud_revision(O2nIpcCall *c, void *msg, size_t cap)
             c->arg_changed = true;
             aud_rev_log(c, 1, "the renderer parameter", was);
         }
+        if (cmd == 0 && m.payload_size >= AUD_PARAM_VOICES + 4) {
+            const uint8_t *par = (const uint8_t *)msg + (m.payload - (const uint8_t *)msg);
+            uint32_t nvo = o2n_rd32(par + AUD_PARAM_VOICES);
+            O2N_INFO("ipc audio %s command %u: the renderer parameter: %u Hz, %u voices (the "
+                     "update's voice section is %u bytes, %u voices at the Switch 1 0x%x stride)",
+                     c->name, cmd, o2n_rd32(par), nvo, nvo * AUD_VOICE_IN, nvo, AUD_VOICE_IN);
+        }
     } else if ((o2n_strcmp(c->name, "audren:u:0") == 0 || o2n_strcmp(c->name, "audren:u:3") == 0) &&
                (cmd == 4 || cmd == 10)) {
+        if (o2n_audren_active()) {
+            return; /* the CPU + manual renderer owns the updates (audren_cpu.c) */
+        }
         AudUpdate u = {c, false};
         walk_buffers(msg, cap, true, aud_update_buffer, &u);
         c->arg_changed |= u.changed;
@@ -1690,6 +1920,11 @@ void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap)
            registered (a Switch 2 one) wait until it is, so without this line
            a game stuck there leaves no trace of which service it asked for. */
         O2N_INFO("ipc sm: asking for \"%s\"", c->sm_name);
+    }
+    /* The audio diagnostic: the game's audio service sessions (the aud:u
+       bridge's session and the services its commands hand out). */
+    if (c->parsed && (o2n_strncmp(c->name, "aud", 3) == 0 || o2n_strncmp(c->name, "hwopus", 6) == 0)) {
+        c->audio = true;
     }
     /* Domain Close requests carry only the domain header (no CMIF header). */
     if (c->parsed && c->req.domain && !c->req.control) {
@@ -2649,6 +2884,44 @@ void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int t
     bool closed = c->parsed && c->req.type == 2 && kernel_rc == O2N_IPC_KERNEL_SESSION_CLOSED;
     bool fail = result != 0 && !closed;
     c->result = result;
+
+    /* Startup trace plus periodic update results and bounded later errors. */
+    if (c->audio && g_audio_enabled) {
+        uint64_t n = __atomic_fetch_add(&g_audio_calls, 1, __ATOMIC_RELAXED) + 1;
+        uint32_t left = __atomic_load_n(&g_audio_dump_left, __ATOMIC_RELAXED);
+        while (left && !__atomic_compare_exchange_n(&g_audio_dump_left, &left, left - 1,
+                                                    false, __ATOMIC_RELAXED,
+                                                    __ATOMIC_RELAXED)) {
+        }
+        if (left) {
+            char hs[64] = "";
+            if (have_resp && (resp.num_copy || resp.num_move || resp.num_out_objects)) {
+                o2n_snprintf(hs, sizeof(hs), " [copy %u move %u obj %u]", resp.num_copy,
+                             resp.num_move, resp.num_out_objects);
+            }
+            O2N_INFO("ipc audio #%llu: %s %s %u%s -> 0x%x (kernel 0x%x)%s",
+                     (unsigned long long)n, c->name, kind_of(&c->req), c->req.cmd,
+                     c->req.domain ? " (domain)" : "", result, kernel_rc, hs);
+        } else {
+            if (c->audio_update) {
+                O2N_INFO("ipc audio sample #%llu: %s %s %u -> 0x%x (kernel 0x%x)",
+                         (unsigned long long)c->audio_update, c->name, kind_of(&c->req),
+                         c->req.cmd, result, kernel_rc);
+            }
+            if (fail) {
+                aud_error(c, kernel_rc);
+            }
+        }
+        if (o2n_strncmp(c->name, "hwopus", 6) == 0) {
+            aud_hwopus_log(c, c->req.cmd, result);
+        }
+        if (kernel_rc == 0 && have_resp) {
+            uint64_t raddr = resp.recv_addr, rsize = resp.recv_size;
+            if (raddr && rsize) {
+                aud_response_dump(c, raddr, rsize);
+            }
+        }
+    }
 
     /* ConvertCurrentObjectToDomain answers with the root object's ID. */
     if (have_resp && result == 0 && c->req.control && c->req.cmd == 0 && resp.payload &&

@@ -56,8 +56,39 @@ bool o2n_nvn_vattrib_bad(uint32_t word);
    differ, either format is unknown, or the descriptor is not block linear. */
 bool o2n_nvn_tic_view_dims(uint32_t tic[8], uint32_t image_dk, uint32_t view_dk);
 
+/* Moves a block-linear image descriptor's address bytes further (deko3d's
+   8-word TIC: word 1 address bits 0-31, word 2 bits 0-15 address bits
+   32-47, word 2 bits 21-23 the header version). The Maxwell texture header
+   has no base layer (NVIDIA's clb097tex.h marks the bits deko3d writes the
+   view's first layer into as reserved), so a view that starts at a later
+   layer must start at that layer's address; deko3d moves it only for
+   images of an array type (maxwell/tic_generate.cpp), not for a cube map,
+   whose views of one face then all read and write face 0. False and no
+   change when the descriptor is not block linear or the address would pass
+   48 bits. */
+bool o2n_nvn_tic_add_offset(uint32_t tic[8], uint64_t bytes);
+
+/* A deko3d format of the generic memory kind with the same bytes and texels
+   per block as dk: dk itself unless it is a depth or stencil format, whose
+   page kind of its own makes deko3d round the image's size up to a big page
+   (maxwell/image_formats.cpp pickImageMemoryKind, dk_image.cpp). A layout
+   made in it has the same layer stride, and a size of exactly its layers. */
+uint32_t o2n_dk_layer_twin(uint32_t dk);
+
+/* Bytes a descriptor of a view starting at layer first_layer of a texture
+   with NVN target target must move (o2n_nvn_tic_add_offset), its layers
+   layer_stride apart: deko3d moves array images' views itself, so only an
+   NVN cube map's (a deko3d image of the cube map type) need it; 0 for face
+   0, other targets, faces past the sixth or no stride. */
+uint64_t o2n_nvn_face_offset(uint32_t target, uint32_t first_layer, uint64_t layer_stride);
+
 /* The device's answer for NVNdeviceInfo item; false if the runtime has none. */
 bool o2n_nvn_device_info(uint32_t item, int32_t *out);
+#define O2N_NVN_INFO_LAST 0x7C
+/* Whether item was answered before (o2n_nvn_device_info_mark logged it). */
+bool o2n_nvn_device_info_seen(uint32_t item);
+/* Marks item as answered and logged once. */
+void o2n_nvn_device_info_mark(uint32_t item);
 /* The API version the runtime reports (items 0 and 1). */
 #define O2N_NVN_API_MAJOR 231
 #define O2N_NVN_API_MINOR_DEFAULT 30

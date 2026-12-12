@@ -27,6 +27,9 @@ typedef struct {
        (0 = absent). */
     uint32_t dynstr_off, dynstr_size;
     uint32_t dynsym_off, dynsym_size;
+    /* The dynamic section's offset into the image (from the PT_DYNAMIC
+       program header), 0 when the module has none. */
+    uint64_t dyn_off;
 } O2nNsoHeader;
 
 /* Validates magic, flag bits and segment bounds against file_size. */

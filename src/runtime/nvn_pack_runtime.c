@@ -1,4 +1,5 @@
 #include "o2n/config.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,27 @@ static uint32_t g_nparts;
 static bool g_fix_open, g_opened;
 
 static uint32_t g_gfx_scratch, g_legacy_scratch;
+
+/* A pack entry read that did not come back whole (o2n_pack_runtime_read):
+   what failed, where in the file, and the card's answer. The first few of a
+   run are logged in full; after that only the count, so a run whose reads
+   all fail does not drown the log. The service thread and the prefetch
+   thread both read here; the note itself is the log ring's (no allocation). */
+#define PACK_READ_NOTES 8
+static uint32_t g_read_notes;
+static void pack_read_note(const PackPart *p, uint32_t off, uint32_t size, int got, int err,
+                           const char *what)
+{
+    if (++g_read_notes > PACK_READ_NOTES) {
+        return;
+    }
+    O2N_ERR("NVN: shader pack %s: %s of entry at 0x%x (%u bytes) failed: %s, %d of %u bytes, "
+            "errno %d%s",
+            p->path ? p->path : "(none)", what, off, size,
+            got < 0 ? "the seek" : "the read", got < 0 ? 0 : got, size, err,
+            err == 0 ? "" : " (see errno)");
+}
+
 static bool part_open(const char *path, bool required, PackPart *part)
 {
     FILE *f = fopen(path, "rb");
@@ -112,7 +134,17 @@ bool o2n_pack_runtime_read(uint32_t part, uint32_t off, void *buf, uint32_t size
     PackPart *p = &g_parts[part];
     FILE **f = prefetch ? &p->prefetch_f : &p->f;
     if (!*f && prefetch && p->path) *f = fopen(p->path, "rb");
-    return *f && fseek(*f, (long)off, SEEK_SET) == 0 && fread(buf, 1, size, *f) == size;
+    if (!*f) return false;
+    if (fseek(*f, (long)off, SEEK_SET) != 0) {
+        pack_read_note(p, off, size, -1, 0, "seek");
+        return false;
+    }
+    size_t got = fread(buf, 1, size, *f);
+    if (got != size) {
+        pack_read_note(p, off, size, (int)got, errno, "read");
+        return false;
+    }
+    return true;
 }
 
 bool o2n_pack_runtime_is_fix(uint32_t part) { return g_fix_open && part == 0; }

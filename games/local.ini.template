@@ -32,6 +32,24 @@
 # GPU 307.2 MHz). Docked mode always keeps the system's clocks.
 # handheld_clocks = retail
 
+# Pin the CPU at 1785 MHz in handheld mode, written to game.ini: on or off
+# (the default). Over the runtime's handheld clock request and a clock tool
+# such as sys-clk. For games whose frame rate is bound by the CPU clock.
+# cpu_boost = off
+
+# Which renderer plays the game's audio, written to game.ini: service (the
+# default: the Switch 2 audren:u updates go to the Switch 1 renderer) or cpu
+# (the game's own SDK renderer runs in CPU + manual mode and its output is
+# played through audout). For games whose Switch 2 audio does not survive the
+# Switch 1 renderer.
+# audio_renderer = service
+
+# Only with audio_renderer = cpu, written to game.ini: the first N seconds
+# (0 to 3600) of the renderer's final 48 kHz stereo output go to
+# logs/audio.raw, and the log gets the peak and RMS of every second of it.
+# 0 (the default): no dump. For listening to the output offline.
+# audio_dump = 0
+
 # Only for a game whose movies are larger than 1280x720, or whose profile
 # sets movie_pack_required: the re-encoded movies from
 # tools/host/o2n_movies.py (docs/usage.md, "Movies"). Uploaded by

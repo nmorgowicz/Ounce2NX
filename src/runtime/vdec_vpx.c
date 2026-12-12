@@ -363,7 +363,7 @@ static void do_request(VdDec *d, uint32_t k, uint32_t req)
         o2n_spin_lock(&g_vd.lk);
         O2nVdDropped drop = {.n = 0};
         for (uint32_t b = 0; b < O2N_VD_BUFS; b++) {
-            if (d->c.buf[b].pic != O2N_VD_NO_PIC) { /* 32 buffers + 4 waiting fit */
+            if (d->c.buf[b].pic != O2N_VD_NO_PIC) { /* the buffers' and the waiting pictures */
                 drop.pic[drop.n++] = d->c.buf[b].pic;
             }
         }

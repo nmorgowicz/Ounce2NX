@@ -65,6 +65,15 @@ size_t o2n_slab_trim(O2nSlab *s, size_t step)
     while (used > 0 && s->kind[used - 1] == KIND_FREE) {
         used--;
     }
+    /* Never trim below the highest page a block occupies: a live block that
+       survived the trim keeps its memory mapped, so its owns test stays true
+       and its free stays on the slab instead of falling to the caller's heap.
+       used_pages counts every page under a block (small pages and large
+       runs), so the last one in use is at pages - used_pages. */
+    uint32_t floor = s->pages - s->used_pages;
+    if (used < floor) {
+        used = floor;
+    }
     size_t keep = (used + sp - 1) / sp * sp;
     if (keep < s->pages) {
         s->pages = (uint32_t)keep;
@@ -77,7 +86,10 @@ size_t o2n_slab_trim(O2nSlab *s, size_t step)
 bool o2n_slab_owns(const O2nSlab *s, const void *p)
 {
     const uint8_t *b = (const uint8_t *)p;
-    return s->base && b >= s->base && b < s->base + ((size_t)s->pages << O2N_SLAB_PAGE_SHIFT);
+    o2n_spin_lock((O2nSpin *)&s->lock);
+    bool own = s->base && b >= s->base && b < s->base + ((size_t)s->pages << O2N_SLAB_PAGE_SHIFT);
+    o2n_spin_unlock((O2nSpin *)&s->lock);
+    return own;
 }
 
 /* First run of n free pages; -1 if none. Lock held. */
@@ -173,15 +185,17 @@ size_t o2n_slab_size(O2nSlab *s, const void *p)
     }
     size_t off = (size_t)((const uint8_t *)p - s->base);
     uint32_t pg = (uint32_t)(off >> O2N_SLAB_PAGE_SHIFT);
+    o2n_spin_lock(&s->lock);
     uint8_t k = s->kind[pg];
+    size_t out = 0;
     if (k >= 1 && k <= O2N_SLAB_CLASSES) {
         size_t bs = class_size(k - 1u);
-        return (off & (bs - 1)) == 0 ? bs : 0;
+        out = (off & (bs - 1)) == 0 ? bs : 0;
+    } else if (k == KIND_LARGE && (off & (O2N_SLAB_PAGE - 1)) == 0) {
+        out = (size_t)s->run[pg] << O2N_SLAB_PAGE_SHIFT;
     }
-    if (k == KIND_LARGE && (off & (O2N_SLAB_PAGE - 1)) == 0) {
-        return (size_t)s->run[pg] << O2N_SLAB_PAGE_SHIFT;
-    }
-    return 0;
+    o2n_spin_unlock(&s->lock);
+    return out;
 }
 
 void o2n_slab_free(O2nSlab *s, void *p)

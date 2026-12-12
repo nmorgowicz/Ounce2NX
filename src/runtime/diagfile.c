@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "o2n/log.h"
+#include "o2n/gfx.h"
 
 #define QUEUE 8u /* power of two */
 
@@ -138,7 +139,11 @@ static bool step(void)
 
 void o2n_diagfile_tick(void)
 {
+    uint32_t head = g_head;
     step();
+    if (head != g_head) {
+        o2n_gfx_kick();
+    }
 }
 
 void o2n_diagfile_finish(uint64_t budget_ns)

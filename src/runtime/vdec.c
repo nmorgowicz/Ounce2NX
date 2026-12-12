@@ -640,6 +640,7 @@ static uint32_t dec_init(void *t, int codec, uint16_t w, uint16_t h, uint32_t in
     d->quit = false;
     d->dec_n = d->dec_ns = d->dec_max = d->cvt_ns = d->nopic = 0;
     d->props_early = 0;
+    d->nreg = d->nacq = d->nrel = 0;
     d->once = 0;
     o2n_vd_init(&d->c);
     uint32_t key = d->key;
@@ -768,6 +769,13 @@ static uint32_t hk_fin(void *t)
         }
     }
     void *event = d->event;
+    /* One line per decoder at Finalize: the game's protocol calls and the
+       pictures the core placed, the evidence of which way it drives the
+       decoder (a GPU-route game never releases: nrel stays 0). */
+    O2N_INFO("vdec: decoder %u finalized: %u registers, %u acquires, %u releases; %lu pictures "
+             "placed into buffers, %u waiting, %u packets refused",
+             d->key & 0xff, d->nreg, d->nacq, d->nrel, (unsigned long)d->c.pictures, d->c.nheld,
+             d->c.refused);
     o2n_spin_unlock(&g_vd.lk);
     /* The worker frees what it made and gives the slot back. */
     request(d, VD_REQ_FREE, 0, 0);
@@ -822,6 +830,9 @@ static uint32_t hk_reg(void *t, uint32_t i, void *pool, uint32_t pidx)
     O2nVdDropped drop = {.n = 0};
     int ev = O2N_VD_EV_KEEP;
     uint32_t rc = o2n_vd_register(&d->c, i, n, pidx, &full, &f, &drop, &ev);
+    if (!rc) {
+        d->nreg++;
+    }
     vd_apply(d, &f, &drop, ev, true);
     o2n_spin_unlock(&g_vd.lk);
     vd_wake_worker(); /* a waiting picture may have gone into it */
@@ -976,6 +987,9 @@ static uint32_t hk_acquire(uint32_t *idx, VdSync *sync, void *t)
         uint32_t i = 0, gen = 0;
         rc = o2n_vd_acquire(&d->c, &i, &gen);
         if (!rc) {
+            d->nacq++;
+        }
+        if (!rc) {
             *idx = i;
             sync->w[0] = VD_SYNC_MAGIC;
             sync->w[1] = d->key;
@@ -998,6 +1012,9 @@ static uint32_t hk_release(void *t, uint32_t i, VdSync sync)
         O2nVdDropped drop = {.n = 0};
         int ev = O2N_VD_EV_KEEP;
         rc = o2n_vd_release(&d->c, i, &f, &drop, &ev);
+        if (!rc) {
+            d->nrel++;
+        }
         vd_apply(d, &f, &drop, ev, true);
     }
     o2n_spin_unlock(&g_vd.lk);
@@ -1298,11 +1315,16 @@ static void rows_set(uint8_t *dst, uint64_t stride, uint32_t w, uint32_t rows, u
    Game threads make no libnx calls, so not armDCacheFlush. */
 static void dcache_clean(const void *p, uint64_t n)
 {
+#if defined(__aarch64__) || defined(__arm__)
     uintptr_t a = (uintptr_t)p & ~(uintptr_t)63, end = (uintptr_t)p + n;
     for (; a < end; a += 64) {
         __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
     }
     __asm__ volatile("dsb ish" ::: "memory");
+#else
+    (void)p;
+    (void)n;
+#endif
 }
 
 /* The first picture the game reads out: the centre of the region in the

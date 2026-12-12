@@ -7,6 +7,7 @@
 #include "nvn_progress.h"
 #include "nvn_ring.h"
 #include "nvn_work.h"
+#include "nvn_snap.h"
 
 #include <switch.h>
 #include <stdio.h>
@@ -502,6 +503,7 @@ void gpu_channel_log(const char *who, DkQueue dq)
         img_near_log(addr);
         color_seen_log(addr);
         depth_seen_log();
+        nvn_snap_fault(dq, addr);
     } else if (R_SUCCEEDED(re) && e.type == 2) {
         O2N_ERR("NVN: %s: GPU method error (irq 0x%08x): [%04x:%03x] = 0x%08x", who, e.info[0],
                 e.info[4], (e.info[1] & 0xffff) / 4, e.info[3]);

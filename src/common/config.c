@@ -10,6 +10,16 @@
 #include "o2n/log.h"
 #include "o2n/util.h"
 
+/* The cpu_boost re-pin decision (nvn_dk.c uses it when the frame pacing
+   summary reads the clocks back): true when the pin is on, the clkrst
+   sessions are open and the CPU reads below the 1785 MHz target. Pure, so
+   the host check (tests/cpu_boost_config.c) can test it. */
+#define O2N_CPU_BOOST_MHZ 1785u
+bool o2n_nvn_cpu_boost_wanted(bool on, bool clk_open, uint32_t mhz)
+{
+    return on && clk_open && mhz < O2N_CPU_BOOST_MHZ;
+}
+
 _Static_assert(sizeof(((O2nGameInfo *)0)->bisect) / sizeof(uint64_t) == O2N_BISECT_MAX,
                "gpu_bisect list size");
 
@@ -17,6 +27,7 @@ static const char *const k_trace[] = {"off", "first", "all"};
 static const char *const k_stop[] = {"selftest", "map", "run"};
 static const char *const k_level[] = {"error", "info", "debug", "trace"};
 static const char *const k_onoff[] = {"off", "on"};
+static const char *const k_audio[] = {"service", "cpu"};
 
 const char *o2n_trace_name(O2nTraceMode m)
 {
@@ -50,10 +61,14 @@ void o2n_config_defaults(O2nConfig *cfg)
     cfg->fps_limit = 30;
     cfg->svc_trace = O2N_TRACE_OFF;
     cfg->ipc_trace = O2N_TRACE_OFF;
+    cfg->audio_trace = 0;
+    cfg->audio_dump = 0;
+    cfg->audio_renderer = O2N_AUDIO_SERVICE;
     cfg->boot_stop = O2N_STOP_RUN;
     cfg->retry_stop = O2N_RETRY_STOP_DEFAULT;
     cfg->overlay = false;
     cfg->video_capture = false;
+    cfg->replay_flatten = true;
 }
 
 const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT] = {2048, 1024, 512};
@@ -141,6 +156,15 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
             cfg->floor_w = gi->floor_w;
             cfg->floor_h = gi->floor_h;
         }
+    }
+    if (!cfg->audio_trace) {
+        cfg->audio_trace = gi->audio_trace;
+    }
+    if (!cfg->audio_dump) {
+        cfg->audio_dump = gi->audio_dump;
+    }
+    if (cfg->audio_renderer == O2N_AUDIO_SERVICE) {
+        cfg->audio_renderer = gi->audio_renderer;
     }
     if (cfg->upscaling_set) {
         return;
@@ -402,6 +426,92 @@ static bool parse_ssbo_snapshot(const char *v, O2nSsboSnapshot *s)
         e++;
     }
     return *e == 0;
+}
+
+/* "target_snapshot = <key> [sticks | after <present>]": a render-target
+   snapshot around the next draw with the key once armed: at once, from the
+   game's present `after` on, or once both sticks are pressed in. Keys must
+   differ. */
+static bool parse_target_snapshot(const O2nGameInfo *gi, const char *v, O2nTargetSnapshot *s)
+{
+    const char *e;
+    char *end;
+    memset(s, 0, sizeof(*s));
+    if (!parse_key16(v, &s->key, &e) || !s->key || (*e != 0 && *e != ' ' && *e != '\t')) {
+        return false;
+    }
+    for (uint32_t i = 0; i < gi->target_snapshot_count; i++) {
+        if (gi->target_snapshot[i].key == s->key) {
+            return false;
+        }
+    }
+    while (*e == ' ' || *e == '\t') {
+        e++;
+    }
+    if (strncmp(e, "sticks", 6) == 0 && (e[6] == 0 || e[6] == ' ' || e[6] == '\t')) {
+        s->sticks = 1;
+        e += 6;
+    } else if (strncmp(e, "after", 5) == 0 && (e[5] == ' ' || e[5] == '\t')) {
+        e += 5;
+        while (*e == ' ' || *e == '\t') {
+            e++;
+        }
+        if (*e < '0' || *e > '9') {
+            return false;
+        }
+        s->after = strtoull(e, &end, 10);
+        e = end;
+    }
+    while (*e == ' ' || *e == '\t') {
+        e++;
+    }
+    return *e == 0;
+}
+
+/* "debug_attachment = <key> [count <draws>]": count omitted means all. */
+static bool parse_debug_attachment(const char *v, O2nDebugAttachment *d)
+{
+    const char *e;
+    char *end;
+    memset(d, 0, sizeof(*d));
+    if (!parse_key16(v, &d->key, &e) || !d->key ||
+        (*e && *e != ' ' && *e != '\t')) {
+        return false;
+    }
+    while (*e == ' ' || *e == '\t') e++;
+    if (!*e) return true;
+    if (strncmp(e, "count", 5) || (e[5] != ' ' && e[5] != '\t')) return false;
+    e += 5;
+    while (*e == ' ' || *e == '\t') e++;
+    if (*e < '0' || *e > '9') return false;
+    d->count = strtoull(e, &end, 10);
+    if (!d->count || d->count == UINT64_MAX) return false;
+    e = end;
+    while (*e == ' ' || *e == '\t') e++;
+    return !*e;
+}
+
+/* "texture_log = <id> ...": decimal texture descriptor ids, separated by
+   spaces, tabs or commas, added to those of earlier lines. An id must fit a
+   texture handle's 20-bit id field. */
+static bool parse_texture_log(const char *v, O2nGameInfo *gi)
+{
+    uint32_t n = gi->texture_log_count;
+    bool any = false;
+    for (;;) {
+        while (*v == ' ' || *v == '\t' || *v == ',') v++;
+        if (!*v) break;
+        if (*v < '0' || *v > '9') return false;
+        char *end;
+        unsigned long long id = strtoull(v, &end, 10);
+        if (id >= (1ull << 20) || n >= O2N_TEXTURE_LOG_MAX) return false;
+        if (*end && *end != ' ' && *end != '\t' && *end != ',') return false;
+        gi->texture_log[n++] = (uint32_t)id;
+        any = true;
+        v = end;
+    }
+    gi->texture_log_count = n;
+    return any;
 }
 
 /* "draw_skip = <key> [after <present>]". */
@@ -707,6 +817,23 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->svc_trace = (O2nTraceMode)i;
         } else if (strcmp(key, "ipc_trace") == 0 && (i = lookup(val, k_trace, 3)) >= 0) {
             cfg->ipc_trace = (O2nTraceMode)i;
+        } else if (strcmp(key, "audio_trace") == 0) {
+            uint64_t n;
+            if (parse_u64(val, &n) && n <= 100000u) {
+                cfg->audio_trace = (uint32_t)n;
+            }
+        } else if (strcmp(key, "audio_dump") == 0) {
+            uint64_t n;
+            if (strcmp(val, "off") == 0) {
+                cfg->audio_dump = 0;
+            } else if (parse_u64(val, &n) && n <= 3600u) {
+                cfg->audio_dump = (uint32_t)n;
+            }
+        } else if (strcmp(key, "audio_renderer") == 0) {
+            int i2 = lookup(val, k_audio, 2);
+            if (i2 >= 0) {
+                cfg->audio_renderer = (O2nAudioRenderer)i2;
+            }
         } else if (strcmp(key, "boot_stop") == 0 && (i = lookup(val, k_stop, 3)) >= 0) {
             cfg->boot_stop = (O2nBootStop)i;
         } else if (strcmp(key, "overlay") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
@@ -719,6 +846,8 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->draw_timing = i == 1;
         } else if (strcmp(key, "draw_dump_sticks") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->draw_dump_sticks = i == 1;
+        } else if (strcmp(key, "replay_flatten") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            cfg->replay_flatten = i == 1;
         } else if (strcmp(key, "fps_limit") == 0) {
             uint64_t n;
             if (strcmp(val, "off") == 0) {
@@ -754,6 +883,16 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
     fprintf(f, "log_level = %s\n", o2n_level_name(cfg->log_level));
     fprintf(f, "svc_trace = %s\n", o2n_trace_name(cfg->svc_trace));
     fprintf(f, "ipc_trace = %s\n", o2n_trace_name(cfg->ipc_trace));
+    if (cfg->audio_trace) {
+        fprintf(f, "audio_trace = %u\n", cfg->audio_trace);
+    }
+    if (cfg->audio_dump) {
+        fprintf(f, "audio_dump = %u\n", cfg->audio_dump);
+    }
+    if (cfg->audio_renderer != O2N_AUDIO_SERVICE) {
+        fprintf(f, "audio_renderer = %s\n", cfg->audio_renderer == O2N_AUDIO_CPU ? "cpu"
+                                                                                 : "service");
+    }
     fprintf(f, "boot_stop = %s\n", o2n_stop_name(cfg->boot_stop));
     if (cfg->retry_stop) {
         fprintf(f, "retry_stop = %u\n", cfg->retry_stop);
@@ -783,6 +922,7 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
     fprintf(f, "diagnostics = %s\n", k_onoff[cfg->diagnostics ? 1 : 0]);
     fprintf(f, "draw_timing = %s\n", k_onoff[cfg->draw_timing ? 1 : 0]);
     fprintf(f, "draw_dump_sticks = %s\n", k_onoff[cfg->draw_dump_sticks ? 1 : 0]);
+    fprintf(f, "replay_flatten = %s\n", k_onoff[cfg->replay_flatten ? 1 : 0]);
     for (uint32_t k = 0; k < cfg->option_count; k++) {
         fprintf(f, "option = %s %s\n", cfg->option_name[k], k_onoff[cfg->option_on[k] ? 1 : 0]);
     }
@@ -1134,6 +1274,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->clocks_bad_line) {
                 gi->clocks_bad_line = lineno;
             }
+        } else if (strcmp(key, "cpu_boost") == 0) {
+            int i2 = lookup(val, k_onoff, 2);
+            if (i2 >= 0) {
+                gi->cpu_boost = (uint32_t)i2;
+            } else if (!gi->clocks_bad_line) {
+                gi->clocks_bad_line = lineno;
+            }
         } else if (strcmp(key, "lazy_chunk_kib") == 0) {
             if (parse_u64(val, &u) && u >= 4 && u <= 2048 && (u & (u - 1)) == 0) {
                 gi->lazy_chunk_kib = (uint32_t)u;
@@ -1158,6 +1305,25 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 o2n_strlcpy(gi->language, val, sizeof(gi->language));
             } else if (!gi->language_bad_line) {
                 gi->language_bad_line = lineno;
+            }
+        } else if (strcmp(key, "audio_trace") == 0) {
+            if (parse_u64(val, &u) && u <= 100000u) {
+                gi->audio_trace = (uint32_t)u;
+            } else if (!gi->audio_trace_bad_line) {
+                gi->audio_trace_bad_line = lineno;
+            }
+        } else if (strcmp(key, "audio_dump") == 0) {
+            if (strcmp(val, "off") == 0) {
+                gi->audio_dump = 0;
+            } else if (parse_u64(val, &u) && u <= 3600u) {
+                gi->audio_dump = (uint32_t)u;
+            }
+        } else if (strcmp(key, "audio_renderer") == 0) {
+            int i2 = lookup(val, k_audio, 2);
+            if (i2 >= 0) {
+                gi->audio_renderer = (O2nAudioRenderer)i2;
+            } else if (!gi->audio_renderer_bad_line) {
+                gi->audio_renderer_bad_line = lineno;
             }
         } else if (strcmp(key, "game_log") == 0) {
             if (gi->game_log_count < O2N_GAME_LOG_MAX &&
@@ -1492,6 +1658,24 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                     gi->ssbo_snapshot_bad_line = lineno;
                 }
             }
+        } else if (strcmp(key, "target_snapshot") == 0) {
+            O2nTargetSnapshot s;
+            if (gi->target_snapshot_count < O2N_TARGET_SNAPSHOT_MAX &&
+                parse_target_snapshot(gi, val, &s)) {
+                gi->target_snapshot[gi->target_snapshot_count++] = s;
+            } else if (!gi->target_snapshot_bad_line) {
+                gi->target_snapshot_bad_line = lineno;
+            }
+        } else if (strcmp(key, "debug_attachment") == 0) {
+            if (gi->debug_attachment.key ||
+                !parse_debug_attachment(val, &gi->debug_attachment)) {
+                memset(&gi->debug_attachment, 0, sizeof(gi->debug_attachment));
+                if (!gi->debug_attachment_bad_line) gi->debug_attachment_bad_line = lineno;
+            }
+        } else if (strcmp(key, "texture_log") == 0) {
+            if (!parse_texture_log(val, gi) && !gi->texture_log_bad_line) {
+                gi->texture_log_bad_line = lineno;
+            }
         } else if (strcmp(key, "draw_skip") == 0) {
             if (gi->draw_skip.on || !parse_draw_skip(val, &gi->draw_skip)) {
                 memset(&gi->draw_skip, 0, sizeof(gi->draw_skip));
@@ -1573,6 +1757,12 @@ bool o2n_option_on(const O2nGameInfo *gi, const O2nConfig *cfg, uint32_t k, bool
         }
     }
     return gi->option[k].default_on;
+}
+
+bool o2n_audio_renderer_cpu(const O2nGameInfo *gi, const O2nConfig *cfg)
+{
+    (void)cfg;
+    return gi && gi->audio_renderer == O2N_AUDIO_CPU;
 }
 
 /* The render sizes on offer before the size_step grid picks from them. */

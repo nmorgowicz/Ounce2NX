@@ -342,6 +342,10 @@ typedef struct {
     uint64_t *seen;     /* shader code pools: 256-byte units of keyed code (NC_SHADER_SEEN) */
     uint64_t dropped;   /* bytes given back from it with their data (keyed shader code, discard pool) */
     uint64_t gb_bytes;  /* bytes given back when it was made (o2n/giveback.h; service thread) */
+    /* Textures and buffers made in this pool (tex_init/nvnBufferInitialize):
+       the texture-pool occupancy diagnostic (o2n_nvn_mem_status) lists pools
+       that hold textures and no buffers. */
+    uint64_t use_tex, use_buf;
     /* Pool offsets that span the levels textures left out (texture_size),
        given back with their data; 0, 0: none (service thread). */
     uint64_t cut_lo, cut_hi;
@@ -499,6 +503,9 @@ typedef struct {
        faces for cube maps): target_view refuses a view past them. */
     uint8_t levels;
     uint32_t layers;
+    /* A cube map's bytes from one face to the next in img (deko3d's layer
+       size, o2n_nvn_layer_stride); 0 for other textures or when unknown. */
+    uint64_t layer_stride;
     /* Which texture this is: a number no other texture made in any slot
        has had (nvn_dk.c tex_init), so a record that names the slot can tell
        when the slot has been given to another texture since. */
@@ -672,6 +679,9 @@ typedef struct {
        clear leaves out a target whose slot holds another texture now. */
     uint32_t last_rt_gen[9];
     DkScissor sc0;
+    DkColorState debug_color;
+    DkColorWriteState debug_write;
+    uint8_t debug_have_color, debug_have_write;
     /* The bound depth/stencil state (have_ds: one was bound since the
        queue was made) and whether the depth bounds test is on, for
        nvn_dk.c scene_stretch_find. */
@@ -1043,6 +1053,8 @@ void o2n_nvn_gone_note(uint32_t slot, uint64_t gpu, uint64_t size);
    unmapped near the faulting address (nvn_dk.c). Any thread. */
 enum { O2N_SPACE_BLOCK, O2N_SPACE_XGENERIC, O2N_SPACE_XDEPTH };
 void o2n_nvn_space_note(uint32_t what, uint32_t slot, uint64_t gpu, uint64_t size);
+/* Whether a recent unmap still covers any of this GPU range. */
+bool o2n_nvn_space_gone(uint64_t gpu, uint64_t size);
 bool o2n_nvn_ximg_tex(DkImage *img, const DkImageLayout *l, uint32_t slot, struct NvnXImg *x,
                       uint64_t pitch_gpu, uint64_t off);
 /* Maps the runs of virtual pool slot under [off, off + size) that wait for
@@ -1051,6 +1063,10 @@ uint32_t o2n_nvn_vpool_ensure(uint32_t slot, uint64_t off, uint64_t size);
 /* Bytes of [addr, addr + size) of a pool's memory not committed now: lazy
    memory never mapped, or given back (o2n/giveback.h). */
 uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size);
+/* Gives back the all-zero chunks of lazy memory wholly inside [addr, addr +
+   size), which nothing may map for the GPU: a later CPU touch maps a fresh,
+   zero chunk. Returns the bytes given back. Service thread. */
+uint64_t o2n_nvn_drop_zero(uint64_t addr, uint64_t size);
 /* The deko3d device is closed. */
 void o2n_nvn_vpool_device_reset(void);
 /* nvn_dk.c: makes lazily mapped memory of pool h real before the GPU maps it. */
@@ -1150,6 +1166,10 @@ bool o2n_nvn_layout(const NvnTex *t, DkImageLayout *out);
 /* The image of a texture with levels left out (NvnTex cut): its chain from
    level cut on, laid out as those levels lie in the whole chain. */
 bool o2n_nvn_layout_cut(const NvnTex *t, DkImageLayout *out);
+/* A cube map texture's bytes from one face to the next in its image (the
+   o2n_nvn_layout_cut layout), as deko3d lays them out; false (0) for other
+   targets or when it cannot be made. */
+bool o2n_nvn_layer_stride(const NvnTex *t, uint64_t *stride);
 /* The Texture size setting (o2n_nvn_set_texture_size): 0 for full detail. */
 uint32_t o2n_nvn_texture_size(void);
 /* The boot self-test of textures with levels left out (nvn_selftest.c

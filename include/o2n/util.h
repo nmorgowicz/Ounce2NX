@@ -45,6 +45,19 @@ static inline uint32_t o2n_rd32(const void *p)
            ((uint32_t)b[3] << 24);
 }
 
+static inline uint16_t o2n_rd16(const void *p)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    return (uint16_t)(b[0] | (b[1] << 8));
+}
+
+static inline void o2n_wr16(void *p, uint16_t v)
+{
+    uint8_t *b = (uint8_t *)p;
+    b[0] = (uint8_t)v;
+    b[1] = (uint8_t)(v >> 8);
+}
+
 static inline void o2n_wr32(void *p, uint32_t v)
 {
     uint8_t *b = (uint8_t *)p;

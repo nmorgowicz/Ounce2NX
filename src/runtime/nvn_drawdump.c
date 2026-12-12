@@ -416,13 +416,8 @@ void dd_kept(uint32_t slot, const NvnTexHost *h)
     }
 }
 
-/* Trigger 4: 1 when both sticks are pressed in on a connected controller
-   (players 1 to 8 or handheld; Pro Controller, handheld or two Joy-Con), 0
-   when not, -1 when no state is readable: the game mapped no HID shared
-   memory, or no lifo has a newest entry that stayed the same while it was
-   read (its sampling number read before and after; libnx HidSharedMemory
-   layout). */
-static int dd_sticks_in(void)
+/* Trigger 4 and target_snapshot's sticks (nvn_drawdump.h). */
+int nvn_sticks_in(void)
 {
     uint64_t a = __atomic_load_n(&g_o2n_hid_shmem, __ATOMIC_ACQUIRE);
     if (!a) {
@@ -566,7 +561,7 @@ static void dd_present_step(uint64_t n)
         dd_start(n);
     }
     if (g_dd.state == 1 && g_dd.trig == 4 && n >= g_dd.not_before) {
-        int in = dd_sticks_in();
+        int in = nvn_sticks_in();
         if (in >= 0 && g_dd.pad_told != 1) {
             g_dd.pad_told = 1;
             O2N_INFO("NVN draw dump: controller states read from present %lu on",

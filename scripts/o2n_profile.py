@@ -50,7 +50,8 @@ PATH_KEYS = ("exefs", "icon", "shader_pack", "movie_pack")
 CLOCKS = ("retail", "memory_1600", "system")  # the first is the default
 MOVIE_DEFAULTS = {"movie_size": "1280x720", "movie_fps": "30"}
 MOVIE_MAX = (1280, 720)  # the largest movie_size (o2n_movies.py --max)
-LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "movie_size", "movie_fps")
+LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "cpu_boost", "audio_dump", "movie_size",
+                          "movie_fps")
 # Profile keys that are gone, and what replaced them; a line with one is
 # refused. The runtime refuses those a game.ini could carry too (k_gone in
 # src/common/config.c).
@@ -257,6 +258,14 @@ def lines(path, version=None):
                 if v not in CLOCKS:
                     raise ProfileError("%s: handheld_clocks must be %s or %s" %
                                        (at, ", ".join(CLOCKS[:-1]), CLOCKS[-1]))
+            if k == "cpu_boost":
+                v = line.split("=", 1)[1].split(" #", 1)[0].strip()
+                if v not in ("on", "off"):
+                    raise ProfileError("%s: cpu_boost must be on or off" % at)
+            if k == "audio_dump":
+                v = line.split("=", 1)[1].split(" #", 1)[0].strip()
+                if not (v.isdigit() and int(v) <= 3600):
+                    raise ProfileError("%s: audio_dump must be 0 to 3600 (seconds)" % at)
             if k in GAME_KEYS:
                 problem = flag_problem(k, line.split("=", 1)[1].split(" #", 1)[0].strip())
                 if problem:

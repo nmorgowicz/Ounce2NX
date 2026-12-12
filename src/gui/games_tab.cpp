@@ -946,10 +946,11 @@ class GamesTab : public brls::Box
     }
     Text* title = nullptr;
     Text* meta  = nullptr;
-    // The choices in the clocks step (local.ini handheld_clocks, protocol
-    // 1.4) and the movie pack step (local.ini movie_size, movie_fps;
-    // protocol 1.6).
+    // The choices in the clocks step (local.ini handheld_clocks and
+    // cpu_boost, protocol 1.4) and the movie pack step (local.ini movie_size,
+    // movie_fps; protocol 1.6).
     Segmented* clocks    = nullptr;
+    Segmented* cpuBoost  = nullptr;
     Segmented* movieSize = nullptr;
     Segmented* movieFps  = nullptr;
     // The versions of a profile of several that the dump folder holds, one
@@ -1338,7 +1339,8 @@ class GamesTab : public brls::Box
             ids += st["steps"][i]["id"].str() + ",";
         }
         if (st["steps"].size()) {
-            ids += (st["game"]["local"].has("handheld_clocks") ? "clocks," : "") +
+            ids += (st["game"]["local"].has("handheld_clocks") ||
+                    st["game"]["local"].has("cpu_boost") ? "clocks," : "") +
                    std::string(protocolMinor() >= 5 ? "movies," : "");
         }
         if (t.ran && !t.ok) {
@@ -1461,7 +1463,8 @@ class GamesTab : public brls::Box
     // the freed views.
     void forgetSections()
     {
-        clocks    = nullptr;
+        clocks   = nullptr;
+        cpuBoost = nullptr;
         movieSize = movieFps = nullptr;
         versionBox = nullptr;
         versionRow = nullptr;
@@ -1538,7 +1541,8 @@ class GamesTab : public brls::Box
         // As wide as text and its buttons read well together.
         p->setMaxWidth(STEPS_MAX_WIDTH);
         std::vector<std::pair<std::string, std::string>> order; // id, name
-        bool clocksStep = st["game"]["local"].has("handheld_clocks");
+        bool clocksStep = st["game"]["local"].has("handheld_clocks") ||
+                          st["game"]["local"].has("cpu_boost");
         bool moviesStep = protocolMinor() >= 5;
         for (size_t i = 0; i < st["steps"].size(); i++) {
             std::string id = st["steps"][i]["id"].str();
@@ -1722,6 +1726,12 @@ class GamesTab : public brls::Box
             clocks->setMarginTop(gap::xs);
             s.content->addView(clocks);
             s.task = "set:" + folder + ":handheld_clocks";
+            cpuBoost = new Segmented({ "Off", "1785 MHz" }, 0, [folder](int i) {
+                setLocal(folder, "cpu_boost", i == 0 ? "off" : "on");
+            });
+            cpuBoost->setAlignSelf(brls::AlignSelf::FLEX_START);
+            cpuBoost->setMarginTop(gap::xs);
+            s.content->addView(cpuBoost);
         }
         if (id == "movies" && protocolMinor() >= 6) {
             movieSize = new Segmented(movieSizes(), 0, [folder](int i) {
@@ -2071,6 +2081,10 @@ class GamesTab : public brls::Box
             std::string v = shownChoice(open, "handheld_clocks", local["handheld_clocks"].str());
             if (clocks) {
                 clocks->setChosen(v == "memory_1600" ? 1 : v == "system" ? 2 : 0);
+            }
+            std::string b = shownChoice(open, "cpu_boost", local["cpu_boost"].str());
+            if (cpuBoost) {
+                cpuBoost->setChosen(b == "on" ? 1 : 0);
             }
         } else if (s.id == "movies") {
             done  = !local["movie_pack"].str().empty() &&

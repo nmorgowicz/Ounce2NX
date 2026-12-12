@@ -210,3 +210,81 @@ o2n_nvn_cmd_walk_inline(uint64_t handle, O2nNvnRecFn fn, void *ctx, O2nNvnWalk *
     }
 }
 
+/* One record of a flattened list: what o2n_nvn_cmd_walk_inline would have
+   called fn with. */
+typedef struct {
+    uint32_t op;
+    const void *pl;
+    uint32_t size;
+} O2nNvnFlatEnt;
+
+/* Walks the list at handle into ents through push (push returns false when
+   there is no room) and copies the walk result to out. Returns false when
+   cut short or push failed; the records pushed before that are the walk's
+   callback sequence up to where it stopped. Same entry and record format
+   and same order as o2n_nvn_cmd_walk_inline. */
+static inline __attribute__((always_inline)) bool
+o2n_nvn_cmd_walk_flat(uint64_t handle, bool (*push)(uint32_t, const void *, uint32_t, void *),
+                      void *ctx, O2nNvnWalk *out)
+{
+    O2nNvnWalk w = {0};
+    const uint64_t *e = (const uint64_t *)(uintptr_t)handle;
+    uint32_t steps = 0;
+    bool ok = true;
+    while (e && ((uintptr_t)e & 7) == 0) {
+        if (++steps > O2N_NVN_WALK_MAX_ENTRIES) {
+            w.bad = 3;
+            w.bad_at = (uint64_t)(uintptr_t)e;
+            break;
+        }
+        uint64_t v = *e;
+        if (v == 0) {
+            break;
+        }
+        uint64_t kind = v >> 62;
+        const uint8_t *addr = (const uint8_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
+        if (kind == O2N_NVN_CTL_LINK) {
+            w.links++;
+            e = (const uint64_t *)addr;
+            continue;
+        }
+        if (kind != O2N_NVN_CTL_PIECE) {
+            w.bad = 1;
+            w.bad_at = (uint64_t)(uintptr_t)e;
+            break;
+        }
+        uint64_t len = ((v >> 44) & O2N_NVN_CTL_LEN_MASK) << 3;
+        w.pieces++;
+        const uint8_t *p = addr, *end = addr + len;
+        while (p < end) {
+            const uint32_t *h = (const uint32_t *)p;
+            /* The records ahead, while this one is replayed: a record took
+               1 to 5% less time with it in two titles.
+               A prefetch never faults, past the piece's end included. */
+            __builtin_prefetch(p + O2N_NVN_WALK_AHEAD);
+            uint32_t size = h[1];
+            if (size < 8 || (size & 7) || size > (uint64_t)(end - p) || size > O2N_NVN_REC_MAX) {
+                w.bad = 2;
+                w.bad_at = (uint64_t)(uintptr_t)p;
+                break;
+            }
+            w.records++;
+            if (!push(h[0], h + 2, size - 8, ctx)) {
+                ok = false;
+                w.bad = 2;
+                w.bad_at = (uint64_t)(uintptr_t)p;
+                break;
+            }
+            p += size;
+        }
+        if (w.bad) {
+            break;
+        }
+        e++;
+    }
+    if (out) {
+        *out = w;
+    }
+    return ok && !w.bad;
+}
+

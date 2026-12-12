@@ -15,7 +15,9 @@
  *
  * Only the first instruction is replaced, because some SDK functions are a
  * single instruction (a tail call). x16 and x17 are free at a function entry
- * (AAPCS64 intra-procedure-call registers). The original function never runs.
+ * (AAPCS64 intra-procedure-call registers). A hook that must call the
+ * function it replaced gets a trampoline instead (o2n_hook_install_tramp),
+ * which runs the displaced instruction and branches back into the function.
  *
  * Patches are written after the CPU rewrite and before the code is mapped.
  * The game's own rtld resolves imports to the patched entries, and calls
@@ -76,6 +78,40 @@ bool o2n_hook_encode(uint64_t entry_addr, uint64_t veneer_addr, uint32_t index, 
  * the patch area is full or the veneer is out of branch range. */
 bool o2n_hook_install_at(uint8_t *img, uint64_t text_size, uint64_t img_addr, O2nRewriteTarget *t,
                          uint64_t off, uint32_t index, uint64_t target, char *err, size_t errsz);
+
+/* Trampolines: a hook that replaces a function's entry and also calls the
+ * function gets one. It holds the instruction(s) the entry branch displaced
+ * and a branch back into the function, so the hook can call it as its
+ * original:
+ *
+ *   <the displaced instruction(s)>
+ *   b    <entry + 4 * n>
+ *   udf                  (pads the words to 8 bytes)
+ *
+ * Nothing else is needed: the trampoline is entered from the hook's call,
+ * with the stack pointer at the hook's frame, and the displaced instruction
+ * (a stp, a sub sp or a pacibsp) is position independent. A displaced
+ * instruction that uses the pc cannot move (o2n_probe_unmovable). */
+#define O2N_TRAMP_MAX_INSNS 2
+/* Words one trampoline takes at most: the instructions, the branch back and
+   the padding. */
+#define O2N_TRAMP_WORDS (O2N_TRAMP_MAX_INSNS + 2)
+
+/* Patch area words to reserve for n trampolines (the hooks' veneers come on
+   top of these, o2n_hook_reserve_words). */
+uint64_t o2n_hook_tramp_reserve_words(uint32_t n);
+
+/* Installs hook `index` at the function entry at text offset off, as
+ * o2n_hook_install_at does, and makes the trampoline for the first insns
+ * instructions there (1 to O2N_TRAMP_MAX_INSNS); *tramp_addr is where the
+ * hook calls it as its original. name is the hooked symbol, for errors.
+ * Returns false with err set when off is not in text, an instruction cannot
+ * move, the patch area is full or a branch is out of range; nothing is
+ * written then. */
+bool o2n_hook_install_tramp(uint8_t *img, uint64_t text_size, uint64_t img_addr,
+                            O2nRewriteTarget *t, const char *name, uint64_t off, uint32_t index,
+                            uint64_t target, uint32_t insns, uint64_t *tramp_addr, char *err,
+                            size_t errsz);
 
 /* Probes (game.ini probe, o2n/gamelog.h): the instruction at a text offset
  * moves into a veneer that calls target with w17 = index and every register

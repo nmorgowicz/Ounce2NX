@@ -42,6 +42,8 @@ Your own paths, never committed. Copy `games/local.ini.template` to
 | `shader_pack` | the game's shader pack |
 | `movie_pack` | the game's movie pack |
 | `handheld_clocks` | `retail` (default), `memory_1600` or `system` |
+| `cpu_boost` | `on` pins the CPU at 1785 MHz in handheld mode; `off` (default) |
+| `audio_dump` | seconds of the CPU audio renderer's output to dump (`0`, the default) |
 | `movie_size`, `movie_fps` | what the desktop app re-encodes movies to |
 
 The dump must be the update the profile is made for. Its modules are
@@ -99,9 +101,41 @@ new title needed):
 - patches, options, scene sizes, shader swaps and GPU switches, including
   diagnostic `sync_trace = on | off` (off by default; adds bounded wait/fence
   generation details to stall reports).
+- `audio_dump = <seconds>` (diagnostic, off by default; 0 to 3600, and only
+  with `audio_renderer = cpu`): the CPU renderer writes the first N seconds
+  of its final 48 kHz stereo PCM16 output to the game's `logs/audio.raw`,
+  and the log gets the peak and RMS of every second of it, before and after
+  the int16 conversion, for listening to the output offline;
+- `target_snapshot = <shader key> [sticks | after <present>]` (diagnostic,
+  off by default; up to 4 lines with different keys): once armed, just
+  before the next draw using that shader, GPU copies of every render target
+  (color and depth) drawn earlier in that frame and of the draw's uniform
+  buffers, and just after it, copies of its color targets, written to
+  `logs/target-snapshot-<key>.bin` once the GPU has finished them
+  (`scripts/drawdump.py tsnap` reads it). Each key is taken once. It is
+  armed at start, from the game's present `after` on, or with `sticks`
+  once both sticks are pressed in on a controller. At most 32 surfaces and
+  128 MiB per snapshot, 256 MiB for all in flight; the log lists what was
+  taken and what was skipped.
+- `debug_attachment = <fragment shader key> [count <draws>]` (diagnostic,
+  off by default): add a colour 1 RGBA16F attachment matching colour 0's
+  size for matching draws, or only the first specified number. Use with
+  `target_snapshot` for the same key to capture it. If colour 1 is already
+  bound, it is left unchanged.
+- `texture_log = <id> ...` (diagnostic, off by default; decimal texture
+  descriptor ids as in a texture handle's low 20 bits, up to 16 over all
+  lines): log every registration of those ids with the texture it names
+  (format, size, layers, levels, pool) and the descriptor written. Cube
+  map textures, their registrations and their first writes are always
+  logged, a bounded number of lines.
 - `thread_slice = on | off` (off by default): give game threads sharing a
   core at the same priority opportunities to run when one holds the core
   without yielding, as a game made for more than three cores can.
+- `cpu_boost = on | off` (off by default): pin the CPU at 1785 MHz in handheld
+  mode with a clkrst session, over the apm performance configuration and a
+  clock tool such as sys-clk. For games whose frame rate is bound by the CPU
+  clock and whose boost the game turns off after loading. Handheld only;
+  docked mode keeps the system's clocks.
 
 The profiles in `games/` show them in use, each with a comment.
 

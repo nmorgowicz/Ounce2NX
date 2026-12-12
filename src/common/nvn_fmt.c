@@ -370,6 +370,30 @@ uint32_t o2n_dk_format_block(uint32_t dk, uint32_t *bw, uint32_t *bh)
     return n;
 }
 
+/* o2n_nvn_device_info's bitmap of the items it answers, indexed by the
+   item: the nvnDeviceGetInteger log marks one line per item this way, on
+   game threads, without locks. */
+#define O2N_NVN_INFO_WORDS ((O2N_NVN_INFO_LAST / 32u) + 1u)
+static uint32_t g_info_seen[O2N_NVN_INFO_WORDS];
+
+bool o2n_nvn_device_info_seen(uint32_t item)
+{
+    if (item > O2N_NVN_INFO_LAST) {
+        return false;
+    }
+    uint32_t w = item / 32u, b = item % 32u;
+    return __atomic_load_n(&g_info_seen[w], __ATOMIC_RELAXED) & (1u << b);
+}
+
+void o2n_nvn_device_info_mark(uint32_t item)
+{
+    if (item > O2N_NVN_INFO_LAST) {
+        return;
+    }
+    uint32_t w = item / 32u, b = item % 32u;
+    __atomic_or_fetch(&g_info_seen[w], 1u << b, __ATOMIC_RELAXED);
+}
+
 bool o2n_nvn_device_info(uint32_t item, int32_t *out)
 {
     if (item == 0) {
@@ -440,4 +464,44 @@ bool o2n_nvn_tic_view_dims(uint32_t tic[8], uint32_t image_dk, uint32_t view_dk)
     tic[4] = (tic[4] & ~0xFFFFu) | (nw - 1);
     tic[5] = (tic[5] & ~0xFFFFu) | (nh - 1);
     return true;
+}
+
+bool o2n_nvn_tic_add_offset(uint32_t tic[8], uint64_t bytes)
+{
+    uint32_t hv = (tic[2] >> 21) & 7u;
+    if (hv != 3 && hv != 4) {
+        return false;
+    }
+    uint64_t a = (uint64_t)(tic[2] & 0xFFFFu) << 32 | tic[1];
+    if (bytes >= (1ull << 48) - a) {
+        return false;
+    }
+    a += bytes;
+    tic[1] = (uint32_t)a;
+    tic[2] = (tic[2] & ~0xFFFFu) | (uint32_t)(a >> 32);
+    return true;
+}
+
+uint32_t o2n_dk_layer_twin(uint32_t dk)
+{
+    switch (dk) {
+    case DkImageFormat_S8:
+        return DkImageFormat_R8_Unorm;
+    case DkImageFormat_Z16:
+        return DkImageFormat_R16_Unorm;
+    case DkImageFormat_Z24X8: case DkImageFormat_ZF32: case DkImageFormat_Z24S8:
+        return DkImageFormat_R32_Float;
+    case DkImageFormat_ZF32_X24S8:
+        return DkImageFormat_RG32_Float;
+    default:
+        return dk;
+    }
+}
+
+uint64_t o2n_nvn_face_offset(uint32_t target, uint32_t first_layer, uint64_t layer_stride)
+{
+    if (target != NVN_TARGET_CUBEMAP || !first_layer || first_layer >= 6) {
+        return 0;
+    }
+    return layer_stride * first_layer;
 }

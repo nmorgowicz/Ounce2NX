@@ -56,6 +56,10 @@ typedef struct {
        the DLSS stand-in (nvn_dk.c dlss_upscale) and in place of the game's
        stretch (nvn_dk.c scene_stretch). */
     bool scene_fxaa;
+    /* replay_flatten: the service thread's NVN replay walks each command
+       list into a flat array before replaying its records (nvn_dk.c
+       replay_list). Off walks the list record by record instead. */
+    bool replay_flatten;
     bool diagnostics;   /* diagnostics setting: rendering dumps on fixed frames */
     bool draw_timing;    /* draw_timing setting: GPU time by draw in sampled frames */
     bool draw_dump_sticks; /* draw_dump_sticks setting: both sticks start a draw dump */
@@ -136,6 +140,16 @@ void o2n_nvn_selftest(void);
 /* Opens the clock sessions the frame pacing summaries read (clkrst). At
    boot, while the runtime's sm session is open; logs the clocks. */
 void o2n_nvn_clocks_open(void);
+
+/* Pins the CPU at 1785 MHz in handheld mode when game.ini's cpu_boost is on
+   (a clkrst SetClockRate on the CPU module, overriding the apm configuration
+   and a clock tool). Call after o2n_nvn_clocks_open. Returns true when set. */
+bool o2n_nvn_cpu_boost_apply(bool on);
+
+/* The cpu_boost re-pin decision (nvn_dk.c): true when the CPU reads below
+   the 1785 MHz pin and the rate should be re-issued. Pure: it reads the
+   pin state and the rate, and never touches the clock. */
+bool o2n_nvn_cpu_boost_wanted(bool on, bool clk_open, uint32_t mhz);
 
 /* Movie frames in native-texture mode (movie.c, game threads). The client
    hands its NVNtexture object and an NVNsync.
@@ -264,6 +278,16 @@ void o2n_nvn_draw_skip_report(const char *when);
    once the GPU has finished it. Boot, before the game. */
 struct O2nSsboSnapshot;
 void o2n_nvn_set_ssbo_snapshot(const struct O2nSsboSnapshot *s);
+/* game.ini target_snapshot: the render-target snapshots around a draw of
+   each listed shader (nvn_snap.c), each written to
+   logs/target-snapshot-<key>.bin once the GPU has finished it. Boot, before
+   the game. */
+struct O2nTargetSnapshot;
+void o2n_nvn_set_target_snapshot(const struct O2nTargetSnapshot *s, uint32_t n);
+void o2n_nvn_set_debug_attachment(uint64_t key, uint64_t count);
+/* game.ini texture_log: the texture descriptor ids whose every registration
+   nvn.c logs (n at most O2N_TEXTURE_LOG_MAX). Boot, before the game. */
+void o2n_nvn_set_texture_log(const uint32_t *ids, uint32_t n);
 /* gpu_bisect (o2n/bisect.h): the listed shaders and the phase length. Boot,
    before the game. */
 void o2n_nvn_set_bisect(const uint64_t *keys, uint32_t n, uint32_t phase_ms);

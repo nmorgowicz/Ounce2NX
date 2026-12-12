@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "o2n/audren_cpu.h"
 #include "o2n/arena.h"
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
@@ -498,6 +499,94 @@ static int install_vdec(O2nRewriteTarget *t, char *err, size_t errsz)
     return total;
 }
 
+/* The game's own SDK audio renderer (audren_cpu.c): all or nothing. Returns
+   the number installed, 0 when the game's SDK has no renderer of its own (its
+   client talks to audren:u, served as before), -1 with err set when a patch
+   failed.
+
+   Each hooked function's entry is patched to branch to its hook (a veneer in
+   the patch area), and the hook calls its original through a trampoline: the
+   instruction the branch displaced, then a branch back into the function.
+   g_sdk.<field> holds the trampoline's address, not the patched entry, so a
+   hook that calls its original cannot recurse. */
+static int install_audren(O2nRewriteTarget *t, char *err, size_t errsz)
+{
+    enum { AUDREN_MAX_HOOKS = 16 };
+    O2nAudRenSdk sdk;
+    memset(&sdk, 0, sizeof sdk);
+    for (uint32_t i = 0; i < g_o2n_audren_sym_count; i++) {
+        const O2nHookSym *y = &g_o2n_audren_syms[i];
+        uint64_t addr = find_sym(y->name, y->object);
+        memcpy((uint8_t *)&sdk + y->off, &addr, sizeof(addr));
+    }
+    if (!o2n_audren_in_process(&sdk)) {
+        O2N_INFO("audren: the game's SDK has no renderer of its own; its client talks to "
+                 "audren:u, served as before");
+        return 0;
+    }
+    if (g_o2n_audren_hook_count > AUDREN_MAX_HOOKS) {
+        o2n_snprintf(err, errsz, "audren: %u hooks, this table holds %u",
+                     (unsigned)g_o2n_audren_hook_count, (unsigned)AUDREN_MAX_HOOKS);
+        return -1;
+    }
+    /* Every hook needs its symbol and the SDK field that holds its original
+       before any entry is patched: the renderer is taken over whole or not at
+       all. */
+    uint32_t mod_of[AUDREN_MAX_HOOKS];
+    uint64_t off_of[AUDREN_MAX_HOOKS];
+    uint16_t orig_off[AUDREN_MAX_HOOKS];
+    for (uint32_t i = 0; i < g_o2n_audren_hook_count; i++) {
+        const O2nHookDef *d = &g_o2n_audren_hooks[i];
+        const O2nHookSym *y = NULL;
+        for (uint32_t k = 0; k < g_o2n_audren_sym_count && !y; k++) {
+            if (strcmp(g_o2n_audren_syms[k].name, d->name) == 0) {
+                y = &g_o2n_audren_syms[k];
+            }
+        }
+        if (!y || y->object) {
+            o2n_snprintf(err, errsz, "audren: no SDK function field for the hook of %s", d->name);
+            return -1;
+        }
+        orig_off[i] = y->off;
+        mod_of[i] = ~0u;
+        for (uint32_t m = 0; m < g_b.lay.count; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            uint64_t off = o2n_hook_find((const uint8_t *)(uintptr_t)(g_b.src + ml->offset),
+                                         ml->size, &ml->hdr, d->name);
+            if (off) {
+                mod_of[i] = m;
+                off_of[i] = off;
+                break;
+            }
+        }
+        if (mod_of[i] == ~0u) {
+            o2n_snprintf(err, errsz, "audren: no module defines %s; the hook would never run",
+                         d->name);
+            return -1;
+        }
+    }
+    int total = 0;
+    for (uint32_t i = 0; i < g_o2n_audren_hook_count; i++) {
+        const O2nModuleLayout *ml = &g_b.lay.mod[mod_of[i]];
+        const O2nHookDef *d = &g_o2n_audren_hooks[i];
+        char why[192];
+        uint64_t tramp = 0;
+        if (!o2n_hook_install_tramp((uint8_t *)(uintptr_t)(g_b.src + ml->offset),
+                                    ml->hdr.seg[0].size, g_b.dst + ml->offset, t, d->name,
+                                    off_of[i], i, d->target, 1, &tramp, why, sizeof(why))) {
+            o2n_snprintf(err, errsz, "%s: %s", ml->name, why);
+            return -1;
+        }
+        /* The hook's original: the trampoline, never the patched entry. */
+        memcpy((uint8_t *)&sdk + orig_off[i], &tramp, sizeof(tramp));
+        total++;
+        O2N_INFO("%-8s %s hooked at +0x%lx, trampoline at 0x%lx", ml->name, d->name,
+                 (unsigned long)off_of[i], (unsigned long)tramp);
+    }
+    o2n_audren_set_sdk(&sdk);
+    return total;
+}
+
 #define FAIL(...)                                                                                  \
     do {                                                                                           \
         snprintf(err, errsz, __VA_ARGS__);                                                         \
@@ -800,12 +889,16 @@ static void log_header(const O2nConfig *cfg, const char *game)
     O2N_INFO("Ounce2NX %s runtime (build %s)", O2N_VERSION, build);
     O2N_INFO("firmware %u.%u.%u%s, game folder \"%s\"", HOSVER_MAJOR(hos), HOSVER_MINOR(hos),
              HOSVER_MICRO(hos), hosversionIsAtmosphere() ? " (Atmosphere)" : "", game);
-    O2N_INFO_LONG("settings: log_level %s, svc_trace %s, ipc_trace %s, boot_stop %s, retry_stop %u, "
+    O2N_INFO_LONG("settings: log_level %s, svc_trace %s, ipc_trace %s, audio_trace %u, "
+             "audio_dump %u, "
+             "boot_stop %s, retry_stop %u, "
              "overlay %s, video_capture %s, render %ux%u, upscaling %s, dynamic %s, "
              "dynamic_floor %ux%u, texture_size %u, docked_output %u, fps_limit %u, "
              "diagnostics %s, draw_timing %s, draw_dump_sticks %s",
              o2n_level_name(cfg->log_level), o2n_trace_name(cfg->svc_trace),
-             o2n_trace_name(cfg->ipc_trace), o2n_stop_name(cfg->boot_stop), cfg->retry_stop,
+             o2n_trace_name(cfg->ipc_trace), cfg->audio_trace, cfg->audio_dump,
+             o2n_stop_name(cfg->boot_stop),
+             cfg->retry_stop,
              cfg->overlay ? "on" : "off", cfg->video_capture ? "on" : "off", cfg->render_w,
              cfg->render_h, cfg->upscaling[0] ? cfg->upscaling : "none",
              cfg->dynamic ? "on" : "off", cfg->floor_w, cfg->floor_h, cfg->texture_size,
@@ -1113,7 +1206,9 @@ static void supervise(Handle game_thread)
 }
 
 /* Handheld clocks, by game.ini's handheld_clocks (the desktop app's choice
-   per game, retail by default).
+   per game, retail by default). cpu_boost (game.ini, read by boot after this)
+   pins the CPU at 1785 MHz over the apm configuration with a clkrst session
+   (nvn_dk.c o2n_nvn_cpu_boost_apply).
    retail: apm's performance configuration 0x92220008, CPU 1020, GPU 460.8
    and memory 1331.2 MHz (switchbrew PTM services); the console's default
    for handheld mode runs the GPU at 307.2 MHz. The Switch 1 SDK's
@@ -1471,6 +1566,20 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
              "multiple of 4, at most %u> [after <present>]', once",
              O2N_GAME_INFO_NAME, gi->ssbo_snapshot_bad_line, O2N_SSBO_SNAPSHOT_MAX);
     }
+    if (gi->target_snapshot_bad_line) {
+        FAIL("%s line %u: target_snapshot must be '<16-digit shader key> [sticks | after "
+             "<present>]', at most %u lines with different keys",
+             O2N_GAME_INFO_NAME, gi->target_snapshot_bad_line, O2N_TARGET_SNAPSHOT_MAX);
+    }
+    if (gi->debug_attachment_bad_line) {
+        FAIL("%s line %u: debug_attachment must be '<16-digit fragment shader key> "
+             "[count <draws>]', once", O2N_GAME_INFO_NAME, gi->debug_attachment_bad_line);
+    }
+    if (gi->texture_log_bad_line) {
+        FAIL("%s line %u: texture_log takes decimal texture descriptor ids below 1048576 (%u in "
+             "all)",
+             O2N_GAME_INFO_NAME, gi->texture_log_bad_line, O2N_TEXTURE_LOG_MAX);
+    }
     if (gi->draw_skip_bad_line) {
         FAIL("%s line %u: draw_skip must be '<16-digit shader key> [after <present>]', once",
              O2N_GAME_INFO_NAME, gi->draw_skip_bad_line);
@@ -1614,6 +1723,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     patch_words += o2n_hook_reserve_words(g_o2n_gfx_hook_count);
     patch_words += o2n_hook_reserve_words(g_o2n_movie_hook_count);
     patch_words += o2n_hook_reserve_words(g_o2n_vdec_hook_count);
+    patch_words += o2n_hook_reserve_words(g_o2n_audren_hook_count);
+    patch_words += o2n_hook_tramp_reserve_words(g_o2n_audren_hook_count);
     patch_words += o2n_hook_reserve_words(O2N_GAME_LOG_MAX);
     patch_words += o2n_probe_reserve_words(O2N_PROBE_SLOTS);
     patch_words += o2n_hook_reserve_words(1); /* memset (o2n/zerofill.h) */
@@ -1668,6 +1779,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     int movie_hooks = 0;
     int vdec_hooks = 0;
+    int audren_hooks = 0;
     {
         char rerr[160] = "";
         u64 t0 = armGetSystemTick();
@@ -1698,13 +1810,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2nS2Nifm nifm = {find_sym(O2N_S2_NIFM_GENERAL_SERVICE, false),
                               find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
             o2n_s2_nifm_set_sdk(&nifm);
-            O2nS2Audio audio = {find_sym(O2N_S2_AUDIO_CREATE_EVENT, false)};
+            O2nS2Audio audio = {find_sym(O2N_S2_AUDIO_CREATE_EVENT, false),
+                                find_sym(O2N_S2_AUDIO_SIGNAL_EVENT, false)};
             o2n_s2_audio_set_sdk(&audio);
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for
            nn::codec step aside when the runtime's decoder takes it over. */
-        bool hooked[128] = {false};
+        bool hooked[128 + 16] = {false}; /* 128 graphics hooks plus the renderer's */
         if (g_o2n_gfx_hook_count > sizeof(hooked) / sizeof(hooked[0])) {
             O2N_ERR("graphics hooks: %u, more than the %u this table holds",
                     (unsigned)g_o2n_gfx_hook_count, (unsigned)(sizeof(hooked) / sizeof(hooked[0])));
@@ -1781,6 +1894,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 vdec_complete(true);
             }
             wrc = vdec_hooks < 0 ? -1 : 0;
+        }
+        /* The game's own SDK audio renderer (audren_cpu.c): all or nothing,
+           and only when game.ini's audio_renderer = cpu option is set. */
+        if (wrc == 0 && o2n_audio_renderer_cpu(gi, cfg)) {
+            audren_hooks = install_audren(&t, rerr, sizeof(rerr));
+            wrc = audren_hooks < 0 ? -1 : 0;
         }
         /* The game's own debug print (game.ini game_log, o2n/gamelog.h), then
            the probes: after the other hooks, checked against the code as
@@ -1956,7 +2075,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             FAIL("no free code region for 0x%lx bytes", (unsigned long)g_b.lay.total_size);
         }
         if (wrc != 0) {
-            FAIL("rewrite: %s", rerr);
+            FAIL("rewrite: %s", rerr[0] ? rerr : "a hook failed without a reason");
         }
         O2N_INFO("rewrite done: %zu patch words used of %zu (rewrite+map %lu ms)", t.patch_used,
                  t.patch_cap, (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
@@ -1974,6 +2093,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
     if (vdec_hooks > 0) {
         o2n_vdec_defer();
+    }
+    if (audren_hooks > 0) {
+        o2n_audren_start(cfg->audio_dump);
     }
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         const O2nModuleLayout *ml = &g_b.lay.mod[m];
@@ -2014,6 +2136,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_ipc_set_commit(o2n_gate_commit);
     o2n_ipc_set_clock(uptime_ms);
     o2n_ipc_set_focus_hook(focus_changed);
+    o2n_ipc_audio_set_dump(cfg->audio_trace);
     if (gi->language[0]) {
         O2N_INFO("%s: the game is told its language is %s (language)", O2N_GAME_INFO_NAME,
                  gi->language);
@@ -2181,6 +2304,34 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      O2N_GAME_INFO_NAME, s->stage ? "fragment" : "vertex", s->slot, s->bytes,
                      (unsigned long)s->key, s->after ? " from a later present" : "");
             o2n_nvn_set_ssbo_snapshot(s);
+        }
+        for (uint32_t i = 0; i < gi->target_snapshot_count; i++) {
+            const O2nTargetSnapshot *s = &gi->target_snapshot[i];
+            char when[48];
+            if (s->sticks) {
+                snprintf(when, sizeof(when), "once both sticks are pressed in");
+            } else {
+                snprintf(when, sizeof(when), "from present %lu", (unsigned long)s->after);
+            }
+            O2N_INFO("%s: one GPU snapshot of the frame's render targets around the next draw "
+                     "of shader %016lx %s (game.ini target_snapshot)",
+                     O2N_GAME_INFO_NAME, (unsigned long)s->key, when);
+        }
+        if (gi->target_snapshot_count) {
+            o2n_nvn_set_target_snapshot(gi->target_snapshot, gi->target_snapshot_count);
+        }
+        if (gi->debug_attachment.key) {
+            O2N_INFO("%s: diagnostic RGBA16F colour 1 attachment for fragment shader %016lx "
+                     "(game.ini debug_attachment, count %lu; 0 means all)",
+                     O2N_GAME_INFO_NAME, (unsigned long)gi->debug_attachment.key,
+                     (unsigned long)gi->debug_attachment.count);
+            o2n_nvn_set_debug_attachment(gi->debug_attachment.key, gi->debug_attachment.count);
+        }
+        if (gi->texture_log_count) {
+            O2N_INFO("%s: every registration of %u listed texture descriptor ids is logged "
+                     "(game.ini texture_log)",
+                     O2N_GAME_INFO_NAME, gi->texture_log_count);
+            o2n_nvn_set_texture_log(gi->texture_log, gi->texture_log_count);
         }
         if (gi->draw_skip.on) {
             O2N_INFO("%s: DIAGNOSTIC (game.ini draw_skip): from present %lu every draw with "
@@ -2428,6 +2579,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     g_o2n_gfx.diagnostics = cfg->diagnostics;
     g_o2n_gfx.draw_timing = cfg->draw_timing;
     g_o2n_gfx.draw_dump_sticks = cfg->draw_dump_sticks;
+    g_o2n_gfx.replay_flatten = cfg->replay_flatten;
     g_o2n_gfx.record_buf = g_b.record;
     if (o2n_gfx_service_start()) {
         o2n_logfile_pump();
@@ -2445,6 +2597,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_saltynx_find();
     handheld_clocks(gi);   /* needs sm, which closes below */
     o2n_nvn_clocks_open(); /* needs sm, which closes below */
+    o2n_nvn_cpu_boost_apply(gi->cpu_boost); /* after the clocks open */
     boost_threads(); /* needs sm too */
     boot_step("closing the launcher's applet");
     __nx_applet_exit_mode = 2;

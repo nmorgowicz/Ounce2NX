@@ -46,14 +46,20 @@ bool o2n_slab_init(O2nSlab *s, void *base, size_t size);
    smaller than now): for an arena whose memory grows at its end. Callers
    serialize grow with each other; allocations may run meanwhile. */
 bool o2n_slab_grow(O2nSlab *s, size_t size);
-/* Makes the arena end after its last page in use, rounded up to step bytes
-   (a power of two, at least a page), never larger than now: for an arena
-   whose memory is given back at its end. Returns the arena's size in bytes.
-   Callers serialize it with grow; allocations may run meanwhile. */
+/* Ends the arena after its last page still in use, rounded up to step bytes
+   (a power of two, at least a page), never larger than now, and never below
+   the highest page a block occupies: a block that survived the trim keeps its
+   memory mapped, so its owns test stays true and its free stays on the slab.
+   Returns the arena's size in bytes. Callers serialize it with grow;
+   allocations may run meanwhile. */
 size_t o2n_slab_trim(O2nSlab *s, size_t step);
 /* NULL when out of memory or align > O2N_SLAB_PAGE. align 0 means 16. */
 void *o2n_slab_alloc(O2nSlab *s, size_t align, size_t size);
 void o2n_slab_free(O2nSlab *s, void *p);
+/* The three below read the slab's pages under its lock, so a trim that runs
+   on another thread cannot make a live block look foreign: owns/size stay
+   true for every block the arena handed out, and a free never falls off the
+   slab onto the caller's heap. */
 /* Usable size of a block from o2n_slab_alloc (0 if p is not one). */
 size_t o2n_slab_size(O2nSlab *s, const void *p);
 bool o2n_slab_owns(const O2nSlab *s, const void *p);

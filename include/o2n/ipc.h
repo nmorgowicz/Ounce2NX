@@ -96,6 +96,17 @@ typedef struct {
     bool dump;       /* log the raw request and response words */
     bool aud_open;   /* sm GetServiceHandle("aud:u"), sent as "audout:u" */
     bool fs;         /* on the game's fsp-srv session, shared by its clones */
+    /* Audio diagnostic (o2n_ipc_audio_set_dump): the first calls of the
+       audio services, their results and their update headers. */
+    bool audio;      /* on an audio service session (aud:u, audren, audout,
+                        audin, hwopus, auddmg) */
+    uint64_t audio_update; /* sampled renderer update, owned by this call */
+    /* The update's first in-use voice (Switch 1 REV2 layout, ipc.c): its
+       address and index, for the post-call voice-state line. */
+    struct {
+        uint64_t addr;
+        uint32_t index;
+    } O2nAudVoice;
     uint32_t local_kernel_rc; /* the kernel result a local answer gives the game:
                                  0, or 0xf601 for the close of a shared session */
     /* For requests the runtime answers with sessions of its own (the aud:u
@@ -214,6 +225,12 @@ void o2n_ipc_set_commit(uint32_t (*fn)(uint64_t addr, uint64_t size));
    1280 x 4 bytes): each output pixel is the rounded area average of the
    input pixels it covers. Calls nothing. */
 void o2n_ipc_album_scale(const uint8_t *src, uint8_t *dst);
+/* Audio diagnostic (game.ini audio_trace): logs the first calls of the
+   audio services (aud:u, audren, audout, audin, hwopus, auddmg), their
+   results and the headers of the renderer updates. Afterward, samples
+   updates and results every 2048 updates and logs up to 32 later failures.
+   0 (the default): off. */
+void o2n_ipc_audio_set_dump(uint32_t max_calls);
 
 /* The Switch 2 SDK's keyboard configuration (0x530 bytes): the fields the
    Switch 2 layout moved go to their Switch 1 places, in place (ipc.c has the

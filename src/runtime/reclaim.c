@@ -153,8 +153,10 @@ static struct {
        ranges), bytes given back. */
     uint64_t own_runs, own_busy, own_not_zero, own_failed, own_skipped, own_refused, own_bytes;
     /* The compressed give-back: chunks left out (a pool or an SVC names
-       them, or they are no plain memory), failed unmaps, pauses that could
-       not list the ranges in flight. */
+       them, or they are no plain memory), unmap or restore retries that
+       failed (a chunk left mapped after a failed save, or a recovery that
+       could not map and restore it again), pauses that could not list the
+       ranges in flight. */
     uint64_t cmp_skipped, cmp_failed, cmp_refused;
     /* The data finalized pools left (o2n/giveback.h O2nGbKeep): runs given
        back, bytes, runs forgotten because their bytes are not all zero or
@@ -654,9 +656,10 @@ static void log_scan(void)
                      "budget, so the gain is %lu MiB); %lu restores before SVCs and pool "
                      "mappings, %lu from faults, %lu failed, %lu chunks did not compress to "
                      "half, %lu left out (a pool or an SVC names them, or no plain memory), "
-                     "%lu failed unmaps, %lu dropped by the game's own maps and unmaps, %lu "
+                     "%lu unmap or restore retries failed, %lu dropped by the game's own maps "
+                     "and unmaps, %lu "
                      "restored entries freed; %lu ms compressing, %lu ms restoring; %u "
-                     "restore failures",
+                     "restore failures (%u no entry, %u not saved)",
                      (unsigned long)(given >> 20), (unsigned long)(given >> O2N_GB_SHIFT),
                      (unsigned)O2N_CMP_COLD_PASSES, (unsigned long)(store >> 20),
                      (unsigned long)(O2N_CMP_STORE_BUDGET >> 20),
@@ -671,7 +674,9 @@ static void log_scan(void)
                      (unsigned long)g_o2n_owncmp.trimmed,
                      (unsigned long)(g_o2n_owncmp.compress_ns / 1000000ull),
                      (unsigned long)(g_o2n_owncmp.restore_ns / 1000000ull),
-                     __atomic_load_n(&g_o2n_owncmp.restore_fails, __ATOMIC_RELAXED));
+                     __atomic_load_n(&g_o2n_owncmp.restore_fails, __ATOMIC_RELAXED),
+                     __atomic_load_n(&g_o2n_owncmp.restore_no_entry, __ATOMIC_RELAXED),
+                     __atomic_load_n(&g_o2n_owncmp.restore_not_saved, __ATOMIC_RELAXED));
         }
         if (g_stat.cmp_refused) {
             O2N_INFO_LONG("memory reclaim: compressed give-back: %lu passes could not list the "
@@ -1146,12 +1151,16 @@ void o2n_reclaim_tick(void)
     uint64_t failures = __atomic_exchange_n(&g_cmp_fault_failures, 0, __ATOMIC_ACQ_REL);
     if (failures) {
         O2N_ERR("compressed restore: %lu fault map or restore failures; latest "
-                "[0x%lx, +0x%lx), result 0x%x, thread %lu",
+                "[0x%lx, +0x%lx), result 0x%x, thread %lu, restore failures %u (%u no entry, "
+                "%u not saved)",
                 (unsigned long)failures,
                 (unsigned long)__atomic_load_n(&g_cmp_fault_failure_addr, __ATOMIC_RELAXED),
                 (unsigned long)O2N_GB_CHUNK,
                 __atomic_load_n(&g_cmp_fault_failure_rc, __ATOMIC_RELAXED),
-                (unsigned long)__atomic_load_n(&g_cmp_fault_failure_thread, __ATOMIC_RELAXED));
+                (unsigned long)__atomic_load_n(&g_cmp_fault_failure_thread, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_o2n_owncmp.restore_fails, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_o2n_owncmp.restore_no_entry, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_o2n_owncmp.restore_not_saved, __ATOMIC_RELAXED));
     }
     u64 t = armGetSystemTick();
     if (!g_heap_sampled || armTicksToNs(t - g_heap_sampled) >= HEAP_SAMPLE_NS) {
@@ -1544,6 +1553,21 @@ void o2n_reclaim_compress(bool wanted)
              (unsigned)O2N_CMP_COLD_PASSES, (unsigned long)(O2N_CMP_STORE_BUDGET >> 20));
 }
 
+
+/* The game mapped or unmapped [addr, addr + size) itself (gate.c phys_call,
+   on a game thread): the give-back bits go atomically and the compressed
+   chunks' store entries are retired (o2n_cmp_forget marks them; it does not
+   free). A game thread's newlib has no reent, so free() there would abort
+   (LibnxError_BadReent); o2n_cmp_trim frees retired entries with the game
+   paused. */
+void o2n_reclaim_gb_forget(uint64_t addr, uint64_t size)
+{
+    (void)o2n_gb_forget(&g_o2n_gb, addr, size);
+    if (o2n_cmp_ready(&g_o2n_owncmp)) {
+        o2n_cmp_forget(&g_o2n_owncmp, addr, size);
+    }
+}
+
 /* The restore lock is acquired before the pause lock. The latter also
    excludes StartThread and reclaim batches, so the registry remains stable
    until the suspended threads are resumed. No heap or logging is used while
@@ -1633,8 +1657,12 @@ done:
             __atomic_store_n(&g_cmp_fault_failure_rc, rc, __ATOMIC_RELAXED);
             __atomic_fetch_add(&g_cmp_fault_failures, 1, __ATOMIC_RELEASE);
         } else {
-            O2N_ERR("compressed restore: map [0x%lx, +0x%lx), result 0x%x, thread %lu",
-                    (unsigned long)addr, (unsigned long)size, rc, (unsigned long)thread);
+            O2N_ERR("compressed restore: map [0x%lx, +0x%lx), result 0x%x, thread %lu, "
+                    "restore failures %u (%u no entry, %u not saved)",
+                    (unsigned long)addr, (unsigned long)size, rc, (unsigned long)thread,
+                    __atomic_load_n(&c->restore_fails, __ATOMIC_RELAXED),
+                    __atomic_load_n(&c->restore_no_entry, __ATOMIC_RELAXED),
+                    __atomic_load_n(&c->restore_not_saved, __ATOMIC_RELAXED));
         }
     }
     return rc;

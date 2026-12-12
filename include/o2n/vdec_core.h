@@ -33,10 +33,18 @@
  *     when room came back (not at every release: a client may count each
  *     signal as one packet it can send).
  *
- * The runtime keeps fewer decoded pictures waiting than nxnative
- * (O2N_VD_PICS, not O2N_VD_HOLD): each is a whole NV12 picture. The rest of
- * the queue holds packets, which are small, so the event and the refusals
- * are unchanged.
+ * The runtime keeps O2N_VD_PICS pictures waiting for a buffer, each a whole
+ * NV12 picture, as nxnative does (its CV_HOLD): the worker blocks while they
+ * all wait and a submit is refused once O2N_VD_PICS packets and pictures
+ * wait (o2n_vd_pending), so the event and the refusals follow nxnative's
+ * rules exactly. A game that drives the GPU route (register, acquire, draw
+ * the pool's native image, register again) holds its buffers for good, and
+ * the waiting queue fills with undelivered pictures within the first second;
+ * the worker then blocks and Submit refuses, as the SDK's does. The waiting
+ * pictures are memory too (a 1280x720 NV12 picture is about 1.3 MiB), so
+ * the decoder's picture pool holds as many as the queue can hold. With
+ * pictures held, the decoder writes each into its buffer's pool image at
+ * the fill (vdec.c), before its sync event fires.
  *
  * Pictures are the caller's, named by a number (o2n_vd_take / o2n_vd_done):
  * the core moves them from the waiting list into buffers and hands back the
@@ -50,7 +58,7 @@
 #define O2N_VD_FIFO 8
 #define O2N_VD_READY 4
 #define O2N_VD_HOLD 12
-#define O2N_VD_PICS 4
+#define O2N_VD_PICS 12
 #define O2N_VD_NO_PIC 0xffffffffu
 
 /* nn::codec results (module 111). */
@@ -152,9 +160,10 @@ uint32_t o2n_vd_props(const O2nVdCore *c, uint32_t i, uint16_t *w, uint16_t *h, 
    as reached; a buffer unregistered since is never filled. */
 bool o2n_vd_sync_reached(const O2nVdCore *c, uint32_t i, uint32_t gen);
 
-/* Worker: takes the next packet when there is room for its picture. */
+/* Worker: takes the next packet; false while all O2N_VD_PICS pictures wait
+   for a buffer (the worker blocks there, as nxnative's does). */
 bool o2n_vd_take(O2nVdCore *c, uint32_t *slot, O2nVdPacket *p, uint32_t *epoch, bool *reopen);
-/* Worker: the packet taken under epoch is done; pic is its picture (w × h)
-   or O2N_VD_NO_PIC. */
+/* Worker: the packet taken under epoch is done; pic is its picture
+   (w × h) or O2N_VD_NO_PIC. */
 int o2n_vd_done(O2nVdCore *c, uint32_t epoch, uint32_t pic, uint16_t w, uint16_t h, int64_t ts,
                 bool eos, O2nVdFilled *filled, O2nVdDropped *drop);

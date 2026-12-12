@@ -81,8 +81,34 @@ desktop app.
   (`scripts/pack-game.py` `icon_problem`, `src/gui/icon.cpp`). Keep the
   two checks the same.
 
-## Writing
+## Decompiling with Ghidra
 
+`tools/ghidra/decomp.sh <module> <off>[,<off>...]` prints C for the functions
+containing module offsets (the same offsets as in a crash report, `main+…`,
+`sdk+…`). Prefix an offset with `@` to (re)create a function at exactly that
+address; code reached only through vtables has none. The modules live on the
+LXC: `main` in `/srv/games/fe/ghidra/` (Ghidra project `fe`), `sdk` and
+`runtime` in `/srv/games/fe/ghidra-sdk/` (project `sdk`), because the `fe`
+project stays locked while `main` is analysed. Modules load at base 0x100000
+like the console. The first run of a module analyses it (AArch64, minutes for
+`main`); later runs are seconds. `Decompile.java` is nxnative's (MIT, notice
+kept): it clears the non-returning flags Ghidra puts on `nn::os` imports,
+which cut functions short. Ghidra 12.2 needs JDK 25 (`/usr/lib/jvm/java-25-
+openjdk-amd64`); `GHIDRA_MAXMEM` sets the heap (8G default, `main` needs 12G,
+set in `/opt/ghidra/support/analyzeHeadless` `MAXMEM_DEFAULT`).
+
+```bash
+ssh ounce2nx-dev '/srv/games/fe/ghidra-sdk/decomp.sh sdk 0x22cf34,0x22f7a0'
+```
+
+`main.elf` and `sdk.elf` are the decompressed NSOs of
+`/srv/games/fe/dump/updates/131072/exefs/` (ZBIC/LZ4 segments placed at their
+memory offsets, wrapped in a minimal ELF header); rebuild them with
+`scripts/o2n_zbic.py` the way `INVESTIGATION.md` describes. `runtime.elf` is a
+copy of a `/srv/games/fe/runtime-symbols/<build-id>.elf`; its offsets are
+already absolute, so pass base 0 by editing the call.
+
+## Writing
 - User-facing text (docs, GUI strings, messages, changelog) is plain,
   natural English, short sentences, no em or en dashes.
 - User-visible changes get a line in `CHANGELOG.md` under "Unreleased".

@@ -28,7 +28,6 @@
    needs one, besides command and code memory. It grows only as deko3d asks, in GPU_ARENA_STEP steps (heap
    memory is committed: a large step is memory the game cannot have). */
 #define GPU_ARENA_MAX (512ull << 20)
-#define BIG_ALLOC (256u << 10)
 /* GPU local memory ("scratch") per warp that each queue reserves. A shader's
    module states what it needs (per_warp_scratch_sz: local memory per thread
    x 32, plus 0x800 call/return stack for compute); one that needs more than

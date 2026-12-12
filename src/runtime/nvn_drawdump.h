@@ -27,3 +27,11 @@ void dd_gate(const NvnQueueHost *q, uint32_t op, bool dropped);
 
 /* target_view: the game draws into texture slot after it finalized it. */
 void dd_kept(uint32_t slot, const NvnTexHost *h);
+
+/* 1 when both sticks are pressed in on a connected controller (players 1
+   to 8 or handheld; Pro Controller, handheld or two Joy-Con), 0 when not,
+   -1 when no state is readable: the game mapped no HID shared memory, or no
+   lifo has a newest entry that stayed the same while it was read (its
+   sampling number read before and after; libnx HidSharedMemory layout).
+   The draw dump's trigger 4 and target_snapshot's sticks arming. */
+int nvn_sticks_in(void);

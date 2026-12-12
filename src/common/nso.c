@@ -68,6 +68,22 @@ int o2n_nso_parse(const uint8_t *hdr, size_t hdrlen, uint64_t file_size, O2nNsoH
         (uint64_t)out->dynsym_off + out->dynsym_size > out->seg[1].size) {
         return fail(err, errsz, "dynamic symbol tables extend past the ro segment", 0, 0);
     }
+    /* The dynamic section, from the first PT_DYNAMIC program header. The
+       Switch 2 NSO program headers are 24-byte entries at the start of the ro
+       segment: [p_type u32][p_offset u64][p_filesz u64]; e_phnum is the
+       halfword at ro+4. 0 when there is none. */
+    uint64_t ro = out->seg[1].mem_off;
+    if (ro + 24 <= file_size) {
+        uint32_t phnum = o2n_rd16(hdr + ro + 4);
+        for (uint32_t i = 0; i < phnum; i++) {
+            uint64_t ph = ro + 0x10 + (uint64_t)i * 24;
+            if (ph + 24 > file_size || o2n_rd32(hdr + ph) != 2u /* PT_DYNAMIC */) {
+                continue;
+            }
+            out->dyn_off = o2n_rd64(hdr + ph + 8); /* p_offset */
+            break;
+        }
+    }
     if (o2n_nso_image_size(out) > 0x80000000ULL) {
         return fail(err, errsz, "module image is larger than 2 GiB", 0, 0);
     }
